@@ -119,9 +119,7 @@ export function useAugmentedListing({
   const operations = useStagingStore((s) => s.operations);
   const submittedOperations = useSubmittedOperations();
 
-  const [ghostDirStack, setGhostDirStack] = useState<GhostDirEntry[]>([]);
-  const activeGhostDir =
-    ghostDirStack.length > 0 ? ghostDirStack[ghostDirStack.length - 1] : null;
+  const [enteredGhostDirs, setGhostDirStack] = useState<GhostDirEntry[]>([]);
 
   const allOps = useMemo(() => {
     const local = operations.map((s) => s.operation);
@@ -164,6 +162,23 @@ export function useAugmentedListing({
       ...external.map((op) => ({ ...op, _stagedId: undefined as string | undefined })),
     ];
   }, [operations, previewOperations, submittedOperations]);
+
+  // Draft folders the user opened, cut at the first one no operation backs any
+  // more. Submitting the draft removes its operations (an auto-approved
+  // contribution is applied at once; a pending one is re-listed under a new
+  // id), so the view falls back to the real folder and its fresh listing
+  // instead of an empty draft folder that only a reload would leave.
+  const ghostDirStack = useMemo(() => {
+    const live = new Set<string>();
+    for (const op of allOps) {
+      if (op.op === "create_directory" && op.temp_id) live.add(op.temp_id);
+      if (op.op === "move_item" && op.target_type === "directory") live.add(op.target_id);
+    }
+    const firstStale = enteredGhostDirs.findIndex((entry) => !live.has(entry.tempId));
+    return firstStale === -1 ? enteredGhostDirs : enteredGhostDirs.slice(0, firstStale);
+  }, [allOps, enteredGhostDirs]);
+  const activeGhostDir =
+    ghostDirStack.length > 0 ? ghostDirStack[ghostDirStack.length - 1] : null;
 
   const realDirId = directory?.id ? String(directory.id) : null;
   const realDirName = directory?.name ? String(directory.name) : "Root";
@@ -230,11 +245,11 @@ export function useAugmentedListing({
     ghostMaterials.length === 0;
 
   const enterGhostDir = (tempId: string, name: string) => {
-    setGhostDirStack((prev) => [...prev, { tempId, name }]);
+    setGhostDirStack([...ghostDirStack, { tempId, name }]);
   };
 
   const goBack = () => {
-    setGhostDirStack((prev) => prev.slice(0, -1));
+    setGhostDirStack(ghostDirStack.slice(0, -1));
   };
 
   const flatItems = useMemo<NavItem[]>(

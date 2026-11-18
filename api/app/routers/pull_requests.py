@@ -49,11 +49,16 @@ logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/api/pull-requests", tags=["pull-requests"])
 
+# A session committed before the response is sent. The default request-scoped
+# ``get_db`` commits after the body has gone out, so a client that refetches as
+# soon as it reads "approved" could read the tree from before the merge.
+CommittedDb = Annotated[AsyncSession, Depends(get_db, scope="function")]
+
 
 @router.post("", response_model=PullRequestOut, status_code=201)
 async def create_pull_request(
     data: PullRequestCreate,
-    db: Annotated[AsyncSession, Depends(get_db)],
+    db: CommittedDb,
     redis: Annotated[RedisClient, Depends(get_redis)],
     current_user: Annotated[User, Depends(get_current_user)],
 ) -> PullRequestOut:
@@ -136,7 +141,7 @@ async def get_pull_request(
 @router.post("/{id}/approve")
 async def approve_pull_request(
     id: uuid.UUID,
-    db: Annotated[AsyncSession, Depends(get_db)],
+    db: CommittedDb,
     current_user: Annotated[User, Depends(require_moderator())],
 ) -> dict[str, Any]:
     await approve_pr_service(db, id, current_user)
@@ -157,7 +162,7 @@ async def reject_pull_request(
 @router.post("/{id}/revert", response_model=PullRequestOut, status_code=201)
 async def revert_pull_request(
     id: uuid.UUID,
-    db: Annotated[AsyncSession, Depends(get_db)],
+    db: CommittedDb,
     current_user: Annotated[
         User,
         Depends(

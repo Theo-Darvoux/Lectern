@@ -1,6 +1,13 @@
+import React, { act } from "react";
+import { createRoot } from "react-dom/client";
 import { describe, expect, it } from "vitest";
-import { applyStagedEdits, indexStagedOps, type AugmentedOp } from "./use-augmented-listing";
-import type { Operation } from "@/lib/staging-store";
+import {
+  applyStagedEdits,
+  indexStagedOps,
+  useAugmentedListing,
+  type AugmentedOp,
+} from "./use-augmented-listing";
+import { useStagingStore, type Operation } from "@/lib/staging-store";
 
 const local = (op: Operation, idx = 0): AugmentedOp =>
   ({ ...op, isExternal: false, _previewIdx: undefined, _stagedId: String(idx) }) as AugmentedOp;
@@ -30,5 +37,40 @@ describe("indexStagedOps", () => {
   it("returns the same object when there is nothing to overlay", () => {
     const data = { id: "m1", title: "T" };
     expect(applyStagedEdits(data, undefined)).toBe(data);
+  });
+});
+
+describe("useAugmentedListing draft folders", () => {
+  it("leaves a draft folder once submitting the draft removes it", () => {
+    useStagingStore.setState({
+      operations: [
+        {
+          id: "s1",
+          operation: { op: "create_directory", temp_id: "$dir-1", name: "Draft", parent_id: "d1" },
+          stagedAt: 0,
+        },
+      ],
+    });
+    const result: { current: ReturnType<typeof useAugmentedListing> | null } = { current: null };
+    function TestComponent() {
+      result.current = useAugmentedListing({
+        directory: { id: "d1", name: "Parent" },
+        directories: [],
+        materials: [],
+        previewOperations: [],
+      });
+      return null;
+    }
+    const container = document.createElement("div");
+    const root = createRoot(container);
+    act(() => root.render(React.createElement(TestComponent)));
+
+    act(() => result.current?.enterGhostDir("$dir-1", "Draft"));
+    expect(result.current?.dirId).toBe("$dir-1");
+
+    act(() => useStagingStore.setState({ operations: [] }));
+    expect(result.current?.activeGhostDir).toBeNull();
+    expect(result.current?.dirId).toBe("d1");
+    act(() => root.unmount());
   });
 });
