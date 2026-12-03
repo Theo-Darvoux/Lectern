@@ -72,6 +72,7 @@ def upload_size_limit(
         "application/pdf": document_limit,
         "application/epub+zip": document_limit,
         "image/vnd.djvu": document_limit,
+        "application/vnd.anki": document_limit,
         "application/msword": office_limit,
     }
     if normalized in exact_limits:

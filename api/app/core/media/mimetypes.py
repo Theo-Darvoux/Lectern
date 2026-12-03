@@ -10,6 +10,8 @@ ALLOWED_FORMAT_REGISTRY: Final[dict[str, list[str]]] = {
     ".epub": ["application/epub+zip"],
     ".djvu": ["image/vnd.djvu"],
     ".djv": ["image/vnd.djvu"],
+    # Anki deck export: opaque ZIP (SQLite + media); stored as-is, never unpacked.
+    ".apkg": ["application/vnd.anki"],
     # Images
     ".png": ["image/png"],
     ".jpg": ["image/jpeg"],

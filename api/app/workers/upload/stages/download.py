@@ -69,7 +69,7 @@ async def run_download_and_validate(
         raise UploadError(UploadStatus.FAILED, msg)
 
     is_zip_family = mime_type in ZIP_MIME_TYPES or original_filename.lower().endswith(
-        (".docx", ".xlsx", ".pptx", ".zip", ".epub")
+        (".docx", ".xlsx", ".pptx", ".zip", ".epub", ".apkg")
     )
     try:
         inspection = await inspect_upload(

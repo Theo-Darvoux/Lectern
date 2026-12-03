@@ -31,6 +31,7 @@ Client                       API                          ARQ Worker
 
 Every entry point validates:
 - File size against per-type and global limits
+- Anki decks (`.apkg`) are accepted as opaque ZIPs (`application/vnd.anki`): the decompression-bomb and polyglot checks run, but the contents are never unpacked, stripped or previewed; users download them to import into Anki
 - MIME type and extension against the allowlist (including `ALLOWED_EXTENSIONS` and `ALLOWED_MIME_TYPES` when set)
 - Storage capacity
 - Pending upload cap (prevents queue flooding)
@@ -188,7 +189,7 @@ The renderer is chosen from the detected MIME type
 | EPUB | The cover image the book declares. No cover: no thumbnail. |
 | Video | A frame 2 s in, or the first frame for shorter clips. |
 | Audio | The embedded cover art. No cover: no thumbnail. |
-| Text, code, Markdown, notebooks, QCM, archives | None. The interface shows a generic card with the language or format. |
+| Text, code, Markdown, notebooks, QCM, Anki decks (`.apkg`), archives | None. The interface shows a generic card with the language or format. |
 
 The thumbnail is stored at `thumbnails/{cas_id}/{upload_id}.webp`, so each upload
 owns its own object. `thumbnail_status` records the outcome: `ok`, `skipped` (the

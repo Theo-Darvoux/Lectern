@@ -46,6 +46,7 @@ _ALLOWED_EXTRA_FAMILIES: dict[str, set[str]] = {
     "application/vnd.openxmlformats-": {"archive"},  # Office formats are ZIPs
     "application/vnd.oasis.opendocument.": {"archive"},  # ODS/ODT/ODP are ZIPs
     "application/epub+zip": {"archive"},  # EPUB is a ZIP
+    "application/vnd.anki": {"archive"},  # APKG (Anki deck) is a ZIP
 }
 
 

@@ -7,7 +7,7 @@ export const MIME_QCM = "application/vnd.lectern.qcm+json";
 /** Comma-separated string of accepted file extensions for <input accept="...">. */
 export const ACCEPTED_FILE_TYPES = [
     // Documents
-    ".pdf", ".epub", ".djvu", ".djv",
+    ".pdf", ".epub", ".djvu", ".djv", ".apkg",
     // Images
     ".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg",
     // Audio
@@ -96,6 +96,7 @@ export const EXT_TO_MIME: Record<string, string> = {
     epub: "application/epub+zip",
     djvu: "image/vnd.djvu",
     djv: "image/vnd.djvu",
+    apkg: "application/vnd.anki",
     // Images
     png: "image/png",
     jpg: "image/jpeg",
