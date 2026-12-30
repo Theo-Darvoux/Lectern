@@ -25,13 +25,14 @@ from pathlib import Path
 from typing import Any
 
 from sqlalchemy import select, update
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.common.upload_keys import UPLOAD_QUOTA_PREFIX, UPLOAD_STATUS_PREFIX
 from app.core.events.processing import ProcessingFile
 from app.core.observability.telemetry import get_tracer
 from app.core.security.processing_paths import make_processing_temp_path
 from app.core.storage.facade import delete_object, upload_file_multipart
-from app.core.storage.liveness import storage_lifecycle_lock
+from app.core.storage.liveness import acquire_storage_lifecycle_xact_lock
 from app.models.material import MaterialVersion
 from app.models.upload import Upload
 from app.routers.upload.cancellation import upload_cancel_key
@@ -58,6 +59,7 @@ _THUMB_MAX_ATTEMPTS = 2
 
 async def _publish_postprocessed_upload(
     worker_ctx: WorkerContext,
+    db: AsyncSession,
     *,
     upload_id: str,
     update_values: dict[str, Any],
@@ -65,56 +67,50 @@ async def _publish_postprocessed_upload(
     """Publish the post-scan result unless the upload lost its file meanwhile.
 
     An approved upload is ``applied`` and holds no CAS reference: its file now belongs to
-    a MaterialVersion. It still gets its result, and keeps that status.
+    a MaterialVersion. It still gets its result, and keeps that status. ``db`` is committed
+    when the result is published.
     """
-    session_factory = worker_ctx.db_sessionmaker
-    if session_factory is None:
+    upload = await db.scalar(select(Upload).where(Upload.upload_id == upload_id).with_for_update())
+    if upload is None or not (
+        upload.status == "applied"
+        or (upload.status == "clean" and int(upload.cas_ref_count or 0) > 0)
+    ):
+        logger.warning(
+            "Skipping post-scan publication for upload %s in status %s with CAS refs %s",
+            upload_id,
+            upload.status if upload is not None else "missing",
+            upload.cas_ref_count if upload is not None else "missing",
+        )
+        return False
+    if await worker_ctx.redis.exists(upload_cancel_key(upload_id)) == 1:
+        logger.info("Skipping post-scan publication for cancelled upload %s", upload_id)
         return False
 
-    async with session_factory() as session:
-        upload = await session.scalar(
-            select(Upload).where(Upload.upload_id == upload_id).with_for_update()
+    for key, value in update_values.items():
+        setattr(upload, key, value)
+
+    # A reviewer may approve the contribution before post-processing settles;
+    # apply_pr then copied an empty thumbnail into the MaterialVersion. Backfill
+    # those versions now, otherwise they never get the generated thumbnail.
+    backfilled_material_ids: list[uuid.UUID] = []
+    thumbnail_status = update_values.get("thumbnail_status")
+    if upload.final_key and upload.user_id is not None and thumbnail_status is not None:
+        backfill_values: dict[str, Any] = {"thumbnail_status": thumbnail_status}
+        if update_values.get("thumbnail_key"):
+            backfill_values["thumbnail_key"] = update_values["thumbnail_key"]
+        result = await db.execute(
+            update(MaterialVersion)
+            .where(
+                MaterialVersion.file_key == upload.final_key,
+                MaterialVersion.author_id == upload.user_id,
+                MaterialVersion.thumbnail_key.is_(None),
+                MaterialVersion.thumbnail_status.is_(None),
+            )
+            .values(**backfill_values)
+            .returning(MaterialVersion.material_id)
         )
-        if upload is None or not (
-            upload.status == "applied"
-            or (upload.status == "clean" and int(upload.cas_ref_count or 0) > 0)
-        ):
-            logger.warning(
-                "Skipping post-scan publication for upload %s in status %s with CAS refs %s",
-                upload_id,
-                upload.status if upload is not None else "missing",
-                upload.cas_ref_count if upload is not None else "missing",
-            )
-            return False
-        if await worker_ctx.redis.exists(upload_cancel_key(upload_id)) == 1:
-            logger.info("Skipping post-scan publication for cancelled upload %s", upload_id)
-            return False
-
-        for key, value in update_values.items():
-            setattr(upload, key, value)
-
-        # A reviewer may approve the contribution before post-processing settles;
-        # apply_pr then copied an empty thumbnail into the MaterialVersion. Backfill
-        # those versions now, otherwise they never get the generated thumbnail.
-        backfilled_material_ids: list[uuid.UUID] = []
-        thumbnail_status = update_values.get("thumbnail_status")
-        if upload.final_key and upload.user_id is not None and thumbnail_status is not None:
-            backfill_values: dict[str, Any] = {"thumbnail_status": thumbnail_status}
-            if update_values.get("thumbnail_key"):
-                backfill_values["thumbnail_key"] = update_values["thumbnail_key"]
-            result = await session.execute(
-                update(MaterialVersion)
-                .where(
-                    MaterialVersion.file_key == upload.final_key,
-                    MaterialVersion.author_id == upload.user_id,
-                    MaterialVersion.thumbnail_key.is_(None),
-                    MaterialVersion.thumbnail_status.is_(None),
-                )
-                .values(**backfill_values)
-                .returning(MaterialVersion.material_id)
-            )
-            backfilled_material_ids = list(result.scalars().all())
-        await session.commit()
+        backfilled_material_ids = list(result.scalars().all())
+    await db.commit()
 
     if backfilled_material_ids:
         logger.info(
@@ -223,10 +219,7 @@ async def _run_post_processing(
         return False
 
     tmp_path = make_processing_temp_path(prefix="upload-post-scan-")
-
-    pf = None
-    thumbnail_path: str | None = None
-
+    pf: ProcessingFile | None = None
     try:
         try:
             download_result = await run_download_and_validate(
@@ -247,37 +240,68 @@ async def _run_post_processing(
             return await _settle_degraded_post_scan(worker_ctx, repo, upload_id)
 
         pf = download_result.pf
-        auth_config = await repo.get_auth_config()
         thumbnail_path, thumbnail_status = await _render_thumbnail(
             pf,
             download_result.actual_mime,
             original_filename,
             upload_id=upload_id,
-            config=auth_config,
+            config=await repo.get_auth_config(),
         )
+    finally:
+        if pf is not None:
+            pf.cleanup()
+        else:
+            with contextlib.suppress(Exception):
+                tmp_path.unlink(missing_ok=True)
 
-        # CAS objects are immutable and already contain the sanitized bytes.
-        # Background processing adds a thumbnail but never rewrites the CAS key.
-        # Hold the deterministic thumbnail lifecycle lock from physical write through
-        # authoritative Upload.thumbnail_key publication. A stale admin prune must
-        # therefore either delete first (and this retry rewrites) or observe the newly
-        # published thumbnail and skip deletion.
-        thumbnail_key: str | None = None
-        async with contextlib.AsyncExitStack() as storage_guard:
+    if not await _store_and_publish(
+        worker_ctx,
+        repo,
+        upload_id=upload_id,
+        user_id=user_id,
+        quarantine_key=quarantine_key,
+        cas_s3_key=cas_s3_key,
+        thumbnail_path=thumbnail_path,
+        thumbnail_status=thumbnail_status,
+    ):
+        return False
+
+    await _delete_quarantine(worker_ctx, user_id, quarantine_key)
+    return True
+
+
+async def _store_and_publish(
+    worker_ctx: WorkerContext,
+    repo: UploadWorkerRepository,
+    *,
+    upload_id: str,
+    user_id: str,
+    quarantine_key: str,
+    cas_s3_key: str,
+    thumbnail_path: str | None,
+    thumbnail_status: str,
+) -> bool:
+    """Store the rendered file, if any, and publish the result.
+
+    ``False`` when the upload lost its file meanwhile. The local thumbnail is always removed.
+    """
+    thumbnail_key: str | None = None
+    try:
+        async with worker_ctx.db_sessionmaker() as db:
             if thumbnail_path:
-                cas_id = cas_s3_key.split("/", 1)[-1]
-                candidate_key = f"thumbnails/{cas_id}/{upload_id}.webp"
-                await storage_guard.enter_async_context(
-                    storage_lifecycle_lock(worker_ctx.db_sessionmaker, candidate_key)
-                )
+                candidate_key = f"thumbnails/{cas_s3_key.split('/', 1)[-1]}/{upload_id}.webp"
+                # The key is the same on every attempt, so an admin prune may be deleting
+                # it. The lock lasts until the commit that publishes the key: the prune
+                # deletes first and this rewrites, or it sees the published key and skips.
+                await acquire_storage_lifecycle_xact_lock(db, candidate_key)
                 if await _upload_thumbnail(thumbnail_path, candidate_key, upload_id):
                     thumbnail_key = candidate_key
                 else:
                     thumbnail_status = "failed"
-                thumbnail_path = None  # already cleaned up
 
             published = await _publish_complete(
                 worker_ctx,
+                db,
                 repo,
                 upload_id=upload_id,
                 user_id=user_id,
@@ -285,37 +309,23 @@ async def _run_post_processing(
                 thumbnail_status=thumbnail_status,
                 thumbnail_key=thumbnail_key,
             )
+    finally:
+        if thumbnail_path:
+            with contextlib.suppress(Exception):
+                Path(thumbnail_path).unlink(missing_ok=True)
 
-        if not published:
-            if thumbnail_key:
-                try:
-                    await delete_object(thumbnail_key)
-                except Exception as exc:
-                    logger.warning(
-                        "Failed to remove unpublished thumbnail %s: %s",
-                        thumbnail_key,
-                        exc,
-                    )
-            return False
-
-        await _delete_quarantine(worker_ctx, user_id, quarantine_key)
-
+    if published:
         logger.info(
             "Post-scan processing complete for upload %s (thumbnail=%s).",
             upload_id,
             thumbnail_key is not None,
         )
-        return True
-
-    finally:
-        if pf is not None:
-            pf.cleanup()
-        elif tmp_path is not None:
-            with contextlib.suppress(Exception):
-                tmp_path.unlink(missing_ok=True)
-        if thumbnail_path:
-            with contextlib.suppress(Exception):
-                Path(thumbnail_path).unlink(missing_ok=True)
+    elif thumbnail_key:
+        try:
+            await delete_object(thumbnail_key)
+        except Exception as exc:
+            logger.warning("Failed to remove unpublished thumbnail %s: %s", thumbnail_key, exc)
+    return published
 
 
 async def _render_thumbnail(
@@ -365,7 +375,7 @@ async def _render_thumbnail(
 
 
 async def _upload_thumbnail(thumbnail_path: str, thumbnail_key: str, upload_id: str) -> bool:
-    """Store the rendered file and remove the local copy. The caller holds the key's lock."""
+    """Store the rendered file. The caller holds the key's lock."""
     try:
         await asyncio.wait_for(
             upload_file_multipart(
@@ -383,13 +393,11 @@ async def _upload_thumbnail(thumbnail_path: str, thumbnail_key: str, upload_id: 
             exc,
         )
         return False
-    finally:
-        with contextlib.suppress(Exception):
-            Path(thumbnail_path).unlink(missing_ok=True)
 
 
 async def _publish_complete(
     worker_ctx: WorkerContext,
+    db: AsyncSession,
     repo: UploadWorkerRepository,
     *,
     upload_id: str,
@@ -409,6 +417,7 @@ async def _publish_complete(
     async with upload_lifecycle_guard(worker_ctx.redis, upload_id):
         published = await _publish_postprocessed_upload(
             worker_ctx,
+            db,
             upload_id=upload_id,
             update_values=update_values,
         )

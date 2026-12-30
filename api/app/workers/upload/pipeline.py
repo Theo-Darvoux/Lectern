@@ -26,7 +26,7 @@ from app.core.security.cas import hmac_cas_key
 from app.core.security.processing_paths import make_processing_temp_path
 from app.core.storage.capacity import release_storage_reservation
 from app.core.storage.facade import delete_object
-from app.core.storage.liveness import storage_lifecycle_lock
+from app.core.storage.liveness import acquire_storage_lifecycle_xact_lock
 from app.schemas.material import UploadStatus
 from app.workers.retry import retry_unless_exhausted
 from app.workers.upload.cache_repo import UploadCacheRepository
@@ -316,18 +316,15 @@ class UploadPipeline:
             stage_name_or_label="finalizing",
             stage_percent=0.0,
         )
-        if self.ctx.db_sessionmaker is not None:
-            await self._check_cancellation("immediately before final publication")
+        await self._check_cancellation("immediately before final publication")
 
-        result, post_scan_kwargs = await self._write_to_cas_and_publish(self.pf)
-        await self._announce_clean_and_dispatch_post_scan(result, post_scan_kwargs)
+        result = await self._write_to_cas_and_publish(self.pf)
+        await self._announce_clean_and_dispatch_post_scan(result)
 
-    async def _write_to_cas_and_publish(
-        self, pf: ProcessingFile
-    ) -> tuple[dict[str, Any], dict[str, Any]]:
+    async def _write_to_cas_and_publish(self, pf: ProcessingFile) -> dict[str, Any]:
         """Store the sanitized bytes in CAS and publish the upload row as CLEAN.
 
-        Returns the CLEAN event result and the post-scan job arguments.
+        Returns the result of the CLEAN event.
         """
         content_sha256 = await pf.sha256()
         final_input = FinalizeInput(
@@ -342,34 +339,14 @@ class UploadPipeline:
             content_encoding=None,
             content_sha256=content_sha256,
         )
-        # Garbage collection and CAS admission share a PostgreSQL advisory lock.
-        # Hold it across the object-store write and authoritative Upload publication
-        # so an orphan collector cannot delete the just-admitted CAS object in-between.
+        # Cleanup takes the same lock before it deletes an orphan. Holding it from the object
+        # write to the commit keeps cleanup from deleting the object this upload adopts.
         expected_final_key = f"cas/{hmac_cas_key(content_sha256).split(':')[-1]}"
-        async with storage_lifecycle_lock(self.ctx.db_sessionmaker, expected_final_key):
+        async with self.ctx.db_sessionmaker() as db:
+            await acquire_storage_lifecycle_xact_lock(db, expected_final_key)
             final_res = await self._finalize_storage_within_deadline(final_input)
-
-            res_data = {
-                "file_key": final_res.final_key,
-                "file_name": final_res.safe_name,
-                "size": final_res.final_size,
-                "original_size": self.initial_size,
-                "mime_type": self.mime_type,
-                "content_encoding": None,
-                "processing_status": "pending",
-            }
-            post_scan_kwargs = post_scan_job_kwargs(
-                upload_id=self.upload_id,
-                user_id=self.user_id,
-                quarantine_key=self.quarantine_key,
-                original_filename=self.original_filename,
-                mime_type=self.mime_type,
-                original_sha256=self.original_sha256,
-                cas_key=self.cas_key,
-                cas_s3_key=final_res.final_key,
-                initial_size=self.initial_size,
-            )
             published = await self.repo.publish_clean_upload(
+                db,
                 self.upload_id,
                 sha256=self.original_sha256,
                 content_sha256=final_res.content_sha256,
@@ -379,22 +356,41 @@ class UploadPipeline:
                 mime_type=self.mime_type,
                 size_bytes=final_res.final_size,
                 filename=final_res.safe_name,
-                post_scan_kwargs=post_scan_kwargs if self.ctx.db_sessionmaker is not None else None,
+                post_scan_kwargs=post_scan_job_kwargs(
+                    upload_id=self.upload_id,
+                    user_id=self.user_id,
+                    quarantine_key=self.quarantine_key,
+                    original_filename=self.original_filename,
+                    mime_type=self.mime_type,
+                    original_sha256=self.original_sha256,
+                    cas_key=self.cas_key,
+                    cas_s3_key=final_res.final_key,
+                    initial_size=self.initial_size,
+                ),
             )
-            # Either the committed row now counts towards storage usage, or the upload was
-            # cancelled. finalize also added a synthetic staging quota entry: keeping the
-            # quarantine one too would count every file twice.
-            await self._release_admission()
-            if not published:
-                # Cancellation committed first. Cleanup deletes the CAS object if nothing
-                # else owns it.
-                await self.redis.zrem(
-                    f"{UPLOAD_QUOTA_PREFIX}{self.user_id}",
-                    f"staging:{self.user_id}:{self.upload_id}",
-                )
-                raise UploadError(UploadStatus.FAILED, "Upload cancelled by user")
 
-        return res_data, post_scan_kwargs
+        # Either the committed row now counts towards storage usage, or the upload was
+        # cancelled. finalize also added a synthetic staging quota entry: keeping the
+        # quarantine one too would count every file twice.
+        await self._release_admission()
+        if not published:
+            # Cancellation committed first. Cleanup deletes the CAS object if nothing
+            # else owns it.
+            await self.redis.zrem(
+                f"{UPLOAD_QUOTA_PREFIX}{self.user_id}",
+                f"staging:{self.user_id}:{self.upload_id}",
+            )
+            raise UploadError(UploadStatus.FAILED, "Upload cancelled by user")
+
+        return {
+            "file_key": final_res.final_key,
+            "file_name": final_res.safe_name,
+            "size": final_res.final_size,
+            "original_size": self.initial_size,
+            "mime_type": self.mime_type,
+            "content_encoding": None,
+            "processing_status": "pending",
+        }
 
     async def _finalize_storage_within_deadline(self, final_input: FinalizeInput) -> FinalizeResult:
         finalize_deadline = asyncio.timeout(self._remaining_pipeline_seconds("finalizing"))
@@ -412,24 +408,15 @@ class UploadPipeline:
                 f"Pipeline deadline exceeded at stage 'finalizing' ({self._elapsed():.0f}s)",
             ) from exc
 
-    async def _announce_clean_and_dispatch_post_scan(
-        self, result: dict[str, Any], post_scan_kwargs: dict[str, Any]
-    ) -> None:
+    async def _announce_clean_and_dispatch_post_scan(self, result: dict[str, Any]) -> None:
         # Publication and cancellation race through the conditional DB update.
         # After publication, compete for the shared lifecycle lock once more:
         # a cancellation that is already pending can acquire it first, release
         # CAS ownership, and set the marker before CLEAN is emitted or follow-up
         # work is scheduled. If this worker acquires it first, publication wins
         # and a later cancellation will clear the cached CLEAN state and CAS ownership.
-        has_authoritative_db = self.ctx.db_sessionmaker is not None
-        lifecycle_guard = (
-            upload_lifecycle_guard(self.redis, self.upload_id)
-            if has_authoritative_db
-            else contextlib.nullcontext()
-        )
-        async with lifecycle_guard:
-            if has_authoritative_db:
-                await self._check_cancellation("after clean publication")
+        async with upload_lifecycle_guard(self.redis, self.upload_id):
+            await self._check_cancellation("after clean publication")
             await self.emit_status(
                 UploadStatus.CLEAN,
                 detail="File ready — optimising in background",
@@ -437,60 +424,25 @@ class UploadPipeline:
                 stage_name_or_label="finalizing",
                 stage_percent=1.0,
             )
-            if has_authoritative_db:
-                await self._check_cancellation("after CLEAN emission")
+            await self._check_cancellation("after CLEAN emission")
 
-            await self._dispatch_post_scan(post_scan_kwargs)
+            await self._dispatch_post_scan()
 
             self._record_pipeline_metrics("clean")
             upload_file_size.labels(mime_category=self.mime_category).observe(self.initial_size)
 
-    async def _dispatch_post_scan(self, post_scan_kwargs: dict[str, Any]) -> None:
-        import app.core.database.redis as redis_core
+    async def _dispatch_post_scan(self) -> None:
+        """Enqueue the post-scan job now rather than at the next outbox cron.
 
-        if self.ctx.db_sessionmaker is not None:
-            # The post-scan dispatch intent was committed atomically with CLEAN
-            # publication. Dispatch now for latency; if enqueue is not acknowledged
-            # (process death or ARQ outage), the PostgreSQL outbox retries dispatch.
-            # Once ARQ accepts the job, its existing non-completion-tracked delivery
-            # semantics apply; this does not claim durable execution acknowledgement.
-            try:
-                await self.repo.dispatch_durable_jobs()
-            except Exception as exc:
-                logger.warning(
-                    "Immediate durable post-scan dispatch failed for upload %s: %s",
-                    self.upload_id,
-                    exc,
-                )
-        elif redis_core.arq_pool is not None:
-            try:
-                await redis_core.arq_pool.enqueue_job(
-                    "process_upload_post_scan", **post_scan_kwargs
-                )
-            except Exception as exc:
-                logger.error(
-                    "Failed to enqueue process_upload_post_scan for upload %s: %s — "
-                    "file will remain available without a thumbnail.",
-                    self.upload_id,
-                    exc,
-                )
-                await self._mark_post_scan_degraded()
-        else:
-            logger.warning(
-                "arq_pool unavailable — post-scan processing skipped for upload %s. "
-                "File will remain available without a thumbnail.",
-                self.upload_id,
-            )
-            await self._mark_post_scan_degraded()
-
-    async def _mark_post_scan_degraded(self) -> None:
+        Its outbox row was committed with the publication, so a failure here only delays it.
+        """
         try:
-            await self.repo.update_processing_status(self.upload_id, "degraded")
-        except Exception as status_exc:
+            await self.repo.dispatch_durable_jobs()
+        except Exception as exc:
             logger.warning(
-                "Failed to mark post-scan processing degraded for upload %s: %s",
+                "Immediate durable post-scan dispatch failed for upload %s: %s",
                 self.upload_id,
-                status_exc,
+                exc,
             )
 
     async def run(self) -> None:

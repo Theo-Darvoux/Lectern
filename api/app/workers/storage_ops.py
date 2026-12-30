@@ -21,24 +21,6 @@ def _job_try(ctx: dict) -> int:  # type: ignore[type-arg]
     return int(ctx.get("job_try", 1))
 
 
-async def add_cas_references(ctx: dict, references: list[dict]) -> None:  # type: ignore[type-arg]
-    """Do nothing: outbox rows from older versions still name this job.
-
-    CAS objects are no longer counted. Remove it once those rows are delivered.
-    """
-
-
-async def release_cas_references(
-    ctx: dict,  # type: ignore[type-arg]
-    references: list[dict],
-    *,
-    outbox_id: str | None = None,
-) -> None:
-    """Acknowledge outbox rows from older versions, like :func:`add_cas_references`."""
-    if outbox_id is not None:
-        await acknowledge_completion(completion_session_factory(ctx, outbox_id), outbox_id)
-
-
 async def delete_storage_objects(
     ctx: dict,  # type: ignore[type-arg]
     keys: list[str],

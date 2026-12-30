@@ -8,6 +8,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.models.dead_letter import DeadLetterJob
 from app.models.upload import Upload
 from app.models.user import User, UserRole
+from tests.worker_sessions import idle_sessionmaker
 
 
 def _auth_headers(user: User) -> dict[str, str]:
@@ -156,7 +157,7 @@ async def test_unexpected_pipeline_failure_requests_arq_retry_without_terminal_e
     from app.workers.upload.context import WorkerContext
     from app.workers.upload.pipeline import UploadPipeline
 
-    ctx = WorkerContext(redis=AsyncMock(), db_sessionmaker=None, job_try=1)
+    ctx = WorkerContext(redis=AsyncMock(), db_sessionmaker=idle_sessionmaker(), job_try=1)
     pipeline = UploadPipeline(
         ctx,
         user_id="user-1",

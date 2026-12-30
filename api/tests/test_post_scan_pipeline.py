@@ -49,6 +49,7 @@ from app.models.upload import Upload
 from app.services.pr.transitions import approve_pr_service
 from app.workers.upload.context import WorkerContext
 from tests.test_materials import _create_directory, _create_user
+from tests.worker_sessions import idle_sessionmaker
 
 # ── Helpers ───────────────────────────────────────────────────────────────────
 
@@ -61,22 +62,21 @@ async def _no_lock(*_args: Any, **_kwargs: Any) -> AsyncIterator[None]:
 @pytest.fixture(autouse=True)
 def _no_lifecycle_lock(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr("app.workers.upload.lifecycle_lock.redis_lock", _no_lock)
-    monkeypatch.setattr("app.workers.process_upload_post_scan.storage_lifecycle_lock", _no_lock)
+    monkeypatch.setattr(
+        "app.workers.process_upload_post_scan.acquire_storage_lifecycle_xact_lock", AsyncMock()
+    )
 
 
-def _make_ctx(job_try: int = 1, with_db: bool = True) -> dict:
+def _make_ctx(job_try: int = 1) -> dict:
     """Build a minimal arq-style ctx dict."""
     ctx: dict = {"redis": AsyncMock(), "job_try": job_try}
-    if with_db:
-        mock_session = AsyncMock()
-        mock_session.__aenter__ = AsyncMock(return_value=mock_session)
-        mock_session.__aexit__ = AsyncMock(return_value=False)
-        mock_session.scalar = AsyncMock(return_value=MagicMock(status="clean"))
-        # SQLAlchemy results are synchronous objects (``result.scalars().all()``).
-        mock_session.execute = AsyncMock(return_value=MagicMock())
-        ctx["db_sessionmaker"] = MagicMock(return_value=mock_session)
-    else:
-        ctx["db_sessionmaker"] = None
+    mock_session = AsyncMock()
+    mock_session.__aenter__ = AsyncMock(return_value=mock_session)
+    mock_session.__aexit__ = AsyncMock(return_value=False)
+    mock_session.scalar = AsyncMock(return_value=MagicMock(status="clean"))
+    # SQLAlchemy results are synchronous objects (``result.scalars().all()``).
+    mock_session.execute = AsyncMock(return_value=MagicMock())
+    ctx["db_sessionmaker"] = MagicMock(return_value=mock_session)
     return ctx
 
 
@@ -264,7 +264,7 @@ async def test_pipeline_enqueues_post_scan_job_after_scan() -> None:
 
     ctx = WorkerContext(
         redis=mock_redis,
-        db_sessionmaker=None,
+        db_sessionmaker=idle_sessionmaker(),
         job_try=1,
         scanner=mock_scanner,
     )
@@ -286,7 +286,6 @@ async def test_pipeline_enqueues_post_scan_job_after_scan() -> None:
     pipeline.cas_key = f"upload:cas:{'c' * 64}"
     pipeline.initial_size = 1024
 
-    mock_pool = AsyncMock()
     finalize_result = MagicMock()
     finalize_result.final_key = "cas/" + "c" * 64
     finalize_result.safe_name = "f.pdf"
@@ -302,12 +301,12 @@ async def test_pipeline_enqueues_post_scan_job_after_scan() -> None:
             AsyncMock(return_value=finalize_result),
         ),
         patch("app.workers.upload.pipeline.UploadWorkerRepository") as mock_repo,
-        patch("app.core.database.redis.arq_pool", mock_pool),
         patch("app.config.settings.bazaar_async_enabled", False),
     ):
         repo_instance = mock_repo.return_value
         repo_instance.is_upload_cancelled = AsyncMock(return_value=False)
         repo_instance.publish_clean_upload = AsyncMock()
+        repo_instance.dispatch_durable_jobs = AsyncMock()
         repo_instance.update_upload_status = AsyncMock()
         repo_instance.update_processing_status = AsyncMock()
         pipeline.repo = repo_instance
@@ -319,10 +318,9 @@ async def test_pipeline_enqueues_post_scan_job_after_scan() -> None:
         await pipeline._run_stages()
 
     # The post-scan job goes to the queue that matches the file, not to the main worker.
-    mock_pool.enqueue_job.assert_awaited_once()
-    enqueued = mock_pool.enqueue_job.await_args
-    assert enqueued.args == ("process_upload_post_scan",)
-    assert enqueued.kwargs["_queue_name"] == "upload-fast"
+    post_scan_kwargs = repo_instance.publish_clean_upload.await_args.kwargs["post_scan_kwargs"]
+    assert post_scan_kwargs["_queue_name"] == "upload-fast"
+    repo_instance.dispatch_durable_jobs.assert_awaited_once()
 
 
 @pytest.mark.asyncio
@@ -335,7 +333,7 @@ async def test_pipeline_emits_clean_status_after_scan() -> None:
     from app.workers.upload.pipeline import UploadPipeline
 
     mock_redis = AsyncMock()
-    ctx = WorkerContext(redis=mock_redis, db_sessionmaker=None, job_try=1)
+    ctx = WorkerContext(redis=mock_redis, db_sessionmaker=idle_sessionmaker(), job_try=1)
 
     pipeline = UploadPipeline(
         ctx,
@@ -382,6 +380,7 @@ async def test_pipeline_emits_clean_status_after_scan() -> None:
         repo_instance = mock_repo.return_value
         repo_instance.is_upload_cancelled = AsyncMock(return_value=False)
         repo_instance.publish_clean_upload = AsyncMock()
+        repo_instance.dispatch_durable_jobs = AsyncMock()
         repo_instance.update_upload_status = AsyncMock()
         repo_instance.update_processing_status = AsyncMock()
         pipeline.repo = repo_instance
@@ -404,7 +403,7 @@ async def test_pipeline_does_not_thumbnail_in_job1() -> None:
     from app.workers.upload.context import WorkerContext
     from app.workers.upload.pipeline import UploadPipeline
 
-    ctx = WorkerContext(redis=AsyncMock(), db_sessionmaker=None, job_try=1)
+    ctx = WorkerContext(redis=AsyncMock(), db_sessionmaker=idle_sessionmaker(), job_try=1)
     pipeline = UploadPipeline(
         ctx,
         user_id="u",
@@ -445,6 +444,7 @@ async def test_pipeline_does_not_thumbnail_in_job1() -> None:
         repo_instance = mock_repo.return_value
         repo_instance.is_upload_cancelled = AsyncMock(return_value=False)
         repo_instance.publish_clean_upload = AsyncMock()
+        repo_instance.dispatch_durable_jobs = AsyncMock()
         repo_instance.update_upload_status = AsyncMock()
         repo_instance.update_processing_status = AsyncMock()
         pipeline.repo = repo_instance
@@ -463,7 +463,7 @@ async def test_pipeline_sets_processing_status_pending_in_db() -> None:
     from app.workers.upload.context import WorkerContext
     from app.workers.upload.pipeline import UploadPipeline
 
-    ctx = WorkerContext(redis=AsyncMock(), db_sessionmaker=None, job_try=1)
+    ctx = WorkerContext(redis=AsyncMock(), db_sessionmaker=idle_sessionmaker(), job_try=1)
     pipeline = UploadPipeline(
         ctx,
         user_id="u",
@@ -500,6 +500,7 @@ async def test_pipeline_sets_processing_status_pending_in_db() -> None:
         repo_instance = mock_repo.return_value
         repo_instance.is_upload_cancelled = AsyncMock(return_value=False)
         repo_instance.publish_clean_upload = AsyncMock()
+        repo_instance.dispatch_durable_jobs = AsyncMock()
         repo_instance.update_upload_status = AsyncMock()
         repo_instance.update_processing_status = AsyncMock()
         pipeline.repo = repo_instance
@@ -571,33 +572,28 @@ async def test_post_scan_happy_path_marks_complete() -> None:
 
 
 @pytest.mark.asyncio
-async def test_post_scan_holds_thumbnail_lifecycle_lock_through_publication() -> None:
-    """The thumbnail fence spans object write through authoritative DB publication."""
+async def test_post_scan_publishes_the_thumbnail_in_the_transaction_that_holds_its_lock() -> None:
+    """Losing that connection then loses the lock and the publication together."""
     from app.workers.process_upload_post_scan import process_upload_post_scan
 
     ctx = _make_ctx()
     expected_key = f"thumbnails/{'c' * 64}/uid-1.webp"
-    lock_held = False
+    calls: list[tuple[str, Any]] = []
 
-    @asynccontextmanager
-    async def lifecycle_guard(_session_factory, key: str):
-        nonlocal lock_held
+    async def acquire_lock(db: Any, key: str) -> None:
         assert key == expected_key
-        assert not lock_held
-        lock_held = True
-        try:
-            yield
-        finally:
-            lock_held = False
+        calls.append(("lock", db))
 
     async def upload_thumbnail(_path, key: str, **_kwargs) -> None:
         assert key == expected_key
-        assert lock_held, "thumbnail write escaped the storage lifecycle fence"
+        calls.append(("write", None))
 
-    async def publish_thumbnail(_worker_ctx, *, upload_id: str, update_values: dict) -> bool:
+    async def publish_thumbnail(
+        _worker_ctx, db: Any, *, upload_id: str, update_values: dict
+    ) -> bool:
         assert upload_id == "uid-1"
         assert update_values["thumbnail_key"] == expected_key
-        assert lock_held, "thumbnail publication escaped the storage lifecycle fence"
+        calls.append(("publish", db))
         return True
 
     with (
@@ -610,8 +606,8 @@ async def test_post_scan_holds_thumbnail_lifecycle_lock_through_publication() ->
             AsyncMock(return_value="/tmp/thumb.webp"),
         ),
         patch(
-            "app.workers.process_upload_post_scan.storage_lifecycle_lock",
-            new=lifecycle_guard,
+            "app.workers.process_upload_post_scan.acquire_storage_lifecycle_xact_lock",
+            new=acquire_lock,
         ),
         patch(
             "app.workers.process_upload_post_scan.upload_file_multipart",
@@ -634,7 +630,8 @@ async def test_post_scan_holds_thumbnail_lifecycle_lock_through_publication() ->
         repo.maybe_dispatch_webhook = AsyncMock()
         await process_upload_post_scan(ctx, **_post_scan_kwargs())
 
-    assert not lock_held
+    assert [name for name, _db in calls] == ["lock", "write", "publish"]
+    assert calls[0][1] is calls[2][1]
 
 
 @pytest.mark.asyncio
@@ -947,7 +944,7 @@ async def test_pipeline_cancellation_releases_quarantine_quota() -> None:
 
     redis = AsyncMock()
     pipeline = UploadPipeline(
-        WorkerContext(redis=redis, db_sessionmaker=None, job_try=1),
+        WorkerContext(redis=redis, db_sessionmaker=idle_sessionmaker(), job_try=1),
         user_id="user-1",
         upload_id="upload-1",
         quarantine_key="quarantine/user-1/upload-1/file.pdf",
@@ -1145,11 +1142,13 @@ async def test_post_scan_result_is_refused(
             db_session, uuid.uuid4(), status=status, cas_ref_count=cas_ref_count
         )
 
-    assert not await _publish_postprocessed_upload(
-        WorkerContext(redis=redis, db_sessionmaker=database.async_session_factory),
-        upload_id=upload.upload_id if upload else "missing",
-        update_values={"processing_status": "complete", "thumbnail_status": "ok"},
-    )
+    async with database.async_session_factory() as db:
+        assert not await _publish_postprocessed_upload(
+            WorkerContext(redis=redis, db_sessionmaker=database.async_session_factory),
+            db,
+            upload_id=upload.upload_id if upload else "missing",
+            update_values={"processing_status": "complete", "thumbnail_status": "ok"},
+        )
 
     if upload is not None:
         await db_session.refresh(upload)

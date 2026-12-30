@@ -73,8 +73,8 @@ Each file directly in `workers/` is one job or one family of jobs, named after i
 
 - Objects under `cas/` are shared. Only the orphan cleanup deletes them, after
   `storage_key_is_live`.
-- Hold the lifecycle lock of a key from the object write to the commit of the row
-  that owns it.
+- Take the lifecycle lock of a key before you write the object, in the transaction that
+  commits the row that owns it. A lock on another connection can be lost unnoticed.
 - Commit the row that owns an object before you release its storage reservation.
 
 See [ADR 001](adr/001-cas-deduplication.md) for the reasons.

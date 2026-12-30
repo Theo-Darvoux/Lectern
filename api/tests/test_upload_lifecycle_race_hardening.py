@@ -20,6 +20,7 @@ from app.models.upload import Upload
 from app.models.user import User, UserRole
 from app.workers.upload.context import WorkerContext
 from app.workers.upload.repository import UploadWorkerRepository
+from tests.worker_sessions import idle_sessionmaker
 
 
 async def _create_user_and_upload(
@@ -522,7 +523,7 @@ async def test_worker_cancellation_after_publish_blocks_clean_and_post_scan() ->
     from app.workers.upload.pipeline import UploadPipeline
 
     redis = AsyncMock()
-    ctx = WorkerContext(redis=redis, db_sessionmaker=AsyncMock(), job_try=1)
+    ctx = WorkerContext(redis=redis, db_sessionmaker=idle_sessionmaker(), job_try=1)
     pipeline = UploadPipeline(
         ctx,
         user_id=str(uuid.uuid4()),
@@ -559,7 +560,6 @@ async def test_worker_cancellation_after_publish_blocks_clean_and_post_scan() ->
     arq_pool = AsyncMock()
     with (
         patch("app.workers.upload.lifecycle_lock.redis_lock", no_op_lock),
-        patch("app.workers.upload.pipeline.storage_lifecycle_lock", no_op_lock),
         patch(
             "app.workers.upload.pipeline.run_finalize_storage",
             new=AsyncMock(return_value=final_result),

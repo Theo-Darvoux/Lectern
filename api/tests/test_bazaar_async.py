@@ -14,6 +14,7 @@ import pytest
 
 from app.workers.upload.context import WorkerContext
 from app.workers.upload.stages.bazaar import run_bazaar_check
+from tests.worker_sessions import idle_sessionmaker
 
 # ── Helpers ───────────────────────────────────────────────────────────────────
 
@@ -109,7 +110,7 @@ async def test_pipeline_rejects_bazaar_hit_before_clean_even_when_async_enabled(
     scanner.check_malwarebazaar = AsyncMock(return_value="Win32.Test.Malware")
     ctx = WorkerContext(
         redis=mock_redis,
-        db_sessionmaker=None,
+        db_sessionmaker=idle_sessionmaker(),
         job_try=1,
         scanner=scanner,
     )
@@ -150,8 +151,11 @@ async def test_pipeline_rejects_bazaar_hit_before_clean_even_when_async_enabled(
         mock_settings.upload_pipeline_max_seconds = 600
         pipeline.cache = MagicMock()
         pipeline.cache.emit_event = AsyncMock()
+        pipeline.cache.is_cancelled = AsyncMock(return_value=False)
         pipeline.repo = MagicMock()
         pipeline.repo.publish_clean_upload = AsyncMock()
+        pipeline.repo.is_upload_cancelled = AsyncMock(return_value=False)
+        pipeline.repo.dispatch_durable_jobs = AsyncMock()
         pipeline.repo.update_upload_status = AsyncMock()
         pipeline.repo.update_processing_status = AsyncMock()
 
@@ -185,7 +189,9 @@ async def test_pipeline_caches_clean_bazaar_verdict_without_background_enqueue(
 
     scanner = MagicMock()
     scanner.check_malwarebazaar = AsyncMock(return_value=None)
-    ctx = WorkerContext(redis=mock_redis, db_sessionmaker=None, job_try=1, scanner=scanner)
+    ctx = WorkerContext(
+        redis=mock_redis, db_sessionmaker=idle_sessionmaker(), job_try=1, scanner=scanner
+    )
     pipeline = UploadPipeline(
         ctx,
         user_id="user-123",
@@ -225,15 +231,18 @@ async def test_pipeline_caches_clean_bazaar_verdict_without_background_enqueue(
         mock_settings.upload_pipeline_max_seconds = 600
         pipeline.cache = MagicMock()
         pipeline.cache.emit_event = AsyncMock()
+        pipeline.cache.is_cancelled = AsyncMock(return_value=False)
         pipeline.repo = MagicMock()
         pipeline.repo.publish_clean_upload = AsyncMock()
+        pipeline.repo.is_upload_cancelled = AsyncMock(return_value=False)
+        pipeline.repo.dispatch_durable_jobs = AsyncMock()
         pipeline.repo.update_upload_status = AsyncMock()
         pipeline.repo.update_processing_status = AsyncMock()
 
         await pipeline._fast_finalize_and_enqueue_post_scan()
 
-    enqueued_job_names = [call.args[0] for call in arq_pool_mock.enqueue_job.call_args_list]
-    assert enqueued_job_names == ["process_upload_post_scan"]
+    pipeline.repo.dispatch_durable_jobs.assert_awaited_once()
+    arq_pool_mock.enqueue_job.assert_not_awaited()
     scanner.check_malwarebazaar.assert_awaited_once_with(
         "deadbeef" * 8,
         "file.pdf",
@@ -255,7 +264,9 @@ async def test_fail_closed_bazaar_error_prevents_publication(mock_redis: AsyncMo
 
     scanner = MagicMock()
     scanner.check_malwarebazaar = AsyncMock(side_effect=RuntimeError("Bazaar unavailable"))
-    ctx = WorkerContext(redis=mock_redis, db_sessionmaker=None, job_try=1, scanner=scanner)
+    ctx = WorkerContext(
+        redis=mock_redis, db_sessionmaker=idle_sessionmaker(), job_try=1, scanner=scanner
+    )
     pipeline = UploadPipeline(
         ctx,
         user_id="user-123",
@@ -307,7 +318,9 @@ async def test_fail_closed_bazaar_retries_transient_outage(mock_redis: AsyncMock
         ]
     )
     pipeline = UploadPipeline(
-        WorkerContext(redis=mock_redis, db_sessionmaker=None, job_try=1, scanner=scanner),
+        WorkerContext(
+            redis=mock_redis, db_sessionmaker=idle_sessionmaker(), job_try=1, scanner=scanner
+        ),
         user_id="user-123",
         upload_id="upload-abc",
         quarantine_key="quarantine/user-123/upload-abc/file.pdf",
@@ -345,7 +358,9 @@ async def test_fail_closed_bazaar_exhaustion_has_retryable_error(mock_redis: Asy
         side_effect=ServiceUnavailableError("Bazaar unavailable")
     )
     pipeline = UploadPipeline(
-        WorkerContext(redis=mock_redis, db_sessionmaker=None, job_try=1, scanner=scanner),
+        WorkerContext(
+            redis=mock_redis, db_sessionmaker=idle_sessionmaker(), job_try=1, scanner=scanner
+        ),
         user_id="user-123",
         upload_id="upload-abc",
         quarantine_key="quarantine/user-123/upload-abc/file.pdf",
@@ -382,7 +397,9 @@ async def test_fail_open_bazaar_outage_is_not_cached_as_clean(mock_redis: AsyncM
         side_effect=ServiceUnavailableError("Bazaar unavailable")
     )
     pipeline = UploadPipeline(
-        WorkerContext(redis=mock_redis, db_sessionmaker=None, job_try=1, scanner=scanner),
+        WorkerContext(
+            redis=mock_redis, db_sessionmaker=idle_sessionmaker(), job_try=1, scanner=scanner
+        ),
         user_id="user-123",
         upload_id="upload-abc",
         quarantine_key="quarantine/user-123/upload-abc/file.pdf",

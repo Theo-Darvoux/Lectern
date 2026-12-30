@@ -249,18 +249,6 @@ async def test_webhook_skipped_when_no_url() -> None:
 
 
 @pytest.mark.asyncio
-async def test_webhook_skipped_when_no_session_factory() -> None:
-    from app.workers.webhook_dispatch import dispatch_webhook
-
-    with patch(
-        "app.workers.webhook_dispatch.post_pinned_https", new_callable=AsyncMock
-    ) as mock_post:
-        await dispatch_webhook({}, upload_id="some-id")
-
-    mock_post.assert_not_called()
-
-
-@pytest.mark.asyncio
 @pytest.mark.parametrize(("job_try", "delay"), [(1, 30), (2, 120)])
 async def test_webhook_retries_on_5xx(job_try: int, delay: int) -> None:
     from app.workers.webhook_dispatch import dispatch_webhook

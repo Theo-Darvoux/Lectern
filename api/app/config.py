@@ -98,8 +98,7 @@ class Settings(BaseSettings):
     legal_version: str = "1.0"
 
     database_url: str = "postgresql+asyncpg://lectern:lectern@localhost:5432/lectern"
-    # CAS physical-mutation fencing uses PostgreSQL session advisory locks.
-    # Transaction-pooled proxies cannot preserve that identity across COMMIT.
+    # Transaction-pooled proxies are refused: the application is not tested behind one.
     database_pool_mode: Literal["session", "transaction"] = "session"
 
     redis_url: str = "redis://localhost:6379/0"
@@ -310,7 +309,7 @@ class Settings(BaseSettings):
     def _check_secrets(self) -> "Settings":
         if self.database_url.startswith("postgresql") and self.database_pool_mode != "session":
             raise ValueError(
-                "DATABASE_POOL_MODE=transaction is incompatible with CAS process fencing; "
+                "DATABASE_POOL_MODE=transaction is not supported; "
                 "use a direct PostgreSQL connection or a session-pooled proxy."
             )
 

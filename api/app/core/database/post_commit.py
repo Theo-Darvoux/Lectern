@@ -30,13 +30,11 @@ COMPLETION_TRACKED_JOB_NAMES = frozenset(
         "index_directory",
         "index_directories_batch",
         "delete_storage_objects",
-        "release_cas_references",
     }
 )
 _COMPLETION_ACK_LEASE_SECONDS = 300
 _ALLOWED_JOB_NAMES = frozenset(
     {
-        "add_cas_references",
         "delete_indexed_item",
         "delete_storage_objects",
         "dispatch_webhook",
@@ -46,7 +44,6 @@ _ALLOWED_JOB_NAMES = frozenset(
         "index_materials_batch",
         "process_upload",
         "process_upload_post_scan",
-        "release_cas_references",
         "release_storage_reservations",
         "release_upload_quota",
     }

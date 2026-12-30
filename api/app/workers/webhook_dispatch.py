@@ -32,15 +32,19 @@ import json
 import logging
 import uuid
 from datetime import UTC, datetime
-from typing import Any
+
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.config import settings
 from app.core.observability.metrics import upload_webhook_total
 from app.core.security.url_validation import (
     PinnedRequestError,
+    ResolvedHttpsUrl,
     post_pinned_https,
     resolve_safe_url_async,
 )
+from app.models.upload import Upload
 from app.workers.retry import retry_unless_exhausted
 from app.workers.upload.context import WorkerContext
 from app.workers.upload.lifecycle_lock import upload_lifecycle_guard
@@ -65,8 +69,65 @@ def _sign(body: bytes) -> str:
     return f"sha256={sig}"
 
 
+async def _delivery_target(upload: Upload | None, upload_id: str) -> ResolvedHttpsUrl | None:
+    """Return where to deliver, or ``None`` when the upload has no webhook to send."""
+    if upload is None:
+        logger.warning("dispatch_webhook: Upload %s not found in DB — skipping", upload_id)
+        return None
+    if not upload.webhook_url:
+        return None
+    if upload.status not in ("clean", "applied") or not upload.final_key:
+        logger.info(
+            "dispatch_webhook: upload %s is no longer publishable (status=%s) — skipping",
+            upload_id,
+            upload.status,
+        )
+        return None
+    if (
+        upload.status == "clean"
+        and upload.final_key.startswith("cas/")
+        and int(upload.cas_ref_count or 0) <= 0
+    ):
+        logger.info(
+            "dispatch_webhook: upload %s no longer owns its CAS object — skipping", upload_id
+        )
+        return None
+
+    target = await resolve_safe_url_async(upload.webhook_url)
+    if target is None:
+        # Callback URLs commonly contain provider capabilities in their
+        # query string. Never serialize the configured URL into logs.
+        logger.warning("dispatch_webhook: invalid webhook URL for upload %s — skipping", upload_id)
+    return target
+
+
+def _signed_request(upload: Upload) -> tuple[bytes, dict[str, str]]:
+    """Build the body and headers of one delivery."""
+    payload = {
+        "event": "upload.complete",
+        "upload_id": upload.upload_id,
+        # Applied uploads transferred ownership into MaterialVersion, but
+        # the immutable event being delivered is still upload completion.
+        "status": "clean",
+        "file_key": upload.final_key,
+        "mime_type": upload.mime_type,
+        "size": upload.size_bytes,
+        "sha256": upload.sha256,
+        "timestamp": datetime.now(UTC).isoformat(),
+    }
+    body = json.dumps(payload, separators=(",", ":")).encode()
+    headers = {
+        "Content-Type": "application/json",
+        "X-Lectern-Signature": _sign(body),
+        "X-Lectern-Delivery": str(uuid.uuid4()),
+        "X-Lectern-Event": "upload.complete",
+        "User-Agent": "Lectern-Webhook/1.0",
+    }
+    return body, headers
+
+
 async def _deliver_webhook_once(
-    session_factory: Any,
+    session_factory: async_sessionmaker[AsyncSession],
     *,
     upload_id: str,
     attempt: int,
@@ -77,103 +138,43 @@ async def _deliver_webhook_once(
     delivered or authoritatively skipped. Database failures propagate so the caller
     can retry instead of silently losing the completion event.
     """
-    from sqlalchemy import select
-
-    from app.models.upload import Upload
-
     async with session_factory() as session:
-        row = await session.scalar(
+        upload = await session.scalar(
             select(Upload).where(Upload.upload_id == upload_id).with_for_update()
         )
-        if row is None:
-            logger.warning("dispatch_webhook: Upload %s not found in DB — skipping", upload_id)
-            upload_webhook_total.labels(outcome="skipped").inc()
-            return None
-        if not row.webhook_url:
-            upload_webhook_total.labels(outcome="skipped").inc()
-            return None
-        if row.status not in ("clean", "applied") or not row.final_key:
-            logger.info(
-                "dispatch_webhook: upload %s is no longer publishable (status=%s) — skipping",
-                upload_id,
-                row.status,
-            )
-            upload_webhook_total.labels(outcome="skipped").inc()
-            return None
-        if (
-            row.status == "clean"
-            and row.final_key.startswith("cas/")
-            and int(row.cas_ref_count or 0) <= 0
-        ):
-            logger.info(
-                "dispatch_webhook: upload %s no longer owns its CAS object — skipping",
-                upload_id,
-            )
+        target = await _delivery_target(upload, upload_id)
+        if upload is None or target is None:
             upload_webhook_total.labels(outcome="skipped").inc()
             return None
 
-        resolved_target = await resolve_safe_url_async(row.webhook_url)
-        if resolved_target is None:
-            # Callback URLs commonly contain provider capabilities in their
-            # query string. Never serialize the configured URL into logs.
-            logger.warning(
-                "dispatch_webhook: invalid webhook URL for upload %s — skipping",
-                upload_id,
-            )
-            upload_webhook_total.labels(outcome="skipped").inc()
-            return None
-
-        payload = {
-            "event": "upload.complete",
-            "upload_id": row.upload_id,
-            # Applied uploads transferred ownership into MaterialVersion, but
-            # the immutable event being delivered is still upload completion.
-            "status": "clean",
-            "file_key": row.final_key,
-            "mime_type": getattr(row, "mime_type", None),
-            "size": getattr(row, "size_bytes", None),
-            "sha256": row.sha256,
-            "timestamp": datetime.now(UTC).isoformat(),
-        }
-        body = json.dumps(payload, separators=(",", ":")).encode()
-        headers = {
-            "Content-Type": "application/json",
-            "X-Lectern-Signature": _sign(body),
-            "X-Lectern-Delivery": str(uuid.uuid4()),
-            "X-Lectern-Event": "upload.complete",
-            "User-Agent": "Lectern-Webhook/1.0",
-        }
-
+        body, headers = _signed_request(upload)
         try:
             response = await post_pinned_https(
-                resolved_target,
-                content=body,
-                headers=headers,
-                timeout=_TIMEOUT_SECONDS,
+                target, content=body, headers=headers, timeout=_TIMEOUT_SECONDS
             )
         except PinnedRequestError:
             # aiohttp exception strings can include the full request URL.
             return "pinned HTTPS request failed"
 
-        if response.is_success:
-            logger.info(
-                "Webhook delivered for upload %s (attempt %d/%d, status %d)",
-                upload_id,
-                attempt,
-                _MAX_ATTEMPTS,
-                response.status_code,
-            )
-            upload_webhook_total.labels(outcome="success").inc()
-            return None
-        if response.status_code < 500:
-            logger.warning(
-                "Webhook HTTP %d for upload %s (permanent, not retrying)",
-                response.status_code,
-                upload_id,
-            )
-            upload_webhook_total.labels(outcome="http_error").inc()
-            return None
-        return f"HTTP {response.status_code}"
+    if response.is_success:
+        logger.info(
+            "Webhook delivered for upload %s (attempt %d/%d, status %d)",
+            upload_id,
+            attempt,
+            _MAX_ATTEMPTS,
+            response.status_code,
+        )
+        upload_webhook_total.labels(outcome="success").inc()
+        return None
+    if response.status_code < 500:
+        logger.warning(
+            "Webhook HTTP %d for upload %s (permanent, not retrying)",
+            response.status_code,
+            upload_id,
+        )
+        upload_webhook_total.labels(outcome="http_error").inc()
+        return None
+    return f"HTTP {response.status_code}"
 
 
 async def dispatch_webhook(ctx: dict, *, upload_id: str, attempt: int | None = None) -> None:  # type: ignore[type-arg]
@@ -181,20 +182,13 @@ async def dispatch_webhook(ctx: dict, *, upload_id: str, attempt: int | None = N
 
     ``attempt`` is ignored; jobs and dead letters from older versions still pass it.
     """
-    session_factory = ctx.get("db_sessionmaker")
-    if session_factory is None:
-        logger.warning(
-            "dispatch_webhook: no db_sessionmaker in ctx — skipping upload %s", upload_id
-        )
-        upload_webhook_total.labels(outcome="skipped").inc()
-        return
-
-    job_try = int(ctx.get("job_try", 1))
+    worker_ctx = WorkerContext.from_arq_ctx(ctx)
+    job_try = worker_ctx.job_try
     cause: Exception | None = None
     try:
-        async with upload_lifecycle_guard(ctx["redis"], upload_id):
+        async with upload_lifecycle_guard(worker_ctx.redis, upload_id):
             failure = await _deliver_webhook_once(
-                session_factory, upload_id=upload_id, attempt=job_try
+                worker_ctx.db_sessionmaker, upload_id=upload_id, attempt=job_try
             )
     except Exception as exc:
         cause = exc
@@ -217,7 +211,7 @@ async def dispatch_webhook(ctx: dict, *, upload_id: str, attempt: int | None = N
     logger.error("Webhook delivery failed for upload %s after %d attempts", upload_id, job_try)
     upload_webhook_total.labels(outcome="network_error").inc()
 
-    repo = UploadWorkerRepository(WorkerContext.from_arq_ctx(ctx))
+    repo = UploadWorkerRepository(worker_ctx)
     await repo.insert_dead_letter(
         upload_id=upload_id,
         job_name="dispatch_webhook",

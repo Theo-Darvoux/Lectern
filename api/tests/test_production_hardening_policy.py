@@ -175,7 +175,7 @@ def test_self_hosted_delivery_uses_hardened_runtime_and_production_storage_endpo
     assert 'throw new Error("WORKER_ZIP_HMAC_SECRET must contain at least 32 bytes")' in server
 
 
-def test_postgresql_transaction_pooling_is_rejected_for_cas_session_fencing() -> None:
+def test_postgresql_transaction_pooling_is_rejected() -> None:
     with pytest.raises(ValueError, match="DATABASE_POOL_MODE=transaction"):
         Settings(
             _env_file=None,

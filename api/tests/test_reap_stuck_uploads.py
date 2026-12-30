@@ -179,6 +179,7 @@ async def test_post_scan_job_still_in_the_outbox_is_not_stuck(db_session: AsyncS
     row = await _add(db_session, age=timedelta(0), status="processing")
     repo = _repo()
     assert await repo.publish_clean_upload(
+        db_session,
         row.upload_id,
         sha256="a" * 64,
         content_sha256="b" * 64,
@@ -196,12 +197,14 @@ async def test_publication_sets_the_stage_and_cannot_be_undone(db_session: Async
     repo = _repo()
     assert not await repo.is_published(row.upload_id)
     assert await repo.publish_clean_upload(
+        db_session,
         row.upload_id,
         sha256="a" * 64,
         content_sha256="b" * 64,
         final_key="cas/published",
         cas_key="upload:cas:published",
         cas_ref_count=1,
+        post_scan_kwargs={"upload_id": row.upload_id},
     )
     await db_session.refresh(row)
     assert (row.status, row.pipeline_stage) == ("clean", PUBLISHED_STAGE)

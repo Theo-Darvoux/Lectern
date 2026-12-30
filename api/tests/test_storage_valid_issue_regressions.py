@@ -10,6 +10,7 @@ import pytest
 from app.config import settings
 from app.workers.upload.exceptions import UploadError
 from app.workers.upload.pipeline import UploadPipeline
+from tests.worker_sessions import idle_sessionmaker
 
 _MIB = 1024 * 1024
 
@@ -36,7 +37,8 @@ def _minimal_finalize_pipeline(timeout_seconds: float) -> UploadPipeline:
     )
     pipeline._elapsed = lambda: float(settings.upload_pipeline_max_seconds)  # type: ignore[method-assign]
     pipeline.emit_status = AsyncMock()  # type: ignore[method-assign]
-    pipeline.ctx = SimpleNamespace(db_sessionmaker=None)
+    pipeline._check_cancellation = AsyncMock()  # type: ignore[method-assign]
+    pipeline.ctx = SimpleNamespace(db_sessionmaker=idle_sessionmaker())
     pipeline.pf = SimpleNamespace(sha256=AsyncMock(return_value="a" * 64))  # type: ignore[assignment]
     pipeline.user_id = "user"
     pipeline.upload_id = "upload"

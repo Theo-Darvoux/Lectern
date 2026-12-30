@@ -3,13 +3,11 @@
 from __future__ import annotations
 
 import hashlib
-from collections.abc import AsyncGenerator
-from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from sqlalchemy import ColumnElement, CompoundSelect, or_, select, text, union_all
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import settings
 from app.models.cas_staging_claim import CasStagingClaim
@@ -36,7 +34,12 @@ def _storage_lifecycle_lock_key(file_key: str) -> int:
 
 
 async def acquire_storage_lifecycle_xact_lock(db: AsyncSession, file_key: str) -> None:
-    """Serialize managed-object publication/deletion for the current transaction."""
+    """Serialize publication and deletion of a managed object until ``db`` commits.
+
+    A publisher takes the lock before it writes the object and commits the owning row in
+    this same transaction. If the connection drops in between, PostgreSQL frees the lock
+    and the commit fails with it, so no row can name an object that cleanup deleted.
+    """
     if not _is_lifecycle_key(file_key):
         return
     dialect = db.get_bind().dialect.name
@@ -47,40 +50,6 @@ async def acquire_storage_lifecycle_xact_lock(db: AsyncSession, file_key: str) -
         )
     elif dialect != "sqlite":
         raise RuntimeError(f"Unsupported database dialect for storage lifecycle locking: {dialect}")
-
-
-@asynccontextmanager
-async def storage_lifecycle_lock(
-    session_factory: async_sessionmaker[AsyncSession] | None,
-    file_key: str,
-) -> AsyncGenerator[None, None]:
-    """Hold a session-level object lock across storage I/O and DB publication.
-
-    Workers write CAS/thumbnail bytes before publishing the authoritative Upload row.
-    A transaction-scoped lock cannot span those independently managed operations, so
-    workers use a PostgreSQL session advisory lock. Request/cleanup transactions use
-    :func:`acquire_storage_lifecycle_xact_lock`; both lock forms conflict on the same key.
-    """
-    if session_factory is None or not _is_lifecycle_key(file_key):
-        yield
-        return
-
-    async with session_factory() as db:
-        dialect = db.get_bind().dialect.name
-        if dialect == "sqlite":
-            yield
-            return
-        if dialect != "postgresql":
-            raise RuntimeError(
-                f"Unsupported database dialect for storage lifecycle locking: {dialect}"
-            )
-
-        lock_key = _storage_lifecycle_lock_key(file_key)
-        await db.execute(text("SELECT pg_advisory_lock(:lock_key)"), {"lock_key": lock_key})
-        try:
-            yield
-        finally:
-            await db.execute(text("SELECT pg_advisory_unlock(:lock_key)"), {"lock_key": lock_key})
 
 
 def upload_holds_cas_object(now: datetime) -> ColumnElement[bool]:

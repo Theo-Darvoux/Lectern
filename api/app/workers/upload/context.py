@@ -11,7 +11,7 @@ class WorkerContext:
     """Structured context for upload worker tasks, replacing raw dict."""
 
     redis: RedisClient
-    db_sessionmaker: async_sessionmaker[AsyncSession] | None
+    db_sessionmaker: async_sessionmaker[AsyncSession]
     job_try: int = 1
     scanner: Any | None = None
 
@@ -19,7 +19,7 @@ class WorkerContext:
     def from_arq_ctx(cls, ctx: dict[str, Any]) -> "WorkerContext":
         return cls(
             redis=ctx["redis"],
-            db_sessionmaker=ctx.get("db_sessionmaker"),
+            db_sessionmaker=ctx["db_sessionmaker"],
             job_try=ctx.get("job_try", 1),
             scanner=ctx.get("scanner"),
         )

@@ -42,8 +42,6 @@ async def trigger_pending_auto_merges(ctx: WorkerContext, cas_s3_key: str) -> No
     the contribution.
     """
     session_factory = ctx.db_sessionmaker
-    if session_factory is None:
-        return
 
     try:
         candidate = await _find_candidate(session_factory, cas_s3_key)

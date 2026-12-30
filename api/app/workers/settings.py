@@ -23,9 +23,7 @@ from app.workers.reap_stuck_uploads import reap_stuck_uploads
 from app.workers.recalculate_thumbnail import recalculate_thumbnail
 from app.workers.reconcile_multipart import reconcile_multipart_uploads
 from app.workers.storage_ops import (
-    add_cas_references,
     delete_storage_objects,
-    release_cas_references,
     release_storage_reservations,
     release_upload_quota,
 )
@@ -143,8 +141,6 @@ class WorkerSettings:
         index_directories_batch,
         delete_indexed_item,
         delete_storage_objects,
-        add_cas_references,
-        release_cas_references,
         release_storage_reservations,
         release_upload_quota,
         process_upload,

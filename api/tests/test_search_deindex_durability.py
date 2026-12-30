@@ -141,10 +141,6 @@ async def test_deindex_worker_acks_only_after_meili_task_succeeds(db_session: As
         ("index_directory", [str(uuid.uuid4())]),
         ("index_directories_batch", [[str(uuid.uuid4())]]),
         ("delete_storage_objects", [["avatars/user/avatar.webp"]]),
-        (
-            "release_cas_references",
-            [[{"sha256": "a" * 64, "operation_id": "release-once"}]],
-        ),
     ],
 )
 async def test_external_effect_jobs_dispatch_with_completion_ack_target(
@@ -257,27 +253,6 @@ async def test_storage_delete_outbox_survives_worker_failure_until_retry(
     await db_session.refresh(outbox)
     assert outbox.completed_at is not None
     assert outbox.last_error is None
-
-
-@pytest.mark.asyncio
-async def test_cas_release_from_an_older_version_is_acknowledged(
-    db_session: AsyncSession,
-) -> None:
-    from app.workers.storage_ops import release_cas_references
-
-    references = [{"sha256": "b" * 64, "operation_id": "hard-delete-release"}]
-    outbox = OutboxJob(job_name="release_cas_references", args=[references])
-    db_session.add(outbox)
-    await db_session.commit()
-
-    await release_cas_references(
-        {"db_sessionmaker": db_core.async_session_factory},
-        references,
-        outbox_id=str(outbox.id),
-    )
-
-    await db_session.refresh(outbox)
-    assert outbox.completed_at is not None
 
 
 @pytest.mark.asyncio

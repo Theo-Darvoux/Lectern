@@ -1,5 +1,6 @@
 """Regression tests for upload retry, resume, quota, and admission invariants."""
 
+import contextlib
 import json
 import uuid
 from pathlib import Path
@@ -22,13 +23,16 @@ from app.workers.upload.exceptions import UploadError
 from app.workers.upload.pipeline import UploadPipeline
 from app.workers.upload.stages.bazaar import run_bazaar_check
 from tests.test_tus import _auth_headers, _create_user
+from tests.worker_sessions import idle_sessionmaker
 
 _PART = 8 * 1024 * 1024
 
 
 def _pipeline(*, job_try: int = 1, scanner: Any = None) -> UploadPipeline:
     pipeline = UploadPipeline(
-        WorkerContext(redis=AsyncMock(), db_sessionmaker=None, job_try=job_try, scanner=scanner),
+        WorkerContext(
+            redis=AsyncMock(), db_sessionmaker=idle_sessionmaker(), job_try=job_try, scanner=scanner
+        ),
         user_id="user-1",
         upload_id="upload-1",
         quarantine_key="quarantine/user-1/upload-1/file.pdf",
@@ -44,6 +48,7 @@ def _pipeline(*, job_try: int = 1, scanner: Any = None) -> UploadPipeline:
     pipeline.repo.is_upload_cancelled = AsyncMock(return_value=False)
     pipeline.repo.update_upload_status = AsyncMock(return_value=True)
     pipeline.repo.insert_dead_letter = AsyncMock()
+    pipeline.repo.dispatch_durable_jobs = AsyncMock()
     return pipeline
 
 
@@ -173,8 +178,9 @@ async def test_reservation_is_released_only_after_the_publication_commit(
         patch(
             "app.workers.upload.pipeline.run_finalize_storage", AsyncMock(return_value=finalized)
         ),
-        patch("app.core.database.redis.arq_pool", AsyncMock()),
+        patch("app.workers.upload.pipeline.upload_lifecycle_guard", MagicMock()) as guard,
     ):
+        guard.return_value = contextlib.nullcontext()
         if published:
             await pipeline._fast_finalize_and_enqueue_post_scan()
         else:
