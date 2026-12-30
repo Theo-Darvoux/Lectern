@@ -1,7 +1,7 @@
 """Webhook dispatch ARQ job.
 
 Reads an Upload row, signs a JSON payload with HMAC-SHA256, and POSTs it to the
-registered webhook_url.  Retries with exponential back-off up to 3 times.
+registered webhook_url. Makes up to 3 attempts, then writes a dead letter.
 
 Payload shape
 -------------
@@ -26,10 +26,8 @@ The HMAC is computed over the UTF-8-encoded JSON body using the webhook secret
 (``settings.webhook_secret``, which falls back to ``settings.secret_key``).
 """
 
-import contextlib
 import hashlib
 import hmac
-import inspect
 import json
 import logging
 import uuid
@@ -45,11 +43,14 @@ from app.core.security.url_validation import (
     resolve_safe_url_async,
 )
 from app.routers.upload.cancellation import upload_lifecycle_lock_name
+from app.workers.retry import retry_unless_exhausted
+from app.workers.upload.context import WorkerContext
+from app.workers.upload.repository import UploadWorkerRepository
 
 logger = logging.getLogger(__name__)
 
-_MAX_ATTEMPTS = 3
-_BACKOFF_SECONDS = (30, 120, 480)  # 30s, 2m, 8m — ARQ-deferred between attempts
+_RETRY_DELAYS = (30, 120)  # seconds before the second and third attempts
+_MAX_ATTEMPTS = len(_RETRY_DELAYS) + 1
 _TIMEOUT_SECONDS = 10.0
 
 
@@ -74,8 +75,8 @@ async def _deliver_webhook_once(
     """Deliver while holding the authoritative upload row lock.
 
     Returning a string requests a deferred retry. ``None`` means the attempt was
-    delivered or authoritatively skipped. Database failures propagate so ARQ can
-    retry instead of silently losing the completion event.
+    delivered or authoritatively skipped. Database failures propagate so the caller
+    can retry instead of silently losing the completion event.
     """
     from sqlalchemy import select
 
@@ -176,8 +177,11 @@ async def _deliver_webhook_once(
         return f"HTTP {response.status_code}"
 
 
-async def dispatch_webhook(ctx: dict, *, upload_id: str, attempt: int = 1) -> None:  # type: ignore[type-arg]
-    """Deliver one immutable completion event serialized with terminal transitions."""
+async def dispatch_webhook(ctx: dict, *, upload_id: str, attempt: int | None = None) -> None:  # type: ignore[type-arg]
+    """Deliver one immutable completion event serialized with terminal transitions.
+
+    ``attempt`` is ignored; jobs and dead letters from older versions still pass it.
+    """
     session_factory = ctx.get("db_sessionmaker")
     if session_factory is None:
         logger.warning(
@@ -186,81 +190,44 @@ async def dispatch_webhook(ctx: dict, *, upload_id: str, attempt: int = 1) -> No
         upload_webhook_total.labels(outcome="skipped").inc()
         return
 
-    coordination_redis = ctx.get("redis")
-    supports_lifecycle_lock = coordination_redis is not None and not inspect.iscoroutinefunction(
-        getattr(coordination_redis, "register_script", None)
-    )
-    lifecycle_guard = (
-        redis_lock(
-            cast(Any, coordination_redis),
+    job_try = int(ctx.get("job_try", 1))
+    cause: Exception | None = None
+    try:
+        async with redis_lock(
+            cast(Any, ctx["redis"]),
             upload_lifecycle_lock_name(upload_id),
             timeout=120.0,
             expire=300.0,
-        )
-        if supports_lifecycle_lock
-        else contextlib.nullcontext()
-    )
-
-    try:
-        async with lifecycle_guard:
-            transient_failure = await _deliver_webhook_once(
-                session_factory,
-                upload_id=upload_id,
-                attempt=attempt,
+        ):
+            failure = await _deliver_webhook_once(
+                session_factory, upload_id=upload_id, attempt=job_try
             )
     except Exception as exc:
-        logger.error("dispatch_webhook: delivery attempt failed for upload %s: %s", upload_id, exc)
-        raise
+        cause = exc
+        failure = f"{type(exc).__name__}: {exc}"
 
-    if transient_failure is None:
+    if failure is None:
         return
 
     # Retry scheduling happens after releasing all lifecycle/row locks. A
     # terminal transition may win before the retry, which then exits above.
     logger.warning(
-        "Webhook transient failure for upload %s (attempt %d/%d): %s",
-        upload_id,
-        attempt,
+        "Webhook attempt %d/%d failed for upload %s: %s",
+        job_try,
         _MAX_ATTEMPTS,
-        transient_failure,
+        upload_id,
+        failure,
     )
-    if attempt < _MAX_ATTEMPTS:
-        from datetime import timedelta
+    retry_unless_exhausted(job_try, _RETRY_DELAYS, cause)
 
-        backoff = _BACKOFF_SECONDS[attempt - 1]
-        arq = ctx.get("redis") or ctx.get("arq")
-        if arq is not None:
-            await arq.enqueue_job(
-                "dispatch_webhook",
-                upload_id=upload_id,
-                attempt=attempt + 1,
-                _defer_by=timedelta(seconds=backoff),
-            )
-            logger.info(
-                "Webhook re-enqueued for upload %s (attempt %d → %d, defer %ds)",
-                upload_id,
-                attempt,
-                attempt + 1,
-                backoff,
-            )
-            return
-
-    logger.error(
-        "Webhook delivery failed for upload %s after %d attempts", upload_id, _MAX_ATTEMPTS
-    )
+    logger.error("Webhook delivery failed for upload %s after %d attempts", upload_id, job_try)
     upload_webhook_total.labels(outcome="network_error").inc()
 
-    try:
-        from app.workers.upload.context import WorkerContext
-        from app.workers.upload.repository import UploadWorkerRepository
-
-        repo = UploadWorkerRepository(WorkerContext.from_arq_ctx(ctx))
-        await repo.insert_dead_letter(
-            upload_id=upload_id,
-            job_name="dispatch_webhook",
-            payload={"upload_id": upload_id, "attempt": attempt},
-            error=transient_failure,
-            attempts=attempt,
-        )
-    except Exception as dlq_exc:
-        logger.error("Failed to insert webhook dead letter for upload %s: %s", upload_id, dlq_exc)
+    repo = UploadWorkerRepository(WorkerContext.from_arq_ctx(ctx))
+    await repo.insert_dead_letter(
+        upload_id=upload_id,
+        job_name="dispatch_webhook",
+        payload={"upload_id": upload_id},
+        error=failure,
+        attempts=job_try,
+    )

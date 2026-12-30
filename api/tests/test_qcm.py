@@ -16,7 +16,11 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.common.exceptions import BadRequestError, ServiceUnavailableError
 from app.core.common.upload_errors import UploadErrorCode
-from app.core.database.post_commit import PostCommitKey, rollback_transaction_callbacks
+from app.core.database.post_commit import (
+    PostCommitKey,
+    finalize_transaction_callbacks,
+    rollback_transaction_callbacks,
+)
 from app.core.security.security import create_access_token
 from app.dependencies.rate_limit import rate_limit_uploads
 from app.models.cas_staging_claim import CasStagingClaim
@@ -429,7 +433,7 @@ def user() -> User:
 
 @pytest.mark.asyncio
 class TestStageEndpoint:
-    async def test_stage_rolls_back_cas_reference_when_database_transaction_fails(
+    async def test_stage_releases_capacity_when_database_transaction_fails(
         self,
         db_session: AsyncSession,
     ) -> None:
@@ -440,10 +444,8 @@ class TestStageEndpoint:
 
         with (
             patch("app.routers.qcm.storage_upload_file", new_callable=AsyncMock),
-            patch("app.routers.qcm.increment_cas_ref", new_callable=AsyncMock),
-            patch("app.routers.qcm.compensate_cas_increment", new_callable=AsyncMock) as compensate,
             patch("app.routers.qcm.reserve_storage_limit", new_callable=AsyncMock),
-            patch("app.routers.qcm.release_storage_reservation", new_callable=AsyncMock),
+            patch("app.routers.qcm.release_storage_reservation", new_callable=AsyncMock) as release,
         ):
             result = await stage_qcm(QCMStageRequest(data=_minimal_qcm()), user, db_session)
             claim = await db_session.scalar(
@@ -455,11 +457,7 @@ class TestStageEndpoint:
             await db_session.rollback()
             await rollback_transaction_callbacks(db_session)
 
-        compensate.assert_awaited_once_with(
-            ANY,
-            result.sha256,
-            operation_id=f"qcm-stage:{claim_id}",
-        )
+        release.assert_awaited_once_with(f"qcm-stage:{claim_id}:capacity", ANY)
 
     async def test_stage_valid_qcm(
         self, client: AsyncClient, db_session: AsyncSession, fake_redis_setup
@@ -471,7 +469,6 @@ class TestStageEndpoint:
         with (
             patch("app.routers.qcm.redis_client", fake_redis_setup),
             patch("app.routers.qcm.storage_upload_file", new_callable=AsyncMock) as mock_upload,
-            patch("app.routers.qcm.increment_cas_ref", new_callable=AsyncMock),
         ):
             mock_upload.return_value = None
             resp = await client.post(
@@ -540,7 +537,6 @@ class TestStageEndpoint:
         with (
             patch("app.routers.qcm.redis_client", fake_redis_setup),
             patch("app.routers.qcm.storage_upload_file", new_callable=AsyncMock),
-            patch("app.routers.qcm.increment_cas_ref", new_callable=AsyncMock),
         ):
             r1 = await client.post("/api/qcm/stage", json={"data": qcm}, headers=_auth(user))
             r2 = await client.post("/api/qcm/stage", json={"data": qcm}, headers=_auth(user))
@@ -564,7 +560,6 @@ class TestStageEndpoint:
         with (
             patch("app.routers.qcm.redis_client", fake_redis_setup),
             patch("app.routers.qcm.storage_upload_file", new_callable=AsyncMock),
-            patch("app.routers.qcm.increment_cas_ref", new_callable=AsyncMock),
         ):
             r1 = await client.post("/api/qcm/stage", json={"data": qcm_a}, headers=_auth(user))
             r2 = await client.post("/api/qcm/stage", json={"data": qcm_b}, headers=_auth(user))
@@ -624,7 +619,6 @@ class TestStageEndpoint:
         with (
             patch("app.routers.qcm.redis_client", fake_redis_setup),
             patch("app.routers.qcm.storage_upload_file", new_callable=AsyncMock) as mock_upload,
-            patch("app.routers.qcm.increment_cas_ref", new_callable=AsyncMock),
         ):
             mock_upload.return_value = None
             resp = await client.post(
@@ -638,7 +632,7 @@ class TestStageEndpoint:
         call_kwargs = mock_upload.call_args
         assert call_kwargs[0][1].startswith("cas/")  # file_key positional arg
 
-    async def test_stage_increments_cas_ref(
+    async def test_stage_records_a_claim_owning_the_object(
         self, client: AsyncClient, db_session: AsyncSession, fake_redis_setup
     ):
         user = _make_user()
@@ -648,7 +642,6 @@ class TestStageEndpoint:
         with (
             patch("app.routers.qcm.redis_client", fake_redis_setup),
             patch("app.routers.qcm.storage_upload_file", new_callable=AsyncMock),
-            patch("app.routers.qcm.increment_cas_ref", new_callable=AsyncMock) as mock_cas,
         ):
             resp = await client.post(
                 "/api/qcm/stage",
@@ -657,22 +650,14 @@ class TestStageEndpoint:
             )
 
         assert resp.status_code == 200
-        assert mock_cas.call_count == 1
-        # Verify initial_data contains expected fields
-        _, kwargs = mock_cas.call_args
-        initial = kwargs.get("initial_data", {}) or mock_cas.call_args[0][2]
-        assert initial.get("mime_type") == "application/vnd.lectern.qcm+json"
-        assert initial.get("file_name") == "qcm.qcm"
-        assert "ttl_seconds" not in kwargs
-
         claim = await db_session.scalar(
             select(CasStagingClaim).where(CasStagingClaim.sha256 == resp.json()["sha256"])
         )
         assert claim is not None
         assert claim.size_bytes == resp.json()["file_size"]
-        assert kwargs["operation_id"] == f"qcm-stage:{claim.id}"
+        assert claim.file_key == resp.json()["file_key"]
 
-    async def test_stage_reserves_capacity_before_storage_and_releases_after_cas_handoff(
+    async def test_stage_holds_capacity_until_the_claim_is_committed(
         self, db_session: AsyncSession
     ) -> None:
         user = _make_user()
@@ -687,22 +672,21 @@ class TestStageEndpoint:
         async def upload(*_args, **_kwargs):
             events.append("upload")
 
-        async def increment(*_args, **_kwargs):
-            events.append("increment")
-            return 1
-
         async def release(*_args, **_kwargs):
             events.append("release")
 
         with (
             patch("app.routers.qcm.reserve_storage_limit", side_effect=reserve) as reserve_mock,
             patch("app.routers.qcm.storage_upload_file", side_effect=upload),
-            patch("app.routers.qcm.increment_cas_ref", side_effect=increment),
             patch("app.routers.qcm.release_storage_reservation", side_effect=release),
         ):
             result = await stage_qcm(QCMStageRequest(data=_minimal_qcm()), user, db_session)
+            assert events == ["reserve", "upload"]
 
-        assert events == ["reserve", "upload", "increment", "release"]
+            await db_session.commit()
+            await finalize_transaction_callbacks(db_session)
+
+        assert events == ["reserve", "upload", "release"]
         reserve_args = reserve_mock.await_args
         assert reserve_args.args[0] == result.file_size
         assert str(reserve_args.args[1]).startswith("qcm-stage:")

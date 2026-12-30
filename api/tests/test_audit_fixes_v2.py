@@ -104,12 +104,7 @@ async def test_prune_accepts_valid_prefixes(
 
     token, _ = create_access_token(user_id=str(admin.id), role=admin.role.value, email=admin.email)
 
-    fake_rc = AsyncMock()
-    fake_rc.delete = AsyncMock()
-    with (
-        patch("app.routers.admin_storage.delete_object", new_callable=AsyncMock),
-        patch("app.routers.admin_storage.redis_client", fake_rc),
-    ):
+    with patch("app.routers.admin_storage.delete_object", new_callable=AsyncMock):
         response = await client.post(
             "/api/admin/storage/prune",
             json=["cas/abc123", "thumbnails/xyz.webp"],
@@ -343,40 +338,6 @@ async def test_admin_test_email_rejects_invalid_email(
         assert response.status_code == 422, f"Expected 422 for email: {bad_email!r}"
 
 
-# ── Issue #10: Corrupt storage usage fails closed ─────────────────────────────
-
-
-@pytest.mark.asyncio
-async def test_check_storage_limit_rejects_negative_redis_value():
-    """A corrupt negative physical-usage counter must fail closed, never undercount."""
-    import app.core.database.redis as redis_core
-    from app.core.common.exceptions import BadRequestError
-    from app.routers.upload.helpers import _check_storage_limit
-
-    fake_redis = AsyncMock()
-    fake_redis.mget = AsyncMock(return_value=[b"-999999999", b"0", None])
-
-    def unexpected_lock(*_args: object, **_kwargs: object) -> None:
-        raise AssertionError("clean corrupt cache must fail before lock acquisition")
-
-    fake_redis.lock = unexpected_lock
-
-    original_client = redis_core.redis_client
-    redis_core.redis_client = fake_redis
-
-    mock_db = AsyncMock()
-
-    try:
-        with pytest.raises(BadRequestError, match="accounting state is invalid"):
-            await _check_storage_limit(
-                1024,
-                mock_db,
-                config={"max_storage_gb": 1},
-            )
-    finally:
-        redis_core.redis_client = original_client
-
-
 # ── Issue #11: get_or_create_user uses passed auto_approve, no second validate ─
 
 
@@ -509,14 +470,8 @@ async def test_prune_rechecks_and_skips_cas_key_that_is_now_live(
     from app.core.security.security import create_access_token
 
     token, _ = create_access_token(user_id=str(admin.id), role=admin.role.value, email=admin.email)
-    fake_rc = AsyncMock()
-    fake_rc.delete = AsyncMock()
-    fake_rc.exists = AsyncMock(return_value=0)
 
-    with (
-        patch("app.routers.admin_storage.delete_object", new_callable=AsyncMock) as delete_object,
-        patch("app.routers.admin_storage.redis_client", fake_rc),
-    ):
+    with patch("app.routers.admin_storage.delete_object", new_callable=AsyncMock) as delete_object:
         response = await client.post(
             "/api/admin/storage/prune",
             json=["cas/live123"],

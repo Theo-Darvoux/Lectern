@@ -12,6 +12,7 @@ import app.core.database.redis as redis_core
 from app.core.common.exceptions import BadRequestError
 from app.core.common.upload_errors import UploadErrorCode
 from app.core.common.upload_keys import UPLOAD_QUOTA_PREFIX
+from app.core.common.upload_queues import processing_queue_name
 from app.core.database.post_commit import PostCommitKey, outbox_kwargs
 from app.core.database.redis import RedisClient
 from app.core.observability.telemetry import inject_trace_context
@@ -22,18 +23,10 @@ logger = logging.getLogger(__name__)
 
 # Backward-compatible router aliases. New non-router callers use the public
 # core storage interface directly.
-_LEGACY_STORAGE_USAGE_KEY = storage_capacity.LEGACY_STORAGE_USAGE_KEY
-_check_storage_limit = storage_capacity.check_storage_limit
-_get_storage_usage = storage_capacity.get_storage_usage
-_refresh_legacy_storage_usage = storage_capacity.refresh_legacy_storage_usage
 _release_storage_reservation = storage_capacity.release_storage_reservation
 _reserve_storage_limit = storage_capacity.reserve_storage_limit
 
 MAX_PENDING_UPLOADS = 50
-
-_FAST_QUEUE_THRESHOLD = 5 * 1024 * 1024  # 5 MiB
-_FAST_QUEUE_NAME = "upload-fast"
-_SLOW_QUEUE_NAME = "upload-slow"
 
 _IDEM_KEY_PREFIX = "upload:idem:"
 _IDEM_TTL = 25 * 3600  # 25 h -- slightly longer than the 24 h file TTL
@@ -178,13 +171,13 @@ async def _enqueue_processing(
 ) -> None:
     """Enqueue the background processing ARQ job.
 
-    Routes to the fast queue for files below ``_FAST_QUEUE_THRESHOLD`` so that
-    small document uploads are never blocked by large video transcode jobs.
+    ``processing_queue_name`` keeps small documents out of the queue that runs
+    large video transcode jobs.
     """
     if redis_core.arq_pool is None:
         raise BadRequestError("Background processing is temporarily unavailable. Please try again.")
 
-    queue_name = _processing_queue_name(mime_type, file_size)
+    queue_name = processing_queue_name(mime_type, file_size)
 
     tc = trace_context if trace_context is not None else inject_trace_context()
     job_options: dict[str, object] = {"_queue_name": queue_name}
@@ -204,16 +197,6 @@ async def _enqueue_processing(
     )
 
 
-def _processing_queue_name(mime_type: str, file_size: int) -> str:
-    """Choose the ARQ queue used for an upload's processing job."""
-    if mime_type.startswith("video/"):
-        return _SLOW_QUEUE_NAME
-    if mime_type.startswith(("text/", "image/")):
-        return _FAST_QUEUE_NAME
-    # Size decides for everything else, so a short PDF never waits behind a large one.
-    return _FAST_QUEUE_NAME if file_size < _FAST_QUEUE_THRESHOLD else _SLOW_QUEUE_NAME
-
-
 def _queue_processing_after_commit(
     db: AsyncSession,
     user_id: str,
@@ -228,7 +211,7 @@ def _queue_processing_after_commit(
 ) -> None:
     """Persist an upload-processing job in the request transaction's outbox."""
     tc = trace_context if trace_context is not None else inject_trace_context()
-    queue_name = _processing_queue_name(mime_type, file_size)
+    queue_name = processing_queue_name(mime_type, file_size)
     db.info.setdefault(PostCommitKey.JOBS, []).append(
         (
             "process_upload",

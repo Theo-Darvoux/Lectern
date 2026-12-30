@@ -351,7 +351,6 @@ def migrate_cas_v2(
     2. Compute the HMAC CAS key and verify the cas/ S3 object exists
     3. If missing, copy from materials/ to cas/
     4. Update file_key to cas/{hmac} and set cas_sha256
-    5. Initialize CAS ref count in Redis
     """
     asyncio.run(_migrate_cas_v2(dry_run, batch_size))
 
@@ -361,9 +360,9 @@ async def _migrate_cas_v2(dry_run: bool, batch_size: int) -> None:
     from sqlalchemy import func, select
 
     from app.core.database.database import async_session_factory
-    from app.core.database.redis import redis_client
-    from app.core.security.cas import hmac_cas_key, increment_cas_ref
+    from app.core.security.cas import hmac_cas_key
     from app.core.storage.facade import copy_object, init_s3_client, object_exists
+    from app.core.storage.liveness import acquire_storage_lifecycle_xact_lock
     from app.models.material import MaterialVersion
     from app.models.upload import Upload
 
@@ -448,7 +447,9 @@ async def _migrate_cas_v2(dry_run: bool, batch_size: int) -> None:
                         migrated += 1
                         continue
 
-                    # Ensure CAS object exists
+                    # Ensure CAS object exists. The lock keeps cleanup from deleting it
+                    # until this batch commits.
+                    await acquire_storage_lifecycle_xact_lock(db, cas_s3_key)
                     if not await object_exists(cas_s3_key):
                         await copy_object(mv.file_key, cas_s3_key)  # type: ignore[arg-type]
                         copied += 1
@@ -456,20 +457,6 @@ async def _migrate_cas_v2(dry_run: bool, batch_size: int) -> None:
                     # Update DB
                     mv.file_key = cas_s3_key
                     mv.cas_sha256 = sha256
-
-                    # Initialize CAS ref count
-                    await increment_cas_ref(
-                        redis_client,
-                        sha256,
-                        initial_data={
-                            "final_key": cas_s3_key,
-                            "size": mv.file_size,
-                            "mime_type": mv.file_mime_type,
-                            "file_name": mv.file_name,
-                        },
-                        operation_id=f"migrate-cas:material-version:{mv.id}:add",
-                    )
-
                     migrated += 1
 
                 except Exception as exc:
@@ -529,10 +516,10 @@ async def _recalculate_thumbnails(
     from sqlalchemy import func, or_, select
 
     import app.core.database.redis as redis_core
+    from app.core.common.upload_queues import processing_queue_name
     from app.core.database.database import async_session_factory
     from app.core.database.redis import close_arq_pool, init_arq_pool
     from app.models.material import MaterialVersion
-    from app.routers.upload.helpers import _processing_queue_name
 
     query = select(MaterialVersion).where(MaterialVersion.file_key.is_not(None))
     if not force:
@@ -629,7 +616,7 @@ async def _recalculate_thumbnails(
                 enqueue_job = cast(Any, redis_core.arq_pool.enqueue_job)
                 job = await enqueue_job(
                     "recalculate_thumbnail",
-                    _queue_name=_processing_queue_name(mv.file_mime_type or "", mv.file_size or 0),
+                    _queue_name=processing_queue_name(mv.file_mime_type or "", mv.file_size or 0),
                     material_id=str(mv.material_id),
                     version_id=str(mv.id),
                 )

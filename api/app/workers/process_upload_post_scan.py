@@ -7,26 +7,28 @@ processing_status=pending.
 Failure behaviour:
   - Thumbnail failures are soft: the sanitized CAS object remains accessible.
   - A failed download of the sanitized object marks post-processing degraded.
-  - Unexpected failures retry up to ``_POST_MAX_RETRIES`` before dead-lettering.
-  - A settled state (complete | degraded) triggers pending auto-merge PRs.
+  - Unexpected failures are retried, then dead-lettered and marked degraded.
+  - A settled state (complete | degraded) sends the webhook and triggers pending
+    auto-merge PRs. A failed auto-merge is retried on its own: the settled state stays
+    and the thumbnail is not rendered again.
 """
 
 from __future__ import annotations
 
 import asyncio
 import contextlib
-import inspect
 import json
 import logging
 import uuid
+from datetime import datetime
 from pathlib import Path
 from typing import Any, cast
 
 from sqlalchemy import select, update
-from sqlalchemy.ext.asyncio import async_sessionmaker
 
 from app.core.common.exceptions import ConflictError
 from app.core.common.upload_keys import UPLOAD_QUOTA_PREFIX, UPLOAD_STATUS_PREFIX
+from app.core.common.upload_queues import processing_queue_name
 from app.core.database.post_commit import (
     PostCommitKey,
     dispatch_post_commit_actions,
@@ -51,6 +53,7 @@ from app.services.pr import apply_pr, get_pr_all_file_keys
 from app.services.pr.create import _AUTO_MERGE_SETTLED_STATUSES
 from app.services.pr.operations import _pr_directory_topics
 from app.services.pr.resources import _cleanup_pr_resources, _lock_and_validate_pr_cas_files
+from app.workers.retry import retry_unless_exhausted
 from app.workers.upload.cache_repo import UploadCacheRepository
 from app.workers.upload.constants import _STAGE_TOTAL
 from app.workers.upload.context import WorkerContext
@@ -60,7 +63,8 @@ from app.workers.upload.stages.thumbnail import run_thumbnail_stage
 
 logger = logging.getLogger(__name__)
 
-_POST_MAX_RETRIES = 3
+# Seconds before the second and third attempts.
+_RETRY_DELAYS = (10, 60)
 # Max total attempts for thumbnail generation after a non-deterministic error
 # (timeout, crashed renderer). Render errors (ValueError) are not retried.
 _THUMB_MAX_ATTEMPTS = 2
@@ -74,7 +78,11 @@ async def _publish_postprocessed_upload(
     upload_id: str,
     update_values: dict[str, Any],
 ) -> bool:
-    """Serialize the completion transition against retroactive quarantine."""
+    """Publish the post-scan result unless the upload lost its file meanwhile.
+
+    An approved upload is ``applied`` and holds no CAS reference: its file now belongs to
+    a MaterialVersion. It still gets its result, and keeps that status.
+    """
     session_factory = worker_ctx.db_sessionmaker
     if session_factory is None:
         return False
@@ -83,7 +91,10 @@ async def _publish_postprocessed_upload(
         upload = await session.scalar(
             select(Upload).where(Upload.upload_id == upload_id).with_for_update()
         )
-        if upload is None or upload.status != "clean" or int(upload.cas_ref_count or 0) <= 0:
+        if upload is None or not (
+            upload.status == "applied"
+            or (upload.status == "clean" and int(upload.cas_ref_count or 0) > 0)
+        ):
             logger.warning(
                 "Skipping post-scan publication for upload %s in status %s with CAS refs %s",
                 upload_id,
@@ -97,7 +108,6 @@ async def _publish_postprocessed_upload(
 
         for key, value in update_values.items():
             setattr(upload, key, value)
-        upload.status = "clean"
 
         # A reviewer may approve the contribution before post-processing settles;
         # apply_pr then copied an empty thumbnail into the MaterialVersion. Backfill
@@ -136,13 +146,6 @@ async def _publish_postprocessed_upload(
 
 
 def _post_scan_lifecycle_guard(worker_ctx: WorkerContext, upload_id: str) -> Any:
-    # Production uses SQLAlchemy's async_sessionmaker. The integration fixture
-    # supplies a plain function returning an AsyncSession bound to its test
-    # transaction. Mock callables are intentionally excluded because they do
-    # not provide a real Redis lock or authoritative database state.
-    session_factory = worker_ctx.db_sessionmaker
-    if not (isinstance(session_factory, async_sessionmaker) or inspect.isfunction(session_factory)):
-        return contextlib.nullcontext()
     return redis_lock(
         cast(Any, worker_ctx.redis),
         upload_lifecycle_lock_name(upload_id),
@@ -152,21 +155,16 @@ def _post_scan_lifecycle_guard(worker_ctx: WorkerContext, upload_id: str) -> Any
 
 
 async def _settle_degraded_post_scan(
-    worker_ctx: WorkerContext,
-    repo: UploadWorkerRepository,
-    *,
-    upload_id: str,
-    cas_s3_key: str,
-) -> None:
-    settled = False
+    worker_ctx: WorkerContext, repo: UploadWorkerRepository, upload_id: str
+) -> bool:
+    """Accept the upload without derived metadata. ``False`` when it was cancelled."""
     async with _post_scan_lifecycle_guard(worker_ctx, upload_id):
         if not await repo.update_processing_status(upload_id, "degraded"):
-            return
+            return False
         if await worker_ctx.redis.exists(upload_cancel_key(upload_id)) == 1:
-            return
-        settled = True
-    if settled:
-        await _trigger_pending_auto_merges(worker_ctx, cas_s3_key)
+            return False
+        await repo.maybe_dispatch_webhook(upload_id)
+    return True
 
 
 async def process_upload_post_scan(
@@ -185,16 +183,71 @@ async def process_upload_post_scan(
 
     The thumbnail is rendered from the sanitized CAS object created by the scan
     job, which is never overwritten.
-
-    A thumbnail failure is soft; unexpected infrastructure failures retry the job.
     """
     worker_ctx = WorkerContext.from_arq_ctx(ctx)
     repo = UploadWorkerRepository(worker_ctx)
-    tracer = get_tracer()
-    job_try: int = ctx.get("job_try", 1)
+    payload: dict[str, str | int] = {
+        "_queue_name": processing_queue_name(mime_type, initial_size),
+        "upload_id": upload_id,
+        "user_id": user_id,
+        "quarantine_key": quarantine_key,
+        "original_filename": original_filename,
+        "mime_type": mime_type,
+        "original_sha256": original_sha256,
+        "cas_key": cas_key,
+        "cas_s3_key": cas_s3_key,
+        "initial_size": initial_size,
+    }
 
-    if not await repo.update_processing_status(upload_id, "running"):
+    try:
+        status = await repo.get_processing_status(upload_id)
+        # On a rerun, a settled state means that only the auto-merge is left to do. A
+        # first attempt on a degraded upload is an operator retrying its dead letter.
+        settled = status == "complete" or (status == "degraded" and worker_ctx.job_try > 1)
+        if not settled:
+            settled = await _run_post_processing(
+                worker_ctx,
+                repo,
+                upload_id=upload_id,
+                user_id=user_id,
+                quarantine_key=quarantine_key,
+                original_filename=original_filename,
+                mime_type=mime_type,
+                cas_s3_key=cas_s3_key,
+            )
+    except Exception as exc:
+        logger.exception(
+            "Post-scan processing failed for upload %s (attempt %d)", upload_id, worker_ctx.job_try
+        )
+        retry_unless_exhausted(worker_ctx.job_try, _RETRY_DELAYS, exc)
+        settled = await _handle_permanent_failure(
+            worker_ctx, repo, exc=exc, attempts=worker_ctx.job_try, payload=payload
+        )
+
+    if not settled:
         return
+    try:
+        await _trigger_pending_auto_merges(worker_ctx, cas_s3_key)
+    except Exception as exc:
+        retry_unless_exhausted(worker_ctx.job_try, _RETRY_DELAYS, exc)
+        await _dead_letter_auto_merge(repo, exc=exc, attempts=worker_ctx.job_try, payload=payload)
+
+
+async def _run_post_processing(
+    worker_ctx: WorkerContext,
+    repo: UploadWorkerRepository,
+    *,
+    upload_id: str,
+    user_id: str,
+    quarantine_key: str,
+    original_filename: str,
+    mime_type: str,
+    cas_s3_key: str,
+) -> bool:
+    """Render and publish the thumbnail. ``False`` when the upload was cancelled."""
+    tracer = get_tracer()
+    if not await repo.update_processing_status(upload_id, "running"):
+        return False
 
     tmp_path = make_processing_temp_path(prefix="upload-post-scan-")
 
@@ -219,13 +272,7 @@ async def process_upload_post_scan(
                 upload_id,
                 exc,
             )
-            await _settle_degraded_post_scan(
-                worker_ctx,
-                repo,
-                upload_id=upload_id,
-                cas_s3_key=cas_s3_key,
-            )
-            return
+            return await _settle_degraded_post_scan(worker_ctx, repo, upload_id)
 
         pf = download_result.pf
         actual_mime = download_result.actual_mime
@@ -326,23 +373,9 @@ async def process_upload_post_scan(
                     update_values=update_kwargs,
                 )
                 if published:
-                    # Read and publish the derived CLEAN payload while cancellation is
-                    # excluded by the same upload lifecycle lock.
-                    cache = UploadCacheRepository(worker_ctx.redis)
-                    status_key = f"{UPLOAD_STATUS_PREFIX}{quarantine_key}"
-
-                    cached_json = await worker_ctx.redis.get(status_key)
-                    if isinstance(cached_json, (str, bytes, bytearray)) and cached_json:
-                        payload = json.loads(cached_json)
-                        if payload.get("result"):
-                            payload["result"]["processing_status"] = "complete"
-                            payload["status"] = UploadStatus.CLEAN
-                            payload["detail"] = "Processing complete"
-                            payload["stage_index"] = _STAGE_TOTAL - 1
-                            payload["stage_percent"] = 1.0
-                            payload["overall_percent"] = 100
-                            await cache.emit_event(status_key, user_id, json.dumps(payload))
-
+                    # Still under the lifecycle lock, so a cancellation cannot be
+                    # overwritten by this event.
+                    await _emit_complete(worker_ctx, user_id, quarantine_key)
                     await repo.maybe_dispatch_webhook(upload_id)
 
         if not published:
@@ -355,9 +388,7 @@ async def process_upload_post_scan(
                         thumbnail_key,
                         exc,
                     )
-            return
-
-        await _trigger_pending_auto_merges(worker_ctx, cas_s3_key)
+            return False
 
         # ── 4. Delete quarantine object ───────────────────────────────────────
         try:
@@ -378,38 +409,7 @@ async def process_upload_post_scan(
             upload_id,
             thumbnail_key is not None,
         )
-
-    except Exception as exc:
-        # Hard failure — will be retried by arq unless we've hit the limit.
-        logger.exception(
-            "Post-scan processing failed for upload %s (attempt %d)", upload_id, job_try
-        )
-
-        if job_try >= _POST_MAX_RETRIES:
-            settled = False
-            async with _post_scan_lifecycle_guard(worker_ctx, upload_id):
-                settled = await _handle_permanent_failure(
-                    repo,
-                    exc=exc,
-                    attempts=job_try,
-                    payload={
-                        "upload_id": upload_id,
-                        "user_id": user_id,
-                        "quarantine_key": quarantine_key,
-                        "original_filename": original_filename,
-                        "mime_type": mime_type,
-                        "original_sha256": original_sha256,
-                        "cas_key": cas_key,
-                        "cas_s3_key": cas_s3_key,
-                        "initial_size": initial_size,
-                    },
-                )
-            if settled:
-                await _trigger_pending_auto_merges(worker_ctx, cas_s3_key)
-        else:
-            # Reset to pending so status reflects "not yet settled" during retry wait.
-            await repo.update_processing_status(upload_id, "pending")
-            raise  # Let arq schedule the retry.
+        return True
 
     finally:
         if pf is not None:
@@ -422,17 +422,39 @@ async def process_upload_post_scan(
                 Path(thumbnail_path).unlink(missing_ok=True)
 
 
+async def _emit_complete(worker_ctx: WorkerContext, user_id: str, quarantine_key: str) -> None:
+    """Refresh the cached CLEAN event. Best effort: the upload row is authoritative."""
+    status_key = f"{UPLOAD_STATUS_PREFIX}{quarantine_key}"
+    try:
+        cached_json = await worker_ctx.redis.get(status_key)
+        payload = json.loads(cached_json) if cached_json else {}
+        if not payload.get("result"):
+            return
+        payload["result"]["processing_status"] = "complete"
+        payload["status"] = UploadStatus.CLEAN
+        payload["detail"] = "Processing complete"
+        payload["stage_index"] = _STAGE_TOTAL - 1
+        payload["stage_percent"] = 1.0
+        payload["overall_percent"] = 100
+        cache = UploadCacheRepository(worker_ctx.redis)
+        await cache.emit_event(status_key, user_id, json.dumps(payload))
+    except Exception as exc:
+        logger.warning("Failed to emit post-scan completion for %s: %s", quarantine_key, exc)
+
+
 async def _handle_permanent_failure(
+    worker_ctx: WorkerContext,
     repo: UploadWorkerRepository,
     *,
     exc: Exception,
     attempts: int,
     payload: dict[str, str | int],
 ) -> bool:
-    """Mark the upload degraded unless authoritative cancellation already won."""
+    """Mark the upload degraded unless it was cancelled or its result was published."""
     upload_id = str(payload["upload_id"])
-    if not await repo.update_processing_status(upload_id, "degraded"):
-        return False
+    if not await _settle_degraded_post_scan(worker_ctx, repo, upload_id):
+        # The failure may have come after the result was committed.
+        return await repo.get_processing_status(upload_id) == "complete"
     await repo.insert_dead_letter(
         upload_id,
         job_name="process_upload_post_scan",
@@ -449,12 +471,64 @@ async def _handle_permanent_failure(
     return True
 
 
+async def _dead_letter_auto_merge(
+    repo: UploadWorkerRepository,
+    *,
+    exc: Exception,
+    attempts: int,
+    payload: dict[str, str | int],
+) -> None:
+    """Give up on an auto-merge. Retrying the dead letter runs the merge again."""
+    await repo.insert_dead_letter(
+        str(payload["upload_id"]),
+        job_name="process_upload_post_scan",
+        payload=payload,
+        error=f"Auto-merge failed: {exc}",
+        attempts=attempts,
+    )
+
+
+async def settle_stuck_post_scan(
+    worker_ctx: WorkerContext, upload: Upload, cutoff: datetime
+) -> bool:
+    """Settle an upload whose post-scan job is gone, so nothing waits for it any longer."""
+    repo = UploadWorkerRepository(worker_ctx)
+    async with _post_scan_lifecycle_guard(worker_ctx, upload.upload_id):
+        if not await repo.degrade_stuck_post_scan(upload.upload_id, cutoff):
+            return False
+        await repo.maybe_dispatch_webhook(upload.upload_id)
+    final_key = upload.final_key or ""
+    try:
+        await _trigger_pending_auto_merges(worker_ctx, final_key)
+    except Exception as exc:
+        mime_type = upload.mime_type or ""
+        size = upload.size_bytes or 0
+        await _dead_letter_auto_merge(
+            repo,
+            exc=exc,
+            attempts=1,
+            payload={
+                "_queue_name": processing_queue_name(mime_type, size),
+                "upload_id": upload.upload_id,
+                "user_id": str(upload.user_id),
+                "quarantine_key": upload.quarantine_key or "",
+                "original_filename": upload.filename,
+                "mime_type": mime_type,
+                "original_sha256": upload.sha256 or "",
+                "cas_key": upload.cas_key or "",
+                "cas_s3_key": final_key,
+                "initial_size": size,
+            },
+        )
+    return True
+
+
 async def _trigger_pending_auto_merges(ctx: WorkerContext, cas_s3_key: str) -> None:
     """Auto-merge only when every claimed CAS key is authoritatively eligible.
 
     Upload lifecycle locks are acquired in stable upload-id order before database
-    row locks. This serializes approval with cancellation and retroactive malware
-    quarantine for every upload referenced by the contribution.
+    row locks. This serializes approval with cancellation of every upload referenced by
+    the contribution.
     """
     if ctx.db_sessionmaker is None:
         return

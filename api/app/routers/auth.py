@@ -14,7 +14,6 @@ from google.oauth2 import id_token
 from slowapi.util import get_remote_address
 from sqlalchemy.ext.asyncio import AsyncSession
 
-import app.core.database.redis as redis_core
 from app.config import settings
 from app.core.common.exceptions import (
     BadRequestError,
@@ -50,7 +49,7 @@ from app.schemas.auth import (
 from app.schemas.pull_request import MAX_PR_DESCRIPTION_LENGTH
 from app.services import auth as auth_service
 from app.services.avatar import is_safe_avatar_reference, is_trusted_external_avatar_url
-from app.services.email import send_verification_email
+from app.services.email import send_password_reset_email, send_verification_email
 from app.services.notification import notify_admins_pending_user
 from app.services.user import get_user_by_id
 
@@ -566,6 +565,21 @@ async def create_password(
 
 
 _PASSWORD_RESET_RESPONSE = {"message": "If an account exists, a password reset link has been sent"}
+_PASSWORD_RESET_EMAIL_DELAYS = (2, 10)  # seconds before the second and third attempts
+
+
+async def _send_password_reset_email(delivery: auth_service.PasswordResetDelivery) -> None:
+    """Send the reset link, never logging it: SMTP errors can also quote the address."""
+    for delay in (*_PASSWORD_RESET_EMAIL_DELAYS, None):
+        try:
+            await send_password_reset_email(delivery.email, delivery.reset_link)
+            return
+        except Exception as exc:
+            if delay is None:
+                logger.error("Password reset email could not be sent: %s", type(exc).__name__)
+                return
+            logger.warning("Password reset email attempt failed: %s", type(exc).__name__)
+            await asyncio.sleep(delay)
 
 
 @router.post("/password-reset/request")
@@ -573,7 +587,9 @@ _PASSWORD_RESET_RESPONSE = {"message": "If an account exists, a password reset l
 async def request_password_reset(
     request: Request,
     data: PasswordResetRequestIn,
-    db: Annotated[AsyncSession, Depends(get_db)],
+    background_tasks: BackgroundTasks,
+    # Function scope: do not keep a database connection while the email is being sent.
+    db: Annotated[AsyncSession, Depends(get_db, scope="function")],
     redis: Annotated[RedisClient, Depends(get_redis)],
 ) -> dict[str, str]:
     if not settings.classic_auth_enabled:
@@ -583,22 +599,9 @@ async def request_password_reset(
     ):
         return _PASSWORD_RESET_RESPONSE
 
-    if redis_core.arq_pool is None:
-        logger.error("Password reset email was not queued because the ARQ pool is unavailable")
-        return _PASSWORD_RESET_RESPONSE
-
     delivery = await auth_service.prepare_password_reset(db, redis, data.email)
-    if delivery is None:
-        return _PASSWORD_RESET_RESPONSE
-
-    try:
-        await redis_core.arq_pool.enqueue_job(
-            "send_password_reset_email",
-            email=delivery.email,
-            reset_link=delivery.reset_link,
-        )
-    except Exception as exc:
-        logger.error("Failed to queue password reset email: %s", exc, exc_info=True)
+    if delivery is not None:
+        background_tasks.add_task(_send_password_reset_email, delivery)
     return _PASSWORD_RESET_RESPONSE
 
 

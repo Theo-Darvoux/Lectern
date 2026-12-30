@@ -273,9 +273,10 @@ populate the legal-notice and privacy pages.
 - **Smaller stored files** — lower `PDF_QUALITY`, pick a heavier
   `VIDEO_COMPRESSION_PROFILE`, or shrink `THUMBNAIL_SIZE_PX`.
 - **Malware policy** — `MALWAREBAZAAR_FAIL_CLOSED=true` rejects uploads when the
-  MalwareBazaar API is unreachable; `false` lets YARA stay the gate. After
-  updating YARA rules, lower `CAS_MAX_AGE_SECONDS` so cached-clean files get
-  re-scanned. `MALWARE_SCAN_ENABLED=false` turns off both YARA and MalwareBazaar;
+  MalwareBazaar API is unreachable; `false` lets YARA stay the gate. New YARA
+  rules apply to every upload made after the workers restart, including files
+  that are already stored; existing materials are not scanned again.
+  `MALWARE_SCAN_ENABLED=false` turns off both YARA and MalwareBazaar;
   files accepted while it is off are not scanned later.
 
 ---

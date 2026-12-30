@@ -10,6 +10,7 @@ Bug 6 – arq RedisSettings conn_timeout=1s causes worker crash on BGSAVE spike
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -70,51 +71,10 @@ async def test_delete_storage_objects_non_cas_deletes_directly() -> None:
     ctx = {"redis": mock_redis}
 
     mock_delete = AsyncMock()
-    with (
-        patch("app.core.security.cas.decrement_cas_ref", AsyncMock()) as mock_decrement,
-        patch("app.workers.storage_ops.delete_object", mock_delete),
-    ):
+    with patch("app.workers.storage_ops.delete_object", mock_delete):
         await delete_storage_objects(ctx, ["quarantine/user/upload/file.pdf"])
 
     mock_delete.assert_awaited_once_with("quarantine/user/upload/file.pdf")
-    mock_decrement.assert_not_awaited()
-
-
-@pytest.mark.asyncio
-async def test_decrement_cas_ref_returns_count() -> None:
-    """decrement_cas_ref must return the new ref count, not None (was previously void)."""
-    from app.core.security.cas import decrement_cas_ref
-
-    mock_redis = AsyncMock()
-    mock_redis.eval = AsyncMock(return_value=2)  # Lua returns new count
-
-    result = await decrement_cas_ref(
-        mock_redis,
-        "a" * 64,
-        operation_id="test-decrement-returns-count",
-    )
-
-    assert result == 2, "decrement_cas_ref must return the Lua script's return value"
-
-
-@pytest.mark.asyncio
-async def test_decrement_cas_ref_preserves_physical_storage_usage() -> None:
-    """Dropping the last reference must not claim the S3 object was deleted."""
-    from app.core.security.cas import _LUA_CAS_DECR, decrement_cas_ref
-
-    mock_redis = AsyncMock()
-    mock_redis.eval = AsyncMock(return_value=0)
-
-    await decrement_cas_ref(
-        mock_redis,
-        "b" * 64,
-        operation_id="test-last-reference-release",
-    )
-
-    eval_args = mock_redis.eval.await_args.args
-    assert eval_args[1] == 2
-    assert "storage:total_usage_bytes" not in eval_args[2:]
-    assert "DECRBY" not in _LUA_CAS_DECR
 
 
 # ── Bug 2: Webhook dead-letter type mismatch ─────────────────────────────────
@@ -147,9 +107,14 @@ async def test_webhook_dlq_uses_worker_context() -> None:
     mock_insert_dlq = AsyncMock()
     mock_response = MagicMock(is_success=False, status_code=503)
 
-    ctx = {"db_sessionmaker": lambda: mock_session, "redis": AsyncMock()}
+    ctx = {
+        "db_sessionmaker": lambda: mock_session,
+        "redis": AsyncMock(),
+        "job_try": _MAX_ATTEMPTS,
+    }
 
     with (
+        patch("app.workers.webhook_dispatch.redis_lock", lambda *_a, **_kw: nullcontext()),
         patch(
             "app.workers.webhook_dispatch.resolve_safe_url_async",
             new_callable=AsyncMock,
@@ -165,7 +130,7 @@ async def test_webhook_dlq_uses_worker_context() -> None:
             mock_insert_dlq,
         ),
     ):
-        await dispatch_webhook(ctx, upload_id=upload_id, attempt=_MAX_ATTEMPTS)
+        await dispatch_webhook(ctx, upload_id=upload_id)
 
     # insert_dead_letter must be called (repo was constructed correctly)
     mock_insert_dlq.assert_awaited_once()
@@ -362,12 +327,49 @@ async def test_reset_daily_views_creates_engine_when_ctx_missing() -> None:
 # ── Bug 6: arq conn_timeout too tight ────────────────────────────────────────
 
 
-def test_build_redis_settings_has_resilient_timeouts() -> None:
-    """build_redis_settings must set conn_timeout >= 10 and retry_on_timeout=True."""
+@pytest.mark.parametrize(("outage_seconds", "survives"), [(20, True), (120, False)])
+async def test_worker_redis_retry_outlasts_a_short_outage(
+    monkeypatch: pytest.MonkeyPatch, outage_seconds: float, survives: bool
+) -> None:
+    """Workers ride out a 20 s outage, but do not retry forever.
+
+    Every attempt during the outage costs a full connect timeout, as with a stalled server.
+    """
+    import asyncio
+
+    from redis.exceptions import TimeoutError as RedisTimeoutError
+
     from app.core.database.redis import build_redis_settings
 
     rs = build_redis_settings()
-    assert rs.conn_timeout >= 10, "conn_timeout must be >= 10s to survive BGSAVE latency spikes"
+    assert rs.retry is not None
+    now = 0.0
+
+    async def advance(seconds: float) -> None:
+        nonlocal now
+        now += seconds
+
+    async def command() -> str:
+        if now < outage_seconds:
+            await advance(rs.conn_timeout)
+            raise RedisTimeoutError("Timeout connecting to server")
+        return "PONG"
+
+    monkeypatch.setattr(asyncio.get_running_loop(), "time", lambda: now)
+    monkeypatch.setattr("redis.asyncio.retry.sleep", advance)
+
+    if survives:
+        assert await rs.retry.call_with_retry(command, AsyncMock()) == "PONG"
+    else:
+        with pytest.raises(RedisTimeoutError):
+            await rs.retry.call_with_retry(command, AsyncMock())
+        assert now < outage_seconds
+
+
+def test_build_redis_settings_retries_timeouts_and_startup() -> None:
+    from app.core.database.redis import build_redis_settings
+
+    rs = build_redis_settings()
     assert rs.retry_on_timeout is True, "retry_on_timeout must be True"
     assert rs.conn_retries >= 10, "conn_retries must be >= 10 for startup resilience"
 

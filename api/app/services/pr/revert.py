@@ -213,18 +213,6 @@ async def _exec_revert_edit_material(
             )
         )
         for v in versions_to_drop:
-            if v.cas_sha256 and v.file_key and v.file_key.startswith("cas/"):
-                db.info.setdefault(PostCommitKey.JOBS, []).append(
-                    (
-                        "release_cas_references",
-                        [
-                            {
-                                "sha256": v.cas_sha256,
-                                "operation_id": f"revert:version:{v.id}:release",
-                            }
-                        ],
-                    )
-                )
             await db.delete(v)
 
         mat.current_version = pre["prev_version_number"]

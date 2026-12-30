@@ -10,11 +10,11 @@ import pytest
 from httpx import AsyncClient
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.common.upload_queues import processing_queue_name
 from app.models.upload import Upload
 from app.routers.upload.helpers import (
     _MULTIPART_INTENT_TTL,
     _UPLOAD_INTENT_PREFIX,
-    _processing_queue_name,
 )
 from app.schemas.material import UploadStatus
 from app.workers.upload.context import WorkerContext
@@ -39,9 +39,9 @@ def _pipeline(*, job_try: int = 1, scanner: Any = None) -> UploadPipeline:
     pipeline.cache.emit_event = AsyncMock()
     pipeline.cache.is_cancelled = AsyncMock(return_value=False)
     pipeline.repo = MagicMock()
-    pipeline.repo.get_pipeline_stage = AsyncMock(return_value=0)
+    pipeline.repo.is_published = AsyncMock(return_value=False)
+    pipeline.repo.is_upload_cancelled = AsyncMock(return_value=False)
     pipeline.repo.update_upload_status = AsyncMock(return_value=True)
-    pipeline.repo.checkpoint_pipeline_stage = AsyncMock()
     pipeline.repo.insert_dead_letter = AsyncMock()
     return pipeline
 
@@ -58,13 +58,13 @@ def _pipeline(*, job_try: int = 1, scanner: Any = None) -> UploadPipeline:
 def test_queue_routing_keeps_short_documents_out_of_the_slow_queue(
     mime_type: str, size: int, queue: str
 ) -> None:
-    assert _processing_queue_name(mime_type, size) == queue
+    assert processing_queue_name(mime_type, size) == queue
 
 
 @pytest.mark.asyncio
 async def test_rerun_after_publication_does_not_reprocess() -> None:
     pipeline = _pipeline()
-    pipeline.repo.get_pipeline_stage = AsyncMock(return_value=5)
+    pipeline.repo.is_published = AsyncMock(return_value=True)
 
     with patch(
         "app.workers.upload.pipeline.run_download_and_validate", new_callable=AsyncMock
@@ -78,7 +78,6 @@ async def test_rerun_after_publication_does_not_reprocess() -> None:
 @pytest.mark.asyncio
 async def test_rerun_before_publication_sanitizes_again(tmp_path: Path) -> None:
     pipeline = _pipeline()
-    pipeline.repo.get_pipeline_stage = AsyncMock(return_value=2)
     pipeline.pf = MagicMock()
     pipeline.tmp_path = tmp_path / "input"
     pipeline._fast_finalize_and_enqueue_post_scan = AsyncMock()  # type: ignore[method-assign]
@@ -95,21 +94,93 @@ async def test_rerun_before_publication_sanitizes_again(tmp_path: Path) -> None:
 @pytest.mark.asyncio
 async def test_last_attempt_reports_failure_and_dead_letters() -> None:
     pipeline = _pipeline(job_try=3)
+    pipeline.expected_sha256 = "a" * 64
 
     with (
         patch(
             "app.workers.upload.pipeline.run_download_and_validate",
             AsyncMock(side_effect=RuntimeError("storage failure")),
         ),
-        patch("app.workers.upload.pipeline.release_storage_reservation", AsyncMock()),
-        patch("app.workers.upload.pipeline.delete_object", AsyncMock()),
+        patch("app.workers.upload.pipeline.release_storage_reservation", AsyncMock()) as release,
+        patch("app.workers.upload.pipeline.delete_object", AsyncMock()) as delete,
     ):
         await pipeline.run()
 
+    release.assert_awaited_once_with("upload-1", pipeline.redis)
+    # A rerun needs the original bytes and every argument of the job.
+    delete.assert_not_awaited()
     pipeline.repo.insert_dead_letter.assert_awaited_once()
+    assert pipeline.repo.insert_dead_letter.await_args.kwargs["payload"] == {
+        "_queue_name": "upload-slow",
+        "user_id": "user-1",
+        "upload_id": "upload-1",
+        "quarantine_key": "quarantine/user-1/upload-1/file.pdf",
+        "original_filename": "file.pdf",
+        "mime_type": "application/pdf",
+        "expected_sha256": "a" * 64,
+    }
     payloads = [json.loads(call.args[2]) for call in pipeline.cache.emit_event.await_args_list]
     assert payloads[-1]["status"] == UploadStatus.FAILED
     assert payloads[-1]["error_code"] == "ERR_PROCESSING_FAILED"
+
+
+@pytest.mark.asyncio
+async def test_late_failure_does_not_fail_a_published_upload() -> None:
+    """The COMMIT reply of the publication can be lost although it succeeded."""
+    pipeline = _pipeline(job_try=3)
+    pipeline.repo.is_published = AsyncMock(side_effect=[False, True])
+    pipeline.repo.update_upload_status = AsyncMock(side_effect=[True, False])
+
+    with (
+        patch(
+            "app.workers.upload.pipeline.run_download_and_validate",
+            AsyncMock(side_effect=RuntimeError("connection lost")),
+        ),
+        patch("app.workers.upload.pipeline.release_storage_reservation", AsyncMock()),
+    ):
+        await pipeline.run()
+
+    pipeline.repo.insert_dead_letter.assert_not_awaited()
+    payloads = [json.loads(call.args[2]) for call in pipeline.cache.emit_event.await_args_list]
+    assert all(payload["status"] != UploadStatus.FAILED for payload in payloads)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("published", [True, False])
+async def test_reservation_is_released_only_after_the_publication_commit(
+    published: bool,
+) -> None:
+    pipeline = _pipeline()
+    pipeline.pf = MagicMock(sha256=AsyncMock(return_value="d" * 64))
+    pipeline._check_bazaar_before_finalize = AsyncMock()  # type: ignore[method-assign]
+    release = AsyncMock()
+
+    async def publish(*_args: Any, **_kwargs: Any) -> bool:
+        release.assert_not_awaited()
+        return published
+
+    pipeline.repo.publish_clean_upload = publish
+    finalized = MagicMock(
+        final_key="cas/x",
+        safe_name="file.pdf",
+        final_size=1,
+        content_sha256="d" * 64,
+        db_cas_key="upload:cas:x",
+    )
+    with (
+        patch("app.workers.upload.pipeline.release_storage_reservation", release),
+        patch(
+            "app.workers.upload.pipeline.run_finalize_storage", AsyncMock(return_value=finalized)
+        ),
+        patch("app.core.database.redis.arq_pool", AsyncMock()),
+    ):
+        if published:
+            await pipeline._fast_finalize_and_enqueue_post_scan()
+        else:
+            with pytest.raises(UploadError, match="cancelled"):
+                await pipeline._fast_finalize_and_enqueue_post_scan()
+
+    release.assert_awaited_once_with("upload-1", pipeline.redis)
 
 
 @pytest.mark.asyncio

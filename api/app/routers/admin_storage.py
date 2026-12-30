@@ -7,8 +7,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.common.exceptions import BadRequestError
 from app.core.database.database import get_db
-from app.core.database.redis import redis_client
-from app.core.security.cas import _STORAGE_USAGE_KEY, hmac_cas_key
+from app.core.security.cas import hmac_cas_key
 from app.core.storage.facade import delete_object, list_objects
 from app.core.storage.liveness import (
     acquire_storage_lifecycle_xact_lock,
@@ -160,7 +159,7 @@ async def prune_storage(
             # liveness while holding the same PostgreSQL advisory lock used by CAS
             # admission, so a stale reconcile response can never authorize deletion.
             await acquire_storage_lifecycle_xact_lock(db, key)
-            if await storage_key_is_live(db, key, redis=redis_client):
+            if await storage_key_is_live(db, key):
                 skipped_live += 1
                 logger.info("Skipping prune of storage key that became live: %s", key)
                 continue
@@ -169,16 +168,12 @@ async def prune_storage(
         except Exception as e:
             logger.error("Failed to prune object %s: %s", key, e)
 
-    # Trigger a Redis counter re-sync on next check
-    await redis_client.delete(_STORAGE_USAGE_KEY)
-
     return {
         "status": "success",
         "deleted_count": deleted_count,
         "skipped_live_count": skipped_live,
         "message": (
             f"Successfully pruned {deleted_count} objects; "
-            f"skipped {skipped_live} that are now live. "
-            "Storage counter will be re-synced on next upload."
+            f"skipped {skipped_live} that are now live."
         ),
     }

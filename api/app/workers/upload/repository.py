@@ -1,12 +1,11 @@
 import asyncio
-import contextlib
 import logging
 import uuid
 from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
 from typing import Any
 
-from sqlalchemy import select, update
+from sqlalchemy import or_, select, update
 
 import app.core.database.redis as redis_core
 from app.core.database.post_commit import dispatch_pending_outbox, outbox_kwargs
@@ -17,6 +16,12 @@ from app.services.auth import get_full_auth_config
 from app.workers.upload.context import WorkerContext
 
 logger = logging.getLogger(__name__)
+
+# pipeline_stage of an upload published as CLEAN; reruns read it to skip their work.
+PUBLISHED_STAGE = 5
+# A published row only leaves its status through cancellation or approval.
+_FINAL_STATUSES = ("cancelled", "clean", "applied")
+_UNSETTLED_PROCESSING = ("pending", "running")
 
 _POST_SCAN_OUTBOX_NAMESPACE = uuid.UUID("a8adf5d8-6559-5cc8-a13b-6aa8f97af50c")
 
@@ -73,7 +78,10 @@ class UploadWorkerRepository:
         mime_type: str | None = None,
         size_bytes: int | None = None,
     ) -> bool:
-        """Persist a lifecycle transition without overwriting cancellation."""
+        """Persist a lifecycle transition unless the upload was cancelled or published.
+
+        Returns ``False`` when the row was left untouched.
+        """
         session_factory = self._session_factory()
         if session_factory is None:
             return True
@@ -109,7 +117,7 @@ class UploadWorkerRepository:
 
                 statement = update(Upload).where(Upload.upload_id == upload_id)
                 if status != "cancelled":
-                    statement = statement.where(Upload.status != "cancelled")
+                    statement = statement.where(Upload.status.not_in(_FINAL_STATUSES))
                 result = await session.execute(statement.values(**values))
                 await session.commit()
                 return bool(getattr(result, "rowcount", 0))
@@ -130,7 +138,12 @@ class UploadWorkerRepository:
         filename: str | None = None,
         post_scan_kwargs: dict[str, object] | None = None,
     ) -> bool:
-        """Publish CLEAN unless an authoritative cancellation already won."""
+        """Publish CLEAN unless an authoritative cancellation already won.
+
+        The published stage is part of the same UPDATE, so a rerun never sees a
+        published upload that still looks unprocessed. A row that is already clean is
+        accepted because ``_retry_db`` repeats the update after a lost COMMIT reply.
+        """
         session_factory = self._session_factory()
         if session_factory is None:
             return True
@@ -144,6 +157,7 @@ class UploadWorkerRepository:
             "cas_key": cas_key,
             "cas_ref_count": cas_ref_count,
             "processing_status": "pending",
+            "pipeline_stage": PUBLISHED_STAGE,
         }
         if mime_type is not None:
             values["mime_type"] = mime_type
@@ -156,7 +170,10 @@ class UploadWorkerRepository:
             async with session_factory() as session:
                 result = await session.execute(
                     update(Upload)
-                    .where(Upload.upload_id == upload_id, Upload.status != "cancelled")
+                    .where(
+                        Upload.upload_id == upload_id,
+                        Upload.status.not_in(("cancelled", "applied")),
+                    )
                     .values(**values)
                 )
                 published = bool(result.rowcount)
@@ -185,7 +202,7 @@ class UploadWorkerRepository:
             await dispatch_pending_outbox(session)
 
     async def update_processing_status(self, upload_id: str, processing_status: str) -> bool:
-        """Best-effort processing transition that never revives a cancelled upload."""
+        """Move the post-scan state, unless the upload was cancelled or already completed."""
         session_factory = self._session_factory()
         if session_factory is None:
             return True
@@ -194,7 +211,11 @@ class UploadWorkerRepository:
             async with session_factory() as session:
                 result = await session.execute(
                     update(Upload)
-                    .where(Upload.upload_id == upload_id, Upload.status != "cancelled")
+                    .where(
+                        Upload.upload_id == upload_id,
+                        Upload.status != "cancelled",
+                        Upload.processing_status != "complete",
+                    )
                     .values(processing_status=processing_status, updated_at=datetime.now(UTC))
                 )
                 await session.commit()
@@ -217,37 +238,114 @@ class UploadWorkerRepository:
 
         return await _retry_db(_do_get, context=f"is_upload_cancelled for {upload_id}")
 
-    async def checkpoint_pipeline_stage(self, upload_id: str, stage: int) -> None:
-        """Persist a completed pipeline stage for resume-on-retry behavior."""
+    async def is_published(self, upload_id: str) -> bool:
+        """Tell whether an earlier attempt published this upload and nobody cancelled it."""
         session_factory = self._session_factory()
         if session_factory is None:
-            return
+            return False
 
-        async def _do_checkpoint() -> None:
+        async def _do_get() -> bool:
             async with session_factory() as session:
-                await session.execute(
-                    update(Upload).where(Upload.upload_id == upload_id).values(pipeline_stage=stage)
+                stage = await session.scalar(
+                    select(Upload.pipeline_stage).where(
+                        Upload.upload_id == upload_id, Upload.status != "cancelled"
+                    )
                 )
-                await session.commit()
+                return (stage or 0) >= PUBLISHED_STAGE
 
-        with contextlib.suppress(Exception):
-            await _retry_db(_do_checkpoint, context=f"checkpoint_pipeline_stage for {upload_id}")
+        return await _retry_db(_do_get, context=f"is_published for {upload_id}")
 
-    async def get_pipeline_stage(self, upload_id: str) -> int:
-        """Read the last completed pipeline stage from the DB."""
+    async def get_processing_status(self, upload_id: str) -> str | None:
+        """Read the post-scan state from the upload row."""
         session_factory = self._session_factory()
         if session_factory is None:
-            return 0
+            return None
 
-        async def _do_get() -> int:
+        async def _do_get() -> str | None:
             async with session_factory() as session:
-                row = await session.scalar(select(Upload).where(Upload.upload_id == upload_id))
-                return row.pipeline_stage if row else 0
+                status: str | None = await session.scalar(
+                    select(Upload.processing_status).where(Upload.upload_id == upload_id)
+                )
+                return status
 
-        try:
-            return await _retry_db(_do_get, context=f"get_pipeline_stage for {upload_id}")
-        except Exception:
-            return 0
+        return await _retry_db(_do_get, context=f"get_processing_status for {upload_id}")
+
+    async def list_stuck_processing(self, cutoff: datetime, limit: int) -> list[Upload]:
+        """Return uploads that entered ``processing`` and made no progress since ``cutoff``."""
+        async with self._session_factory()() as session:
+            return list(
+                await session.scalars(
+                    select(Upload)
+                    .where(Upload.status == "processing", Upload.updated_at < cutoff)
+                    .order_by(Upload.updated_at)
+                    .limit(limit)
+                )
+            )
+
+    async def fail_stuck_upload(self, upload_id: str, cutoff: datetime, detail: str) -> bool:
+        """Fail one stuck upload unless a worker touched it since it was listed."""
+        async with self._session_factory()() as session:
+            result = await session.execute(
+                update(Upload)
+                .where(
+                    Upload.upload_id == upload_id,
+                    Upload.status == "processing",
+                    Upload.updated_at < cutoff,
+                )
+                .values(status="failed", error_detail=detail, updated_at=datetime.now(UTC))
+            )
+            await session.commit()
+            return bool(result.rowcount)
+
+    async def list_unsettled_post_scans(self, cutoff: datetime, limit: int) -> list[Upload]:
+        """Return published uploads whose thumbnail job left no result since ``cutoff``.
+
+        Text edits staged by the API are also ``clean``/``pending`` but never get such a
+        job; they own no CAS reference. Approval also drops the reference, but the job of an
+        ``applied`` upload still owes its webhook. Jobs the outbox still has to enqueue are
+        skipped.
+        """
+        async with self._session_factory()() as session:
+            uploads = list(
+                await session.scalars(
+                    select(Upload)
+                    .where(
+                        Upload.status.in_(("clean", "applied")),
+                        Upload.processing_status.in_(_UNSETTLED_PROCESSING),
+                        Upload.final_key.like("cas/%"),
+                        or_(Upload.status == "applied", Upload.cas_ref_count > 0),
+                        Upload.updated_at < cutoff,
+                    )
+                    .order_by(Upload.updated_at)
+                    .limit(limit)
+                )
+            )
+            undelivered = set(
+                await session.scalars(
+                    select(OutboxJob.id).where(
+                        OutboxJob.id.in_([_post_scan_outbox_id(u.upload_id) for u in uploads]),
+                        OutboxJob.delivered_at.is_(None),
+                        OutboxJob.abandoned_at.is_(None),
+                    )
+                )
+            )
+        return [u for u in uploads if _post_scan_outbox_id(u.upload_id) not in undelivered]
+
+    async def degrade_stuck_post_scan(self, upload_id: str, cutoff: datetime) -> bool:
+        """Settle one stuck thumbnail job unless a worker touched the upload since."""
+        async with self._session_factory()() as session:
+            result = await session.execute(
+                update(Upload)
+                .where(
+                    Upload.upload_id == upload_id,
+                    Upload.status.in_(("clean", "applied")),
+                    Upload.processing_status.in_(_UNSETTLED_PROCESSING),
+                    Upload.updated_at < cutoff,
+                )
+                .values(processing_status="degraded", updated_at=datetime.now(UTC))
+            )
+            await session.commit()
+            return bool(result.rowcount)
 
     async def get_auth_config(self) -> dict[str, Any]:
         """Fetch full auth config from DB with fallback defaults."""
@@ -315,9 +413,13 @@ class UploadWorkerRepository:
                 row = await session.scalar(select(Upload).where(Upload.upload_id == upload_id))
                 if (
                     row is None
-                    or row.status != "clean"
+                    or row.status not in ("clean", "applied")
                     or not row.final_key
-                    or (row.final_key.startswith("cas/") and int(row.cas_ref_count or 0) <= 0)
+                    or (
+                        row.status == "clean"
+                        and row.final_key.startswith("cas/")
+                        and int(row.cas_ref_count or 0) <= 0
+                    )
                 ):
                     return None
                 return row.webhook_url

@@ -149,7 +149,7 @@ async def _empty_and_delete_bucket(config: SeaweedFSTestConfig) -> None:
 async def isolated_storage_redis(
     monkeypatch: pytest.MonkeyPatch,
 ) -> AsyncGenerator[Redis | None, None]:
-    """Bind CAS-accounting Redis only to suites that exercise CAS semantics.
+    """Bind Redis only to suites that exercise the upload worker.
 
     The production-topology shard validates SeaweedFS replication/failover with
     ordinary ``integration/`` keys. It intentionally has no Redis dependency,

@@ -411,63 +411,6 @@ async def test_text_application_mimes_enforce_max_text_size_mb(monkeypatch) -> N
 
 
 @pytest.mark.asyncio
-async def test_legacy_storage_reservation_always_refreshes_from_db(
-    db_session: AsyncSession,
-) -> None:
-    """Legacy storage usage cache in Redis must be overwritten by DB on every reservation."""
-    from app.models.material import Material, MaterialVersion
-    from app.routers.upload.helpers import (
-        _LEGACY_STORAGE_USAGE_KEY,
-        _refresh_legacy_storage_usage,
-    )
-    from tests.test_materials import _create_directory, _create_user
-
-    user = await _create_user(db_session)
-    directory = await _create_directory(db_session, user)
-    material = Material(
-        directory_id=directory.id,
-        title="Legacy Usage Test",
-        slug="legacy-usage-test",
-        type="markdown",
-        author_id=user.id,
-    )
-    db_session.add(material)
-
-    # 2 MaterialVersions referencing the SAME physical key (10 MiB)
-    file_key = "materials/shared/file.md"
-    v1 = MaterialVersion(
-        material=material,
-        version_number=1,
-        file_key=file_key,
-        file_name="file.md",
-        file_size=10 * 1024 * 1024,
-        file_mime_type="text/markdown",
-    )
-    v2 = MaterialVersion(
-        material=material,
-        version_number=2,
-        file_key=file_key,
-        file_name="file.md",
-        file_size=10 * 1024 * 1024,
-        file_mime_type="text/markdown",
-    )
-    db_session.add(v1)
-    db_session.add(v2)
-    await db_session.commit()
-
-    mock_redis = MagicMock()
-    mock_redis.set = AsyncMock()
-
-    # Redis cache initially claims 0 bytes (stale)
-    mock_redis.get = AsyncMock(return_value=b"0")
-
-    # _refresh_legacy_storage_usage must query DB, find 10 MiB (deduplicated), and update Redis
-    usage = await _refresh_legacy_storage_usage(db_session, mock_redis)
-    assert usage == 10 * 1024 * 1024
-    mock_redis.set.assert_awaited_once_with(_LEGACY_STORAGE_USAGE_KEY, 10 * 1024 * 1024)
-
-
-@pytest.mark.asyncio
 async def test_text_staging_lost_success_deletes_object_on_rollback(
     db_session: AsyncSession,
 ) -> None:
@@ -657,7 +600,9 @@ async def test_storage_reservation_cleanup_propagates_redis_failures(
     mock_redis,
     monkeypatch,
 ) -> None:
-    """A cleanup worker failure must remain retryable by escaping the worker."""
+    """A cleanup failure asks arq for a retry, then escapes on the last attempt."""
+    from arq import Retry
+
     from app.config import settings
     from app.workers.storage_ops import release_storage_reservations
 
@@ -665,54 +610,17 @@ async def test_storage_reservation_cleanup_propagates_redis_failures(
     release_script = AsyncMock(side_effect=ConnectionError("reservation unavailable"))
     mock_redis.register_script.return_value = release_script
 
+    payload = {"reservation_ids": ["upload-1"]}
+    for job_try in (1, 2):
+        with pytest.raises(Retry) as retried:
+            await release_storage_reservations({"redis": mock_redis, "job_try": job_try}, payload)
+        assert isinstance(retried.value.__cause__, ExceptionGroup)
+
     with pytest.raises(ExceptionGroup) as raised:
-        await release_storage_reservations(
-            {"redis": mock_redis},
-            {
-                "reservation_ids": ["upload-1"],
-                "refresh_legacy_usage": False,
-            },
-        )
+        await release_storage_reservations({"redis": mock_redis, "job_try": 3}, payload)
 
     assert len(raised.value.exceptions) == 1
-
-
-@pytest.mark.asyncio
-async def test_failed_promoted_release_keeps_reservation_for_retry(
-    db_session: AsyncSession,
-    fake_redis_setup,
-    monkeypatch,
-) -> None:
-    """Do not remove the safety reservation when the atomic promotion handoff fails."""
-    from app.config import settings
-    from app.core.storage.capacity import reserve_storage_limit
-    from app.workers.storage_ops import release_storage_reservations
-
-    monkeypatch.setattr(settings, "max_storage_gb", 1)
-    await reserve_storage_limit(100, "upload-1", fake_redis_setup, db_session)
-    original_register_script = fake_redis_setup.register_script
-
-    def failing_promoted_release(script):
-        if "generation_key" in script and "reservation_id" in script and "INCR" in script:
-
-            async def _fail(**kwargs):
-                raise ConnectionError("accounting unavailable")
-
-            return _fail
-        return original_register_script(script)
-
-    monkeypatch.setattr(fake_redis_setup, "register_script", failing_promoted_release)
-
-    with pytest.raises(ExceptionGroup):
-        await release_storage_reservations(
-            {"redis": fake_redis_setup},
-            {
-                "reservation_ids": ["upload-1"],
-                "refresh_legacy_usage": True,
-            },
-        )
-
-    assert await fake_redis_setup.get("storage:upload_reservations:total") == 100
+    assert release_script.await_count == 3
 
 
 @pytest.mark.asyncio

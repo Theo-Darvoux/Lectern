@@ -45,7 +45,7 @@ it tells you which variables to touch and links back here for the details.
 |---|---|---|
 | `ENVIRONMENT` | `development` | `development`, `production`, or `test`. Production turns on the secret validator, hides the OpenAPI docs, and changes logging. Set `ENVIRONMENT=production` in `.env` for production deployments. |
 | `SECRET_KEY` | *(dev placeholder)* | **Required, secret.** Signs JWTs and derives the CAS HMAC. Changing it invalidates every existing session. |
-| `CAS_HKDF_SALT` | `lectern-cas-salt-v1` | HKDF salt seeding CAS key derivation (over `SECRET_KEY`). Determines the `cas/` S3 object keys and Redis dedup/ref-count keys. **Keep constant for the life of a deployment** — changing it re-derives all digests, so new uploads stop de-duplicating against existing ones and storage accounting drifts (existing files stay accessible).
+| `CAS_HKDF_SALT` | `lectern-cas-salt-v1` | HKDF salt seeding CAS key derivation (over `SECRET_KEY`). Determines the `cas/` S3 object keys. **Keep constant for the life of a deployment** — changing it re-derives all digests, so new uploads stop de-duplicating against existing ones and storage accounting drifts (existing files stay accessible).
 | `CAS_HKDF_INFO` | `lectern-cas-v1` | HKDF `info` paired with `CAS_HKDF_SALT`.
 | `FRONTEND_URL` | `http://localhost:3000` | Public base URL of the frontend. Used for CORS and for links inside emails. Set this to your real origin in production (e.g. `https://app.example.com`). |
 | `RUN_MIGRATIONS` | `true` | When `true`, the `api` container runs `alembic upgrade head` on startup. Set to `false` to skip migrations (e.g. to apply them out-of-band during a maintenance window). If a migration fails, the API prints a banner and refuses to start rather than running against a broken schema. |
@@ -103,7 +103,7 @@ in `api/app/core/storage/backends.py`. Switching backends is env-only.
 | `S3_REGION` | `us-east-1` | Region. For R2 this is effectively `auto`/ignored. |
 | `S3_USE_SSL` | `false` | `true` when the endpoint is HTTPS. |
 | `S3_USE_ACCELERATE_ENDPOINT` | `false` | Enable S3 Transfer Acceleration (AWS S3 only). |
-| `MAX_STORAGE_GB` | `10` | Total storage quota in GB across all materials. |
+| `MAX_STORAGE_GB` | `10` | Total storage quota in GB. Counts each stored file once, plus uploads in progress. `0` disables the limit. See [Storage capacity](upload-pipeline.md#storage-capacity). |
 
 ### Signed delivery via the Worker (optional)
 
@@ -262,7 +262,6 @@ Rarely need touching; defaults match S3 multipart constraints.
 | `TUS_MAX_CONCURRENT_PER_USER` | `8` | Concurrent in-flight uploads per user. |
 | `ENABLE_PRESIGNED_MULTIPART` | `true` | Send large uploads straight from the browser to object storage. Needs bucket CORS that exposes `ETag`; without it, browsers fall back to tus through the API. Set `false` to always use tus. |
 | `DIRECT_UPLOAD_THRESHOLD_MB` | `10` | Files below this go through the API. Larger files use presigned multipart, or tus when multipart is disabled. |
-| `CAS_MAX_AGE_SECONDS` | `604800` (7 days) | How long a CAS entry is trusted before re-scanning. Bump it down after changing YARA rules. `0` disables staleness checks. |
 
 ---
 
@@ -278,7 +277,6 @@ Rarely need touching; defaults match S3 multipart constraints.
 | `MALWAREBAZAAR_TIMEOUT` | `5` | Request timeout in seconds. |
 | `MALWAREBAZAAR_FAIL_CLOSED` | `true` | When `true`, a MalwareBazaar error/timeout fails the scan (rejects the upload). When `false`, YARA stays the authoritative gate on API failure. |
 | `BAZAAR_ASYNC_ENABLED` | `true` | Deprecated, no effect. The MalwareBazaar check always runs before publication. |
-| `BAZAAR_RETROACTIVE_CHECK_MATERIALS` | `true` | When a retroactive flag fires, also soft-delete approved material versions referencing the flagged S3 key. |
 
 ---
 

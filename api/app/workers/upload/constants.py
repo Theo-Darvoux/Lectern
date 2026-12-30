@@ -6,8 +6,6 @@ from app.config import settings
 
 logger = logging.getLogger(__name__)
 
-_SCAN_CACHE_PREFIX = "upload:scanned:"
-
 # Pipeline stage definitions
 _STAGES = [
     ("scanning", "Scanning for malware", 0.85),
@@ -19,7 +17,8 @@ _STAGE_BASES = [sum(w for _, _, w in _STAGES[:i]) for i in range(_STAGE_TOTAL)]
 # Longer than the pipeline's own deadline so the pipeline can report its timeout.
 UPLOAD_JOB_TIMEOUT_SECONDS = settings.upload_pipeline_max_seconds + 60
 
-_MAX_ARQ_RETRIES = 3
+# Seconds before the second and third attempts of process_upload.
+UPLOAD_RETRY_DELAYS = (5, 10)
 
 
 def _overall(stage_index: int, stage_percent: float) -> float:

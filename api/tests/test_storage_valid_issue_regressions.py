@@ -129,7 +129,7 @@ def _minimal_finalize_pipeline(timeout_seconds: float) -> UploadPipeline:
     pipeline.emit_status = AsyncMock()  # type: ignore[method-assign]
     pipeline._check_bazaar_before_finalize = AsyncMock()  # type: ignore[method-assign]
     pipeline.ctx = SimpleNamespace(db_sessionmaker=None)
-    pipeline.pf = object()  # type: ignore[assignment]
+    pipeline.pf = SimpleNamespace(sha256=AsyncMock(return_value="a" * 64))  # type: ignore[assignment]
     pipeline.user_id = "user"
     pipeline.upload_id = "upload"
     pipeline.original_filename = "file.bin"

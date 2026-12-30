@@ -210,7 +210,7 @@ async def record_outbox_execution_failure(
     outbox_id: str,
     exc: BaseException,
 ) -> bool:
-    """Persist a completion-tracked worker failure without masking the worker retry."""
+    """Persist a completion-tracked worker failure and schedule its next delivery."""
     try:
         row_id = UUID(outbox_id)
     except (TypeError, ValueError):
@@ -225,8 +225,7 @@ async def record_outbox_execution_failure(
         if row.completed_at is not None:
             return True
         row.last_error = str(exc)[:2000]
-        # ARQ performs its own retry first. The durable dispatcher becomes the
-        # fallback if every queue-level retry is exhausted or the worker dies.
+        # ARQ does not rerun a job that raised. The dispatcher enqueues it again.
         row.next_attempt_at = datetime.now(UTC) + timedelta(seconds=30)
         await session.commit()
         return True
@@ -340,8 +339,8 @@ async def dispatch_pending_outbox(session: AsyncSession, limit: int = 100) -> in
             row.attempts = attempt
             row.last_error = None
             if completion_tracked:
-                # Lease the row while ARQ executes it. If the worker crashes,
-                # exhausts retries, or succeeds remotely but dies before DB ack,
+                # Lease the row while ARQ executes it. If the worker crashes, times
+                # out, or succeeds remotely but dies before DB ack,
                 # the minute cron will enqueue a new idempotent attempt later.
                 row.next_attempt_at = now + timedelta(seconds=_COMPLETION_ACK_LEASE_SECONDS)
             delivered += 1

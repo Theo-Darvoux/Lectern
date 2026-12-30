@@ -144,13 +144,12 @@ async def test_atomic_pr_application_copy_not_move(db_session: AsyncSession):
         assert call_args[0] == file_key
         assert "materials/" in call_args[1]
 
-        # Verify: deletion is coupled to the upload reservation and fenced as a
-        # promoted legacy handoff, while indexing is still queued by apply_pr.
+        # Verify: deletion is coupled to the upload reservation, while indexing
+        # is still queued by apply_pr.
         jobs = db_session.info["post_commit_jobs"]
         delete_job = next(j for j in jobs if j[0] == "delete_storage_objects")
         assert delete_job[1] == [file_key]
         assert delete_job[2] == [upload_id]
-        assert delete_job[3] is True
         assert any(j[0] == "index_material" for j in jobs)
 
 

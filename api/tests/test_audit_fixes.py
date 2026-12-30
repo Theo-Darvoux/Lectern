@@ -1,9 +1,7 @@
 """Comprehensive tests for upload flow audit fixes.
 
 Covers:
-- C1: CAS ref count race condition (distributed lock)
 - C2: Scan/strip file isolation (scan reads copy, not original)
-- C3: CAS entry staleness check (scanned_at, cas_max_age_seconds)
 - H1: OLE2 macro detection (oletools analyze_macros)
 - H5: S3 copy timeout wrappers
 - M1: OOXML dead code removal
@@ -16,7 +14,6 @@ Covers:
 """
 
 import io
-import json
 import zipfile
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -81,96 +78,6 @@ def _make_gif(width: int, height: int, frames: int) -> bytes:
         loop=0,
     )
     return buf.getvalue()
-
-
-# =============================================================================
-# C1: CAS ref count — FakeRedis eval with initial_data
-# =============================================================================
-
-
-class TestCASRefCount:
-    """Verify that the Lua CAS INCR/DECR scripts work correctly."""
-
-    @pytest.fixture
-    def fake_redis(self):
-        from tests.conftest import FakeRedis
-
-        return FakeRedis()
-
-    async def test_incr_creates_new_entry_with_initial_data(self, fake_redis):
-        """When key doesn't exist and ARGV[1] is provided, create with ref_count=1."""
-        from app.core.security.cas import _LUA_CAS_INCR
-
-        initial = json.dumps({"final_key": "cas/abc", "size": 100})
-        result = await fake_redis.eval(
-            _LUA_CAS_INCR,
-            3,
-            "upload:cas:abc",
-            "storage:total_usage_bytes",
-            "cas:operation:create-abc",
-            initial,
-        )
-        assert result == 1
-
-        raw = await fake_redis.get("upload:cas:abc")
-        data = json.loads(raw.decode() if isinstance(raw, bytes) else raw)
-        assert data["ref_count"] == 1
-        assert data["final_key"] == "cas/abc"
-
-    async def test_incr_increments_existing_entry(self, fake_redis):
-        """When key exists, increment ref_count."""
-        from app.core.security.cas import _LUA_CAS_INCR
-
-        await fake_redis.set("upload:cas:abc", json.dumps({"ref_count": 2, "final_key": "cas/abc"}))
-        result = await fake_redis.eval(
-            _LUA_CAS_INCR,
-            3,
-            "upload:cas:abc",
-            "storage:total_usage_bytes",
-            "cas:operation:increment-abc",
-        )
-        assert result == 3
-
-    async def test_incr_no_key_no_initial_data_returns_zero(self, fake_redis):
-        """When key doesn't exist and no ARGV[1], report missing state."""
-        from app.core.security.cas import _LUA_CAS_INCR
-
-        result = await fake_redis.eval(
-            _LUA_CAS_INCR,
-            3,
-            "upload:cas:missing",
-            "storage:total_usage_bytes",
-            "cas:operation:increment-missing",
-        )
-        assert result == -1
-
-    async def test_decr_to_zero_deletes_key(self, fake_redis):
-        """When ref_count reaches 0, key is deleted."""
-        from app.core.security.cas import _LUA_CAS_DECR
-
-        await fake_redis.set("upload:cas:abc", json.dumps({"ref_count": 1, "final_key": "cas/abc"}))
-        await fake_redis.set("storage:total_usage_bytes", 100)
-        result = await fake_redis.eval(
-            _LUA_CAS_DECR,
-            2,
-            "upload:cas:abc",
-            "cas:operation:decrement-abc",
-        )
-        assert result == 0
-        assert await fake_redis.get("upload:cas:abc") is None
-        assert int(await fake_redis.get("storage:total_usage_bytes")) == 100
-
-    async def test_decr_nonexistent_returns_zero(self, fake_redis):
-        """DECR on nonexistent key reports missing state."""
-        from app.core.security.cas import _LUA_CAS_DECR
-
-        result = await fake_redis.eval(
-            _LUA_CAS_DECR,
-            2,
-            "upload:cas:missing",
-            "cas:operation:decrement-missing",
-        )
-        assert result == -1
 
 
 # =============================================================================

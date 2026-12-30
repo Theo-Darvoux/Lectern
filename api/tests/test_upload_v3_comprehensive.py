@@ -1,4 +1,3 @@
-import json
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -80,47 +79,6 @@ async def test_presigned_multipart_flow(
             # Verify quota was updated
             quota_key = f"{UPLOAD_QUOTA_PREFIX}{user.id}"
             assert await fake_redis_setup.zcard(quota_key) == 1
-
-
-@pytest.mark.asyncio
-async def test_atomic_cas_ref_counts(fake_redis_setup):
-    """Test Phase 1.2: Atomic Lua scripts for ref counting."""
-    from app.core.security.cas import _LUA_CAS_DECR, _LUA_CAS_INCR
-
-    cas_key = "upload:cas:test"
-    # Initial state: ref_count = 1
-    await fake_redis_setup.set(cas_key, json.dumps({"ref_count": 1, "file_key": "k1"}))
-
-    # Increment
-    new_count = await fake_redis_setup.eval(
-        _LUA_CAS_INCR,
-        3,
-        cas_key,
-        "storage:total_usage_bytes",
-        "cas:operation:upload-v3-increment",
-    )
-    assert new_count == 2
-    data = json.loads(await fake_redis_setup.get(cas_key))
-    assert data["ref_count"] == 2
-
-    # Decrement
-    new_count = await fake_redis_setup.eval(
-        _LUA_CAS_DECR,
-        2,
-        cas_key,
-        "cas:operation:upload-v3-decrement-1",
-    )
-    assert new_count == 1
-
-    # Decrement to zero (should delete)
-    new_count = await fake_redis_setup.eval(
-        _LUA_CAS_DECR,
-        2,
-        cas_key,
-        "cas:operation:upload-v3-decrement-2",
-    )
-    assert new_count == 0
-    assert await fake_redis_setup.get(cas_key) is None
 
 
 @pytest.mark.asyncio

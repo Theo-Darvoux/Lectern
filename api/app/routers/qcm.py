@@ -26,21 +26,15 @@ from pydantic import BaseModel
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.config import settings
 from app.core.common.exceptions import BadRequestError, NotFoundError, ServiceUnavailableError
 from app.core.common.upload_errors import UploadErrorCode
 from app.core.database.database import get_db
 from app.core.database.post_commit import register_transaction_callbacks
 from app.core.database.redis import redis_client
 from app.core.media.mimetypes import QCM_MIME_TYPE
-from app.core.security.cas import (
-    CasReferenceMissingError,
-    compensate_cas_increment,
-    hmac_cas_key,
-    increment_cas_ref,
-)
+from app.core.security.cas import hmac_cas_key
 from app.core.storage.capacity import release_storage_reservation, reserve_storage_limit
-from app.core.storage.facade import object_exists, read_full_object
+from app.core.storage.facade import read_full_object
 from app.core.storage.facade import upload_file as storage_upload_file
 from app.core.storage.liveness import acquire_storage_lifecycle_xact_lock
 from app.dependencies.auth import CurrentUser
@@ -70,10 +64,6 @@ MOODLE_XML_MAX_BYTES = 10 * 1024 * 1024
 QCM_MAX_OUTSTANDING_CLAIMS: int = int(os.environ.get("QCM_MAX_OUTSTANDING_CLAIMS", "50"))
 QCM_MAX_OUTSTANDING_BYTES: int = int(
     os.environ.get("QCM_MAX_OUTSTANDING_BYTES", str(5 * QCM_MAX_BYTES))
-)
-_QCM_STORAGE_RESERVATION_TTL = max(
-    72 * 3600,
-    (settings.pr_expiry_days + 1) * 24 * 3600,
 )
 
 # ---------------------------------------------------------------------------
@@ -328,65 +318,22 @@ async def stage_qcm(
     await _check_qcm_staging_quota(db, user.id, file_size)
 
     # Derive the CAS S3 key from the HMAC
-    cas_redis_key = hmac_cas_key(sha256)
-    hmac_digest = cas_redis_key.split(":")[-1]
-    file_key = f"cas/{hmac_digest}"
+    file_key = f"cas/{hmac_cas_key(sha256).split(':')[-1]}"
 
     claim_id = uuid.uuid4()
-    increment_operation_id = f"qcm-stage:{claim_id}"
     capacity_reservation_id = f"qcm-stage:{claim_id}:capacity"
-    reference_attempted = False
-    capacity_reserved = False
-    capacity_released = False
 
-    async def rollback_stage() -> None:
-        nonlocal capacity_released
-        if reference_attempted:
-            try:
-                await compensate_cas_increment(
-                    redis_client,
-                    sha256,
-                    operation_id=increment_operation_id,
-                )
-            except CasReferenceMissingError:
-                # A failed increment that never reached Redis has nothing to undo.
-                # Physical CAS deletion is deliberately left to safe GC because
-                # the same content key may be referenced by another request.
-                logger.info("QCM rollback found no CAS reference for claim %s", claim_id)
+    async def release_capacity() -> None:
+        await release_storage_reservation(capacity_reservation_id, redis_client)
 
-        # If the write never reached object storage, release a capacity reservation
-        # that has no physical byte owner. Ambiguous or successful writes stay
-        # reserved until cleanup reconciles physical CAS usage.
-        if capacity_reserved and not capacity_released and not reference_attempted:
-            try:
-                if not await object_exists(file_key):
-                    await release_storage_reservation(capacity_reservation_id, redis_client)
-                    capacity_released = True
-            except Exception as exc:
-                logger.warning(
-                    "Could not safely release failed QCM capacity reservation %s: %s",
-                    capacity_reservation_id,
-                    exc,
-                )
-
-    async def finalize_stage() -> None:
-        return None
-
+    # The committed claim counts towards storage usage, so the reservation is only
+    # needed until the transaction ends, either way.
     if not register_transaction_callbacks(
-        db,
-        on_rollback=rollback_stage,
-        on_commit=finalize_stage,
+        db, on_rollback=release_capacity, on_commit=release_capacity
     ):
         raise RuntimeError("QCM staging requires a request-managed transaction")
 
-    await reserve_storage_limit(
-        file_size,
-        capacity_reservation_id,
-        redis_client,
-        db,
-        ttl_seconds=_QCM_STORAGE_RESERVATION_TTL,
-    )
-    capacity_reserved = True
+    await reserve_storage_limit(file_size, capacity_reservation_id, redis_client, db)
 
     # CAS ownership admission and garbage collection share a PostgreSQL advisory
     # lock. The request transaction holds it until the claim commits, so GC cannot
@@ -400,25 +347,6 @@ async def stage_qcm(
         content_type=QCM_MIME_TYPE,
         content_disposition="attachment",
     )
-
-    # Increment CAS ref count so the PR workflow can track the blob
-    reference_attempted = True
-    await increment_cas_ref(
-        redis_client,
-        sha256,
-        initial_data={
-            "file_key": file_key,
-            "size": file_size,
-            "mime_type": QCM_MIME_TYPE,
-            "file_name": "qcm.qcm",
-        },
-        operation_id=increment_operation_id,
-    )
-
-    # The CAS increment now owns the physical bytes in usage accounting. Only
-    # after that durable handoff may the in-flight reservation be released.
-    await release_storage_reservation(capacity_reservation_id, redis_client)
-    capacity_released = True
 
     db.add(
         CasStagingClaim(

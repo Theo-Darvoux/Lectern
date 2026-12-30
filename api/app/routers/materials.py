@@ -18,6 +18,7 @@ from app.core.common.exceptions import BadRequestError, NotFoundError
 from app.core.common.upload_errors import UploadErrorCode
 from app.core.common.upload_keys import UPLOAD_QUOTA_PREFIX
 from app.core.common.upload_limits import enforce_upload_size_limit
+from app.core.common.upload_queues import processing_queue_name
 from app.core.database.database import get_db
 from app.core.database.post_commit import register_transaction_callbacks
 from app.core.database.redis import RedisClient, get_redis, redis_client
@@ -40,7 +41,6 @@ from app.models.upload import Upload
 from app.models.user import MODERATOR_ROLES, User, UserRole
 from app.routers.upload.helpers import (
     _check_pending_cap,
-    _processing_queue_name,
     _release_storage_reservation,
     _reserve_storage_limit,
 )
@@ -370,7 +370,7 @@ async def recalculate_material_thumbnail(
     if redis_core.arq_pool is None:
         raise BadRequestError("Background processing is temporarily unavailable. Please try again.")
 
-    queue_name = _processing_queue_name(version.file_mime_type or "", version.file_size or 0)
+    queue_name = processing_queue_name(version.file_mime_type or "", version.file_size or 0)
     enqueue_job = cast(Any, redis_core.arq_pool.enqueue_job)
     job = await enqueue_job(
         "recalculate_thumbnail",

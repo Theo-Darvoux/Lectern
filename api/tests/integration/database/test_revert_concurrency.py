@@ -4,6 +4,7 @@ import asyncio
 import os
 import uuid
 from datetime import UTC, datetime
+from unittest.mock import AsyncMock
 
 import pytest
 from sqlalchemy import delete, func, select
@@ -161,18 +162,25 @@ async def test_concurrent_year_rollover_has_one_durable_winner() -> None:
 
 
 @pytest.mark.asyncio
-async def test_concurrent_dead_letter_retries_enqueue_exactly_once() -> None:
+async def test_concurrent_dead_letter_retries_enqueue_exactly_once(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     assert DATABASE_URL is not None
     engine = create_async_engine(DATABASE_URL)
     sessions = async_sessionmaker(engine, expire_on_commit=False)
     admin = User(id=uuid.uuid4(), email="detached@example.invalid", role=UserRole.BUREAU)
 
+    monkeypatch.setattr("app.core.storage.facade.object_exists", AsyncMock(return_value=True))
     retried_upload_id = str(uuid.uuid4())
+    payload = {
+        "upload_id": retried_upload_id,
+        "quarantine_key": f"quarantine/u/{retried_upload_id}/f.pdf",
+    }
     async with sessions() as seed:
         job = DeadLetterJob(
             job_name="process_upload",
             upload_id=str(uuid.uuid4()),
-            payload={"upload_id": retried_upload_id},
+            payload=payload,
             error_detail="failed",
             attempts=3,
         )
@@ -204,7 +212,7 @@ async def test_concurrent_dead_letter_retries_enqueue_exactly_once() -> None:
             .select_from(OutboxJob)
             .where(
                 OutboxJob.job_name == "process_upload",
-                OutboxJob.args == [{"__outbox_kwargs__": {"upload_id": retried_upload_id}}],
+                OutboxJob.args == [{"__outbox_kwargs__": payload}],
             )
         )
         assert count == 1
@@ -214,7 +222,7 @@ async def test_concurrent_dead_letter_retries_enqueue_exactly_once() -> None:
         await check.execute(
             delete(OutboxJob).where(
                 OutboxJob.job_name == "process_upload",
-                OutboxJob.args == [{"__outbox_kwargs__": {"upload_id": retried_upload_id}}],
+                OutboxJob.args == [{"__outbox_kwargs__": payload}],
             )
         )
         await check.commit()

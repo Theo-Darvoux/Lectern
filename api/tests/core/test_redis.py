@@ -173,22 +173,21 @@ def test_build_redis_settings():
     from app.core.database.redis import build_redis_settings
 
     settings_obj = build_redis_settings()
-    assert settings_obj.conn_timeout == 10
+    assert settings_obj.conn_timeout == 2
     assert settings_obj.conn_retries == 10
 
 
 @pytest.mark.asyncio
-async def test_init_and_close_arq_pool():
+async def test_init_arq_pool_does_not_need_redis_to_be_up():
     import app.core.database.redis as redis_mod
 
-    mock_pool = AsyncMock()
-    with patch("app.core.database.redis.create_pool", return_value=mock_pool):
-        await redis_mod.init_arq_pool()
-        assert redis_mod.arq_pool == mock_pool
+    await redis_mod.init_arq_pool()
+    pool = redis_mod.arq_pool
+    assert pool is not None
+    assert pool.connection_pool.connection_kwargs["socket_timeout"] == 5
 
-        await redis_mod.close_arq_pool()
-        mock_pool.close.assert_called_once()
-        assert redis_mod.arq_pool is None
+    await redis_mod.close_arq_pool()
+    assert redis_mod.arq_pool is None
 
 
 @pytest.mark.asyncio
@@ -276,3 +275,46 @@ async def test_external_cancellation_wins_lease_loss_race():
     with pytest.raises(asyncio.CancelledError):
         await task
     mock_redis.zrem.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_deadline_retry_gives_up_after_budget():
+    from app.core.database.redis import _DeadlineRetry
+
+    do = AsyncMock(side_effect=ConnectionRefusedError())
+    with pytest.raises(ConnectionRefusedError):
+        await _DeadlineRetry(0.3).call_with_retry(do, AsyncMock())
+    assert do.await_count > 1
+
+
+@pytest.mark.asyncio
+async def test_redis_lock_retries_a_transient_renewal_failure():
+    import asyncio
+
+    mock_redis = AsyncMock()
+    mock_lock = AsyncMock()
+    mock_lock.acquire.return_value = True
+    mock_lock.extend.side_effect = [RedisConnectionError("blip"), True, True, True, True, True]
+    mock_redis.lock = MagicMock(return_value=mock_lock)
+
+    async with redis_lock(mock_redis, "blip", expire=0.6):
+        await asyncio.sleep(0.35)
+
+    assert mock_lock.extend.await_count >= 2
+
+
+@pytest.mark.asyncio
+async def test_redis_lock_cancels_at_once_when_ownership_is_lost():
+    import asyncio
+
+    mock_redis = AsyncMock()
+    mock_lock = AsyncMock()
+    mock_lock.acquire.return_value = True
+    mock_lock.extend.side_effect = LockError("not owned")
+    mock_redis.lock = MagicMock(return_value=mock_lock)
+
+    with pytest.raises(RedisConcurrencyError, match="Lost lock lease"):
+        async with redis_lock(mock_redis, "lost", expire=0.3):
+            await asyncio.sleep(1)
+
+    mock_lock.extend.assert_awaited_once()

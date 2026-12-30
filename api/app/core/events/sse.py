@@ -210,8 +210,10 @@ async def _subscriber_loop() -> None:
                 for stream in list(_streams):
                     _close_stream(stream)
                 reconnecting = False
-            async for message in pubsub.listen():
-                if message.get("type") != "message":
+            while True:
+                # listen() would hit the client's socket_timeout on an idle channel.
+                message = await pubsub.get_message(timeout=1.0)
+                if message is None or message.get("type") != "message":
                     continue
                 _handle_fanout_message(message["data"])
         except asyncio.CancelledError:

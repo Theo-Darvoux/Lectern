@@ -18,7 +18,6 @@ from app.core.common.upload_keys import (
     UPLOAD_QUOTA_PREFIX,
     UPLOAD_STATUS_PREFIX,
 )
-from app.core.security.cas import CasReferenceMissingError, decrement_cas_ref
 from app.models.pull_request import PRFileClaim, PRStatus, PullRequest
 from app.models.upload import Upload
 
@@ -40,7 +39,6 @@ class UploadCancellationResult:
     user_id: str
     quarantine_key: str | None = None
     final_key: str | None = None
-    cas_released: bool = False
 
 
 def upload_cancel_key(upload_id: str) -> str:
@@ -166,11 +164,8 @@ async def cancel_upload_lifecycle(
     row_thumbnail_key = (
         raw_thumbnail_key if isinstance(raw_thumbnail_key, str) and raw_thumbnail_key else None
     )
-    content_sha256 = None
-    cas_ref_count = 0
     if row is not None:
-        content_sha256 = row.content_sha256 or row.sha256
-        cas_ref_count = int(row.cas_ref_count or 0)
+        row.cas_ref_count = 0
         row.status = "cancelled"
         row.error_detail = reason
         await db.commit()
@@ -187,37 +182,6 @@ async def cancel_upload_lifecycle(
         raise ServiceUnavailableError(
             "Upload was cancelled, but cancellation coordination is incomplete. Retry cancellation."
         ) from exc
-
-    cas_released = False
-    if cas_ref_count > 0:
-        if not content_sha256:
-            raise ServiceUnavailableError(
-                "Upload was cancelled, but its CAS ownership record is incomplete. Retry cancellation."
-            )
-        try:
-            await decrement_cas_ref(
-                redis,
-                content_sha256,
-                operation_id=f"cancel-upload:{upload_id}:release",
-            )
-        except CasReferenceMissingError:
-            logger.debug("CAS cache entry already absent while cancelling %s", upload_id)
-        except Exception as exc:
-            raise ServiceUnavailableError(
-                "Upload was cancelled, but CAS ownership could not be released. Retry cancellation."
-            ) from exc
-
-        # The operation ID makes the Redis decrement idempotent. Persisting zero
-        # afterwards makes a retry safe even when the first DB commit was lost.
-        locked_row = await db.scalar(
-            select(Upload)
-            .where(Upload.upload_id == upload_id, Upload.user_id == owner_id)
-            .with_for_update()
-        )
-        if locked_row is not None and locked_row.cas_ref_count > 0:
-            locked_row.cas_ref_count = 0
-            await db.commit()
-        cas_released = True
 
     object_keys = _owned_non_shared_keys(
         user_id=user_id,
@@ -280,5 +244,4 @@ async def cancel_upload_lifecycle(
         user_id=user_id,
         quarantine_key=row_quarantine_key,
         final_key=row_final_key,
-        cas_released=cas_released,
     )

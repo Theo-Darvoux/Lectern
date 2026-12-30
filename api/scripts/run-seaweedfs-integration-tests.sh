@@ -51,8 +51,6 @@ if [ -z "${REDIS_URL:-}" ]; then
         --publish "127.0.0.1::6379" \
         "$REDIS_TEST_IMAGE" \
         redis-server \
-        --appendonly yes \
-        --appendfsync always \
         --save "" >/dev/null
     STARTED_REDIS=1
 
@@ -107,22 +105,10 @@ async def main() -> None:
     redis = Redis.from_url(os.environ["REDIS_URL"], decode_responses=True)
     try:
         await redis.ping()
-        await redis.config_set("appendonly", "yes")
-        await redis.config_set("appendfsync", "always")
         await redis.flushdb()
-        await redis.set("storage:ci:aof-probe", "1")
-        result = await redis.execute_command("WAITAOF", 1, 0, 5000)
-        if (
-            not isinstance(result, (list, tuple))
-            or len(result) != 2
-            or int(result[0]) < 1
-        ):
-            raise RuntimeError(f"Redis AOF durability unavailable: {result!r}")
-        await redis.delete("storage:ci:aof-probe")
-    except (RedisError, OSError, RuntimeError) as exc:
+    except (RedisError, OSError) as exc:
         print(
-            f"Redis at {os.environ['REDIS_URL']!r} is not usable for CAS "
-            f"durability tests: {exc}",
+            f"Redis at {os.environ['REDIS_URL']!r} is not usable: {exc}",
             file=sys.stderr,
         )
         raise SystemExit(2) from exc

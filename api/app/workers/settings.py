@@ -3,10 +3,11 @@ from typing import Any
 from arq.cron import cron
 
 from app.config import settings
+from app.core.common.upload_queues import UPLOAD_FAST_QUEUE, UPLOAD_SLOW_QUEUE
 from app.core.database.redis import build_redis_settings, close_arq_pool, init_arq_pool
-from app.workers.check_bazaar import check_bazaar
 from app.workers.cleanup_uploads import cleanup_uploads
 from app.workers.gdpr_cleanup import gdpr_cleanup
+from app.workers.heartbeat import start_heartbeat, stop_heartbeat
 from app.workers.index_content import (
     delete_indexed_item,
     index_directories_batch,
@@ -18,10 +19,9 @@ from app.workers.index_content import (
 from app.workers.outbox import dispatch_outbox
 from app.workers.process_upload import process_upload
 from app.workers.process_upload_post_scan import process_upload_post_scan
+from app.workers.reap_stuck_uploads import reap_stuck_uploads
 from app.workers.recalculate_thumbnail import recalculate_thumbnail
 from app.workers.reconcile_multipart import reconcile_multipart_uploads
-from app.workers.recover_cas_storage import recover_cas_storage_mutations
-from app.workers.send_password_reset_email import send_password_reset_email
 from app.workers.storage_ops import (
     add_cas_references,
     delete_storage_objects,
@@ -59,11 +59,13 @@ async def startup(ctx: dict[str, Any]) -> None:
 
     from app.core.security.scanner import MalwareScanner
 
-    # Workers need their own arq pool to enqueue follow-up jobs (e.g. check_bazaar).
+    # Workers need their own arq pool to enqueue follow-up jobs (webhooks, outbox rows).
     try:
         await init_arq_pool()
     except Exception as exc:
-        logger.warning("ARQ pool init failed in worker (check_bazaar will be skipped): %s", exc)
+        logger.warning(
+            "ARQ pool init failed in worker (follow-up jobs stay in the outbox): %s", exc
+        )
 
     # Workers produce SSE events (e.g. auto-merge -> pr_approved) but never hold
     # client connections, so publish-only: no subscriber loop needed.
@@ -96,13 +98,8 @@ async def startup(ctx: dict[str, Any]) -> None:
     ctx["db_engine"] = engine
     ctx["db_sessionmaker"] = async_sessionmaker(engine, expire_on_commit=False)
 
-    # Crash recovery is best-effort at startup and also runs periodically below.
-    # Fresh intents are never reaped; the recovery helper enforces the persisted
-    # remote-I/O deadline and stability probe under the global CAS lock.
-    try:
-        await recover_cas_storage_mutations(ctx)
-    except Exception as exc:
-        logger.warning("CAS mutation recovery at worker startup failed: %s", exc)
+    # Last, so the container only turns healthy once startup has finished.
+    ctx["heartbeat_task"] = start_heartbeat()
 
     print("Worker startup complete", flush=True)
 
@@ -110,6 +107,10 @@ async def startup(ctx: dict[str, Any]) -> None:
 async def shutdown(ctx: dict[str, Any]) -> None:
     from app.core.events.sse import stop_sse_pubsub
     from app.core.observability.telemetry import shutdown_telemetry
+
+    heartbeat_task = ctx.get("heartbeat_task")
+    if heartbeat_task is not None:
+        await stop_heartbeat(heartbeat_task)
 
     await stop_sse_pubsub()
     await close_arq_pool()
@@ -125,10 +126,10 @@ async def shutdown(ctx: dict[str, Any]) -> None:
     shutdown_telemetry()
 
 
-# ── Queue name constants ──────────────────────────────────────────────────────
-
-UPLOAD_FAST_QUEUE = "upload-fast"  # < 5 MiB files — dedicated fast workers
-UPLOAD_SLOW_QUEUE = "upload-slow"  # ≥ 5 MiB files — dedicated slow workers
+# Cleanup lists whole buckets, so it needs more than an upload's timeout. ARQ also uses the
+# longest timeout of a worker to decide when a killed worker's jobs may be picked up again,
+# which is why this is not higher.
+CLEANUP_TIMEOUT_SECONDS = 30 * 60
 
 
 class WorkerSettings:
@@ -151,22 +152,21 @@ class WorkerSettings:
         recalculate_thumbnail,
         dispatch_webhook,
         reset_14d_views,
-        check_bazaar,
         dispatch_outbox,
-        send_password_reset_email,
     ]
     cron_jobs = [
-        cron(cleanup_uploads, hour=3, minute=0),
+        cron(cleanup_uploads, hour=3, minute=0, timeout=CLEANUP_TIMEOUT_SECONDS),
+        cron(reap_stuck_uploads, minute=set(range(2, 60, 5))),
         cron(gdpr_cleanup, hour=4, minute=0),
         cron(year_rollover, month={9}, day=1, hour=2, minute=0),
         cron(reconcile_multipart_uploads, hour={2, 14}, minute=0),
-        cron(recover_cas_storage_mutations, minute=set(range(0, 60, 5))),
         cron(reset_daily_views, hour=0, minute=0),
         cron(reset_14d_views, day={1, 15}, hour=1, minute=0),
         cron(dispatch_outbox, minute=set(range(60))),
         cron(reconcile_search_documents, hour=5, minute=30),
     ]
     job_timeout = UPLOAD_JOB_TIMEOUT_SECONDS
+    health_check_interval = 30
     on_startup = startup
     on_shutdown = shutdown
 
@@ -178,7 +178,8 @@ class UploadFastWorkerSettings:
     queue_name = UPLOAD_FAST_QUEUE
     max_jobs = settings.worker_fast_max_jobs
     job_timeout = UPLOAD_JOB_TIMEOUT_SECONDS
-    functions = [process_upload, process_upload_post_scan, recalculate_thumbnail, check_bazaar]
+    health_check_interval = 30
+    functions = [process_upload, process_upload_post_scan, recalculate_thumbnail]
     on_startup = startup
     on_shutdown = shutdown
 
@@ -190,6 +191,7 @@ class UploadSlowWorkerSettings:
     queue_name = UPLOAD_SLOW_QUEUE
     max_jobs = settings.worker_slow_max_jobs
     job_timeout = UPLOAD_JOB_TIMEOUT_SECONDS
-    functions = [process_upload, process_upload_post_scan, recalculate_thumbnail, check_bazaar]
+    health_check_interval = 30
+    functions = [process_upload, process_upload_post_scan, recalculate_thumbnail]
     on_startup = startup
     on_shutdown = shutdown

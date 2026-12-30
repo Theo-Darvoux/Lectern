@@ -274,6 +274,14 @@ async def retry_dead_letter_job(
     from app.core.database.post_commit import add_post_commit_job, outbox_kwargs
 
     payload = job.payload or {}
+    if job.job_name == "process_upload":
+        from app.core.storage.facade import object_exists
+
+        if not await object_exists(str(payload["quarantine_key"])):
+            raise ConflictError(
+                "The quarantined file no longer exists, so this upload cannot be retried. "
+                "Ask the user to upload it again, then dismiss this job."
+            )
     add_post_commit_job(db, (job.job_name, outbox_kwargs(**payload)))
 
     job.resolved_at = datetime.now(UTC)
@@ -334,6 +342,7 @@ async def get_detailed_health(
     # 3. S3 Check (Dynamic)
     start = time.perf_counter()
     try:
+        from app.core.storage.capacity import get_storage_usage
         from app.core.storage.facade import get_s3_client
 
         bucket = settings.s3_bucket
@@ -343,8 +352,7 @@ async def get_detailed_health(
             await s3.head_bucket(Bucket=bucket)  # type: ignore[attr-defined]
         latency = (time.perf_counter() - start) * 1000
 
-        # Calculate usage from DB
-        usage_bytes = await db.scalar(select(func.sum(MaterialVersion.file_size))) or 0
+        usage_bytes = await get_storage_usage(db)
 
         services["storage"] = ServiceStatus(
             status="healthy",
@@ -425,8 +433,8 @@ async def get_detailed_health(
         for q in queues:
             hc = await redis.get(f"{q}:health-check")
             heartbeats[q] = hc is not None
-            # ARQ uses a Redis list for the queue
-            count = await redis.llen(q)  # type: ignore[misc]
+            # ARQ queues are sorted sets scored by scheduled time
+            count = await redis.zcard(q)
             queue_counts[q] = count
 
         active_queues = [q for q, alive in heartbeats.items() if alive]

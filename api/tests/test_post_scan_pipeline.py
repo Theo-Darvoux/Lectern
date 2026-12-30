@@ -13,7 +13,7 @@ Phase 2 (process_upload_post_scan):
   - Strip failure: preserve CAS and mark processing_status=degraded.
   - Hard failure: sanitized object missing → processing_status=degraded (no retry needed).
   - Retry exhausted: dead-letter + processing_status=degraded.
-  - arq retry: raises on recoverable error while job_try < max.
+  - Recoverable error or failed auto-merge: raises arq.Retry while attempts remain.
 
 Auto-merge coordination:
   - PR created with pending files → auto_merge_pending=True.
@@ -29,14 +29,39 @@ Model/migration smoke-tests:
 from __future__ import annotations
 
 import uuid
+from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from datetime import timedelta
 from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from arq import Retry
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+import app.core.database.database as database
+from app.core.storage.liveness import storage_key_is_live
+from app.models.material import MaterialVersion
+from app.models.pull_request import PRFileClaim, PullRequest
+from app.models.upload import Upload
+from app.services.pr.transitions import approve_pr_service
+from app.workers.upload.context import WorkerContext
+from tests.test_materials import _create_directory, _create_user
 
 # ── Helpers ───────────────────────────────────────────────────────────────────
+
+
+@asynccontextmanager
+async def _no_lock(*_args: Any, **_kwargs: Any) -> AsyncIterator[None]:
+    yield
+
+
+@pytest.fixture(autouse=True)
+def _no_lifecycle_lock(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("app.workers.process_upload_post_scan.redis_lock", _no_lock)
+    monkeypatch.setattr("app.workers.process_upload_post_scan.storage_lifecycle_lock", _no_lock)
 
 
 def _make_ctx(job_try: int = 1, with_db: bool = True) -> dict:
@@ -92,31 +117,116 @@ def _post_scan_kwargs(**overrides) -> dict:
     return base
 
 
-@pytest.mark.asyncio
+async def _run_failing_auto_merge(
+    *, job_try: int, processing_status: str
+) -> tuple[Exception | None, MagicMock, AsyncMock]:
+    """Run the job with a broken auto-merge; return its error, repository and render mock."""
+    from app.workers.process_upload_post_scan import process_upload_post_scan
+
+    render = AsyncMock(return_value=None)
+    error: Exception | None = None
+    with (
+        patch(
+            "app.workers.process_upload_post_scan.run_download_and_validate",
+            AsyncMock(return_value=_make_download_result()),
+        ),
+        patch("app.workers.process_upload_post_scan.run_thumbnail_stage", render),
+        patch("app.workers.process_upload_post_scan.delete_object", AsyncMock()),
+        patch(
+            "app.workers.process_upload_post_scan._trigger_pending_auto_merges",
+            AsyncMock(side_effect=ConnectionError("database down")),
+        ),
+        patch(
+            "app.workers.process_upload_post_scan.UploadWorkerRepository", autospec=True
+        ) as mock_repo,
+    ):
+        repo = mock_repo.return_value
+        repo.get_processing_status.return_value = processing_status
+        try:
+            await process_upload_post_scan(_make_ctx(job_try=job_try), **_post_scan_kwargs())
+        except Exception as exc:
+            error = exc
+    return error, repo, render
+
+
+async def test_failed_auto_merge_is_retried_without_undoing_the_result() -> None:
+    error, repo, render = await _run_failing_auto_merge(job_try=1, processing_status="pending")
+
+    assert isinstance(error, Retry)
+    render.assert_awaited_once()
+    assert [c.args[1] for c in repo.update_processing_status.await_args_list] == ["running"]
+    repo.insert_dead_letter.assert_not_awaited()
+
+    error, repo, render = await _run_failing_auto_merge(job_try=2, processing_status="complete")
+
+    assert isinstance(error, Retry)
+    render.assert_not_awaited()
+    repo.update_processing_status.assert_not_awaited()
+    repo.maybe_dispatch_webhook.assert_not_awaited()
+
+
+async def test_auto_merge_is_dead_lettered_after_its_last_attempt() -> None:
+    error, repo, render = await _run_failing_auto_merge(job_try=3, processing_status="complete")
+
+    assert error is None
+    render.assert_not_awaited()
+    repo.insert_dead_letter.assert_awaited_once()
+    assert repo.insert_dead_letter.await_args.kwargs["job_name"] == "process_upload_post_scan"
+
+
+@pytest.mark.parametrize("job_try", [1, 3])
+async def test_unexpected_post_scan_error_is_retried_then_degraded(job_try: int) -> None:
+    from app.workers.process_upload_post_scan import process_upload_post_scan
+
+    merge = AsyncMock()
+    with (
+        patch(
+            "app.workers.process_upload_post_scan.run_download_and_validate",
+            AsyncMock(return_value=_make_download_result()),
+        ),
+        patch("app.workers.process_upload_post_scan._trigger_pending_auto_merges", merge),
+        patch(
+            "app.workers.process_upload_post_scan.UploadWorkerRepository", autospec=True
+        ) as mock_repo,
+    ):
+        repo = mock_repo.return_value
+        repo.get_processing_status.return_value = "running"
+        repo.get_auth_config.side_effect = ConnectionError("database down")
+        job = process_upload_post_scan(_make_ctx(job_try=job_try), **_post_scan_kwargs())
+        if job_try == 1:
+            with pytest.raises(Retry):
+                await job
+        else:
+            await job
+
+    statuses = [c.args[1] for c in repo.update_processing_status.await_args_list]
+    if job_try == 1:
+        assert statuses == ["running"]
+        repo.insert_dead_letter.assert_not_awaited()
+        merge.assert_not_awaited()
+    else:
+        assert statuses == ["running", "degraded"]
+        repo.maybe_dispatch_webhook.assert_awaited_once_with("uid-1")
+        repo.insert_dead_letter.assert_awaited_once()
+        merge.assert_awaited_once()
+
+
+async def test_retried_dead_letter_processes_a_degraded_upload_again() -> None:
+    _error, _repo, render = await _run_failing_auto_merge(job_try=1, processing_status="degraded")
+    render.assert_awaited_once()
+
+
 async def test_post_scan_dead_letter_preserves_every_retry_argument() -> None:
     import inspect
 
-    from app.workers.process_upload_post_scan import (
-        _handle_permanent_failure,
-        process_upload_post_scan,
-    )
+    from app.workers.process_upload_post_scan import process_upload_post_scan
 
-    payload = _post_scan_kwargs()
-    repo = MagicMock()
-    repo.update_processing_status = AsyncMock(return_value=True)
-    repo.insert_dead_letter = AsyncMock()
+    _error, repo, _render = await _run_failing_auto_merge(job_try=3, processing_status="complete")
 
-    assert await _handle_permanent_failure(
-        repo,
-        exc=RuntimeError("failed"),
-        attempts=3,
-        payload=payload,
-    )
-
-    stored_payload = repo.insert_dead_letter.await_args.kwargs["payload"]
+    stored_payload = dict(repo.insert_dead_letter.await_args.kwargs["payload"])
+    assert stored_payload.pop("_queue_name") == "upload-fast"
     required = set(inspect.signature(process_upload_post_scan).parameters) - {"ctx"}
     assert set(stored_payload) == required
-    assert stored_payload == payload
 
 
 # ── Model field smoke-tests ───────────────────────────────────────────────────
@@ -183,7 +293,6 @@ async def test_pipeline_enqueues_post_scan_job_after_scan() -> None:
     finalize_result.final_size = 1024
     finalize_result.content_sha256 = "d" * 64
     finalize_result.db_cas_key = f"upload:cas:{'c' * 64}"
-    finalize_result.new_cas_ref = 1
 
     with (
         patch("app.workers.upload.pipeline.run_scan_and_strip", AsyncMock()),
@@ -197,7 +306,7 @@ async def test_pipeline_enqueues_post_scan_job_after_scan() -> None:
         patch("app.config.settings.bazaar_async_enabled", False),
     ):
         repo_instance = mock_repo.return_value
-        repo_instance.checkpoint_pipeline_stage = AsyncMock()
+        repo_instance.is_upload_cancelled = AsyncMock(return_value=False)
         repo_instance.publish_clean_upload = AsyncMock()
         repo_instance.update_upload_status = AsyncMock()
         repo_instance.update_processing_status = AsyncMock()
@@ -209,11 +318,11 @@ async def test_pipeline_enqueues_post_scan_job_after_scan() -> None:
 
         await pipeline._run_stages()
 
-    # Must enqueue the post-scan job
-    enqueue_calls = [str(c) for c in mock_pool.enqueue_job.call_args_list]
-    assert any("process_upload_post_scan" in c for c in enqueue_calls), (
-        "process_upload_post_scan must be enqueued after fast finalize"
-    )
+    # The post-scan job goes to the queue that matches the file, not to the main worker.
+    mock_pool.enqueue_job.assert_awaited_once()
+    enqueued = mock_pool.enqueue_job.await_args
+    assert enqueued.args == ("process_upload_post_scan",)
+    assert enqueued.kwargs["_queue_name"] == "upload-fast"
 
 
 @pytest.mark.asyncio
@@ -257,7 +366,6 @@ async def test_pipeline_emits_clean_status_after_scan() -> None:
         final_size=512,
         content_sha256="d" * 64,
         db_cas_key=f"upload:cas:{'c' * 64}",
-        new_cas_ref=1,
     )
 
     with (
@@ -272,7 +380,7 @@ async def test_pipeline_emits_clean_status_after_scan() -> None:
         patch("app.config.settings.bazaar_async_enabled", False),
     ):
         repo_instance = mock_repo.return_value
-        repo_instance.checkpoint_pipeline_stage = AsyncMock()
+        repo_instance.is_upload_cancelled = AsyncMock(return_value=False)
         repo_instance.publish_clean_upload = AsyncMock()
         repo_instance.update_upload_status = AsyncMock()
         repo_instance.update_processing_status = AsyncMock()
@@ -318,7 +426,6 @@ async def test_pipeline_does_not_thumbnail_in_job1() -> None:
         final_size=1024,
         content_sha256="d" * 64,
         db_cas_key=f"upload:cas:{'c' * 64}",
-        new_cas_ref=1,
     )
     mock_thumbnail = AsyncMock()
 
@@ -336,7 +443,7 @@ async def test_pipeline_does_not_thumbnail_in_job1() -> None:
         patch("app.workers.upload.stages.thumbnail.run_thumbnail_stage", mock_thumbnail),
     ):
         repo_instance = mock_repo.return_value
-        repo_instance.checkpoint_pipeline_stage = AsyncMock()
+        repo_instance.is_upload_cancelled = AsyncMock(return_value=False)
         repo_instance.publish_clean_upload = AsyncMock()
         repo_instance.update_upload_status = AsyncMock()
         repo_instance.update_processing_status = AsyncMock()
@@ -378,7 +485,6 @@ async def test_pipeline_sets_processing_status_pending_in_db() -> None:
         final_size=1024,
         content_sha256="d" * 64,
         db_cas_key=f"upload:cas:{'c' * 64}",
-        new_cas_ref=1,
     )
     with (
         patch("app.workers.upload.pipeline.run_scan_and_strip", AsyncMock()),
@@ -392,7 +498,7 @@ async def test_pipeline_sets_processing_status_pending_in_db() -> None:
         patch("app.config.settings.bazaar_async_enabled", False),
     ):
         repo_instance = mock_repo.return_value
-        repo_instance.checkpoint_pipeline_stage = AsyncMock()
+        repo_instance.is_upload_cancelled = AsyncMock(return_value=False)
         repo_instance.publish_clean_upload = AsyncMock()
         repo_instance.update_upload_status = AsyncMock()
         repo_instance.update_processing_status = AsyncMock()
@@ -436,7 +542,9 @@ async def test_post_scan_happy_path_marks_complete() -> None:
         ),
         patch("app.workers.process_upload_post_scan.delete_object", AsyncMock()),
         patch("app.workers.process_upload_post_scan._trigger_pending_auto_merges", AsyncMock()),
-        patch("app.workers.process_upload_post_scan.UploadWorkerRepository") as mock_repo,
+        patch(
+            "app.workers.process_upload_post_scan.UploadWorkerRepository", autospec=True
+        ) as mock_repo,
         patch("pathlib.Path.unlink", MagicMock()),
     ):
         repo = mock_repo.return_value
@@ -515,7 +623,9 @@ async def test_post_scan_holds_thumbnail_lifecycle_lock_through_publication() ->
         ),
         patch("app.workers.process_upload_post_scan.delete_object", AsyncMock()),
         patch("app.workers.process_upload_post_scan._trigger_pending_auto_merges", AsyncMock()),
-        patch("app.workers.process_upload_post_scan.UploadWorkerRepository") as mock_repo,
+        patch(
+            "app.workers.process_upload_post_scan.UploadWorkerRepository", autospec=True
+        ) as mock_repo,
         patch("pathlib.Path.unlink", MagicMock()),
     ):
         repo = mock_repo.return_value
@@ -548,7 +658,9 @@ async def test_post_scan_removes_thumbnail_if_upload_was_quarantined() -> None:
         patch("app.workers.process_upload_post_scan.upload_file_multipart", AsyncMock()),
         patch("app.workers.process_upload_post_scan.delete_object", delete),
         patch("app.workers.process_upload_post_scan._trigger_pending_auto_merges", AsyncMock()),
-        patch("app.workers.process_upload_post_scan.UploadWorkerRepository") as mock_repo,
+        patch(
+            "app.workers.process_upload_post_scan.UploadWorkerRepository", autospec=True
+        ) as mock_repo,
         patch("pathlib.Path.unlink", MagicMock()),
     ):
         repo = mock_repo.return_value
@@ -579,7 +691,9 @@ async def test_post_scan_thumbnail_failure_yields_no_thumbnail() -> None:
         ),
         patch("app.workers.process_upload_post_scan.delete_object", AsyncMock()),
         patch("app.workers.process_upload_post_scan._trigger_pending_auto_merges", AsyncMock()),
-        patch("app.workers.process_upload_post_scan.UploadWorkerRepository") as mock_repo,
+        patch(
+            "app.workers.process_upload_post_scan.UploadWorkerRepository", autospec=True
+        ) as mock_repo,
         patch("app.workers.process_upload_post_scan.asyncio.sleep", AsyncMock()),
     ):
         repo = mock_repo.return_value
@@ -616,7 +730,9 @@ async def test_post_scan_render_error_is_not_retried() -> None:
         patch("app.workers.process_upload_post_scan.run_thumbnail_stage", stage),
         patch("app.workers.process_upload_post_scan.delete_object", AsyncMock()),
         patch("app.workers.process_upload_post_scan._trigger_pending_auto_merges", AsyncMock()),
-        patch("app.workers.process_upload_post_scan.UploadWorkerRepository") as mock_repo,
+        patch(
+            "app.workers.process_upload_post_scan.UploadWorkerRepository", autospec=True
+        ) as mock_repo,
         patch("app.workers.process_upload_post_scan.asyncio.sleep", sleep),
     ):
         repo = mock_repo.return_value
@@ -662,7 +778,9 @@ async def test_post_scan_thumbnail_retried_once_then_succeeds() -> None:
         patch("app.workers.process_upload_post_scan.upload_file_multipart", AsyncMock()),
         patch("app.workers.process_upload_post_scan.delete_object", AsyncMock()),
         patch("app.workers.process_upload_post_scan._trigger_pending_auto_merges", AsyncMock()),
-        patch("app.workers.process_upload_post_scan.UploadWorkerRepository") as mock_repo,
+        patch(
+            "app.workers.process_upload_post_scan.UploadWorkerRepository", autospec=True
+        ) as mock_repo,
         patch("app.workers.process_upload_post_scan.asyncio.sleep", AsyncMock()),
         patch("pathlib.Path.unlink", MagicMock()),
     ):
@@ -700,7 +818,9 @@ async def test_post_scan_thumbnail_skipped_for_unsupported_type() -> None:
         ),
         patch("app.workers.process_upload_post_scan.delete_object", AsyncMock()),
         patch("app.workers.process_upload_post_scan._trigger_pending_auto_merges", AsyncMock()),
-        patch("app.workers.process_upload_post_scan.UploadWorkerRepository") as mock_repo,
+        patch(
+            "app.workers.process_upload_post_scan.UploadWorkerRepository", autospec=True
+        ) as mock_repo,
     ):
         repo = mock_repo.return_value
         repo.update_processing_status = AsyncMock()
@@ -731,7 +851,9 @@ async def test_post_scan_quarantine_missing_marks_degraded() -> None:
             AsyncMock(side_effect=FileNotFoundError("S3 404")),
         ),
         patch("app.workers.process_upload_post_scan._trigger_pending_auto_merges", mock_trigger),
-        patch("app.workers.process_upload_post_scan.UploadWorkerRepository") as mock_repo,
+        patch(
+            "app.workers.process_upload_post_scan.UploadWorkerRepository", autospec=True
+        ) as mock_repo,
     ):
         repo = mock_repo.return_value
         repo.update_processing_status = AsyncMock()
@@ -762,7 +884,9 @@ async def test_post_scan_temporary_input_uses_configured_processing_root(
             "app.workers.process_upload_post_scan._trigger_pending_auto_merges",
             new_callable=AsyncMock,
         ),
-        patch("app.workers.process_upload_post_scan.UploadWorkerRepository") as mock_repo,
+        patch(
+            "app.workers.process_upload_post_scan.UploadWorkerRepository", autospec=True
+        ) as mock_repo,
     ):
         mock_repo.return_value.update_processing_status = AsyncMock(return_value=True)
         await process_upload_post_scan(_make_ctx(), **_post_scan_kwargs())
@@ -792,7 +916,9 @@ async def test_post_scan_deletes_quarantine_on_success() -> None:
         ),
         patch("app.workers.process_upload_post_scan.delete_object", mock_delete),
         patch("app.workers.process_upload_post_scan._trigger_pending_auto_merges", AsyncMock()),
-        patch("app.workers.process_upload_post_scan.UploadWorkerRepository") as mock_repo,
+        patch(
+            "app.workers.process_upload_post_scan.UploadWorkerRepository", autospec=True
+        ) as mock_repo,
     ):
         repo = mock_repo.return_value
         repo.update_processing_status = AsyncMock()
@@ -860,7 +986,9 @@ async def test_post_scan_dispatches_webhook_on_success() -> None:
         ),
         patch("app.workers.process_upload_post_scan.delete_object", AsyncMock()),
         patch("app.workers.process_upload_post_scan._trigger_pending_auto_merges", AsyncMock()),
-        patch("app.workers.process_upload_post_scan.UploadWorkerRepository") as mock_repo,
+        patch(
+            "app.workers.process_upload_post_scan.UploadWorkerRepository", autospec=True
+        ) as mock_repo,
     ):
         repo = mock_repo.return_value
         repo.update_processing_status = AsyncMock()
@@ -872,6 +1000,161 @@ async def test_post_scan_dispatches_webhook_on_success() -> None:
         await process_upload_post_scan(ctx, **_post_scan_kwargs())
 
     repo.maybe_dispatch_webhook.assert_awaited_once_with("uid-1")
+
+
+# ── Approval before the job has finished ──────────────────────────────────────
+
+
+async def _add_upload(db: AsyncSession, user_id: uuid.UUID, **values: Any) -> Upload:
+    upload = Upload(
+        **{
+            "upload_id": str(uuid.uuid4()),
+            "user_id": user_id,
+            "filename": "file.pdf",
+            "mime_type": "application/pdf",
+            "size_bytes": 2048,
+            "content_sha256": "d" * 64,
+            "final_key": _post_scan_kwargs()["cas_s3_key"],
+            "status": "clean",
+            "cas_ref_count": 1,
+            "processing_status": "running",
+            **values,
+        }
+    )
+    db.add(upload)
+    await db.commit()
+    return upload
+
+
+async def _approve_before_post_scan(db: AsyncSession) -> Upload:
+    """Approve a contribution while the post-scan job of its only file is running."""
+    author = await _create_user(db)
+    directory = await _create_directory(db, author)
+    upload = await _add_upload(db, author.id, webhook_url="https://example.com/hook")
+    pr = PullRequest(
+        title="Early approval",
+        author_id=author.id,
+        payload=[
+            {
+                "op": "create_material",
+                "directory_id": str(directory.id),
+                "title": "Early approval",
+                "type": "document",
+                "file_key": upload.final_key,
+                "file_name": "file.pdf",
+            }
+        ],
+    )
+    db.add(pr)
+    await db.flush()
+    db.add(PRFileClaim(pr_id=pr.id, file_key=upload.final_key))
+    await db.commit()
+
+    await approve_pr_service(db, pr.id, author)
+    await db.commit()
+    assert (upload.status, upload.cas_ref_count) == ("applied", 0)
+    return upload
+
+
+async def _run_post_scan(upload: Upload, tmp_path: Path, download: AsyncMock) -> AsyncMock:
+    """Run the job against the real session; return the mock that deletes objects."""
+    from app.workers.process_upload_post_scan import process_upload_post_scan
+
+    thumbnail = tmp_path / "thumbnail.webp"
+    thumbnail.write_bytes(b"webp")
+    redis = AsyncMock()
+    redis.exists.return_value = 0
+    redis.get.return_value = None
+    module = "app.workers.process_upload_post_scan"
+    with (
+        patch(f"{module}.run_download_and_validate", download),
+        patch(f"{module}.run_thumbnail_stage", AsyncMock(return_value=str(thumbnail))),
+        patch(f"{module}.upload_file_multipart", AsyncMock()),
+        patch(f"{module}.delete_object", AsyncMock()) as delete,
+    ):
+        await process_upload_post_scan(
+            {"redis": redis, "db_sessionmaker": database.async_session_factory, "job_try": 1},
+            **_post_scan_kwargs(upload_id=upload.upload_id, user_id=str(upload.user_id)),
+        )
+    return delete
+
+
+async def test_early_approval_still_gets_its_thumbnail(
+    db_session: AsyncSession, tmp_path: Path
+) -> None:
+    upload = await _approve_before_post_scan(db_session)
+    version = (await db_session.scalars(select(MaterialVersion))).one()
+    assert (version.thumbnail_key, version.thumbnail_status) == (None, None)
+
+    with patch("app.core.database.redis.arq_pool", AsyncMock()) as pool:
+        delete = await _run_post_scan(
+            upload, tmp_path, AsyncMock(return_value=_make_download_result())
+        )
+
+    thumbnail_key = f"thumbnails/{'c' * 64}/{upload.upload_id}.webp"
+    await db_session.refresh(version)
+    await db_session.refresh(upload)
+    assert (version.thumbnail_key, version.thumbnail_status) == (thumbnail_key, "ok")
+    assert (upload.status, upload.processing_status) == ("applied", "complete")
+    assert upload.cas_ref_count == 0
+    delete.assert_awaited_once_with(_post_scan_kwargs()["quarantine_key"])
+    pool.enqueue_job.assert_awaited_once_with("dispatch_webhook", upload_id=upload.upload_id)
+
+    # The version alone keeps both objects once the upload row is old.
+    later = upload.updated_at + timedelta(days=30)
+    assert await storage_key_is_live(db_session, thumbnail_key, now=later)
+    assert await storage_key_is_live(db_session, version.file_key, now=later)
+
+
+async def test_early_approval_is_degraded_when_the_job_cannot_finish(
+    db_session: AsyncSession, tmp_path: Path
+) -> None:
+    upload = await _approve_before_post_scan(db_session)
+
+    with patch("app.core.database.redis.arq_pool", AsyncMock()) as pool:
+        await _run_post_scan(upload, tmp_path, AsyncMock(side_effect=OSError("storage down")))
+
+    await db_session.refresh(upload)
+    assert (upload.status, upload.processing_status) == ("applied", "degraded")
+    assert upload.cas_ref_count == 0
+    pool.enqueue_job.assert_awaited_once_with("dispatch_webhook", upload_id=upload.upload_id)
+
+
+@pytest.mark.parametrize(
+    ("status", "cas_ref_count", "cancel_marker"),
+    [
+        ("cancelled", 1, 0),
+        ("failed", 1, 0),
+        ("malicious", 1, 0),
+        ("clean", 0, 0),
+        ("clean", 1, 1),
+        ("applied", 0, 1),
+        (None, 0, 0),
+    ],
+)
+async def test_post_scan_result_is_refused(
+    db_session: AsyncSession, status: str | None, cas_ref_count: int, cancel_marker: int
+) -> None:
+    from app.workers.process_upload_post_scan import _publish_postprocessed_upload
+
+    redis = AsyncMock()
+    redis.exists.return_value = cancel_marker
+    upload = None
+    if status is not None:
+        upload = await _add_upload(
+            db_session, uuid.uuid4(), status=status, cas_ref_count=cas_ref_count
+        )
+
+    assert not await _publish_postprocessed_upload(
+        WorkerContext(redis=redis, db_sessionmaker=database.async_session_factory),
+        upload_id=upload.upload_id if upload else "missing",
+        update_values={"processing_status": "complete", "thumbnail_status": "ok"},
+    )
+
+    if upload is not None:
+        await db_session.refresh(upload)
+        assert (upload.status, upload.cas_ref_count) == (status, cas_ref_count)
+        assert (upload.processing_status, upload.thumbnail_status) == ("running", None)
 
 
 # ── Auto-merge coordination ───────────────────────────────────────────────────
@@ -1170,9 +1453,6 @@ async def test_run_finalize_storage_preserves_ipynb_extension() -> None:
     span.__exit__ = MagicMock(return_value=False)
     tracer.start_as_current_span = MagicMock(return_value=span)
 
-    with (
-        patch("app.workers.upload.stages.finalize.upload_file_multipart", AsyncMock()),
-        patch("app.workers.upload.stages.finalize.increment_cas_ref", AsyncMock(return_value=1)),
-    ):
+    with patch("app.workers.upload.stages.finalize.upload_file_multipart", AsyncMock()):
         result = await run_finalize_storage(input_data, AsyncMock(), tracer)
         assert result.safe_name == "projet_deep_learning_l.ipynb"

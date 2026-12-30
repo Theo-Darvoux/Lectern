@@ -15,7 +15,7 @@ class Settings(BaseSettings):
 
     # CAS (content-addressed storage) key-derivation domain separation. These
     # seed the HKDF (over SECRET_KEY) that produces every CAS digest — i.e. the
-    # `cas/` S3 object keys and the Redis dedup/ref-count keys. Changing either
+    # `cas/` S3 object keys. Changing either
     # re-derives all digests, so a deployment that already has stored files must
     # keep the values it was created with.
     cas_hkdf_salt: str = "lectern-cas-salt-v1"
@@ -151,12 +151,6 @@ class Settings(BaseSettings):
     # Upload pipeline settings
     upload_pipeline_max_seconds: int = 600  # hard deadline for the entire worker pipeline
 
-    # Physical CAS mutations are journaled before S3 I/O. The live operation has
-    # a hard application deadline; an orphaned journal may be recovered only after
-    # that deadline plus an additional ambiguity grace period has elapsed.
-    cas_mutation_io_timeout_seconds: int = Field(default=900, ge=60, le=3600)
-    cas_mutation_recovery_grace_seconds: int = Field(default=900, ge=30, le=3600)
-
     # tus resumable upload settings
     tus_chunk_min_bytes: int = 5 * 1024 * 1024  # 5 MiB (S3 multipart minimum)
     tus_chunk_max_bytes: int = 100 * 1024 * 1024  # 100 MiB
@@ -178,9 +172,6 @@ class Settings(BaseSettings):
     # Deprecated compatibility setting. MalwareBazaar admission checks now always
     # finish before an upload is published as clean; this flag no longer defers them.
     bazaar_async_enabled: bool = True
-    # When True, retroactive quarantine also soft-deletes any approved MaterialVersion
-    # rows that reference the flagged cas/ S3 key.
-    bazaar_retroactive_check_materials: bool = True
 
     smtp_host: str = "smtp.example.com"
     smtp_ip: str | None = None
@@ -208,12 +199,6 @@ class Settings(BaseSettings):
 
     enable_presigned_multipart: bool = True
     direct_upload_threshold_mb: int = 10  # files smaller than this use direct upload
-
-    # CAS deduplication: maximum age (seconds) of a CAS entry before it requires
-    # re-scanning.  Set to 0 to disable staleness checks (always trust cache).
-    # Default: 7 days.  Entries older than this or older than the YARA rules
-    # compilation timestamp will be re-processed through the full pipeline.
-    cas_max_age_seconds: int = 7 * 24 * 3600
 
     # Sandboxed file-processing limits. All temporary inputs and outputs used by
     # sandboxed processors must be descendants of processing_root.

@@ -192,7 +192,7 @@ When a moderator approves a PR, the operations are applied atomically inside a s
 
 1. `MaterialVersion` rows created for each added or updated material
 2. `Material` records updated (title, description, directory, etc.)
-3. CAS ref counts decremented for deleted materials
+3. Deleted materials marked as deleted; cleanup removes their files after the revert period
 4. PR status set to `approved`
 5. SSE event published to all watching users
 

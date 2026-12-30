@@ -524,31 +524,21 @@ async def hard_delete_user(db: AsyncSession, user: User) -> None:
 
     await ensure_admin_removal_safe(db, user.id)
 
-    # Durably release storage/CAS/quota resources only after the user deletion
-    # commits. OAuth avatar URLs are external and never object-store keys.
+    # Durably release storage/quota resources only after the user deletion commits.
+    # Shared CAS objects are left to the orphan cleanup. OAuth avatar URLs are external
+    # and never object-store keys.
     uploads = list((await db.scalars(select(Upload).where(Upload.user_id == user.id))).all())
-    cas_references: list[dict[str, str]] = []
     storage_keys: set[str] = set()
     if user.avatar_url and user.avatar_url.startswith("avatars/"):
         storage_keys.add(user.avatar_url)
     quota_members: list[str] = []
     for upload in uploads:
-        reference_sha = upload.content_sha256 or upload.sha256
-        if upload.cas_ref_count > 0 and reference_sha:
-            cas_references.append(
-                {
-                    "sha256": reference_sha,
-                    "operation_id": f"hard-delete:upload:{upload.id}:release",
-                }
-            )
         for key in (upload.quarantine_key, upload.final_key):
             if key and not key.startswith("cas/"):
                 storage_keys.add(key)
         quota_members.append(f"staging:{upload.user_id}:{upload.upload_id}")
 
     jobs = db.info.setdefault(PostCommitKey.JOBS, [])
-    if cas_references:
-        jobs.append(("release_cas_references", cas_references))
     if storage_keys:
         jobs.append(("delete_storage_objects", sorted(storage_keys)))
     if quota_members:

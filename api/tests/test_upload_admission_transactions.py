@@ -6,7 +6,6 @@ import io
 import uuid
 import zipfile
 from contextlib import asynccontextmanager
-from typing import Any, cast
 from unittest.mock import AsyncMock, patch
 
 import pytest
@@ -14,11 +13,10 @@ from httpx import AsyncClient
 from sqlalchemy.ext.asyncio import AsyncSession
 from starlette.requests import Request
 
-from app.config import settings
-from app.core.common.exceptions import BadRequestError, ForbiddenError, NotFoundError
+from app.core.common.exceptions import ForbiddenError, NotFoundError
 from app.core.database.post_commit import dispatch_pending_outbox, persist_post_commit_jobs
 from app.models.user import User, UserRole
-from app.routers.upload.helpers import _queue_processing_after_commit, _reserve_storage_limit
+from app.routers.upload.helpers import _queue_processing_after_commit
 from app.schemas.material import UploadInitRequest
 
 
@@ -41,78 +39,6 @@ def _auth_headers(user: User) -> dict[str, str]:
 
     token, _ = create_access_token(str(user.id), user.role.value, user.email)
     return {"Authorization": f"Bearer {token}"}
-
-
-@pytest.mark.asyncio
-async def test_capacity_reservation_reads_usage_atomically_after_cache_rebuild(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """A physical cache rebuild must feed the following atomic reservation check."""
-    from app.core.storage import capacity as storage_capacity
-
-    class RacingRedis:
-        def __init__(self) -> None:
-            self.data: dict[str, str] = {}
-
-        async def mget(self, *keys: str) -> list[str | None]:
-            return [self.data.get(key) for key in keys]
-
-        async def get(self, key: str) -> str | None:
-            return self.data.get(key)
-
-        async def hlen(self, key: str) -> int:
-            value = self.data.get(key)
-            return len(value) if isinstance(value, dict) else 0
-
-        def register_script(self, script: str):
-            if "storage_reconcile_cas_usage_v3" in script:
-
-                async def reconcile(*, keys, args, client):  # type: ignore[no-untyped-def]
-                    assert client is self
-                    expected_generation = int(args[0])
-                    expected_epoch = int(args[1])
-                    current_generation = int(self.data.get(keys[1], "0"))
-                    current_epoch = int(self.data.get(keys[3], "0"))
-                    if self.data.get(keys[4]):
-                        return -3
-                    if current_generation != expected_generation or current_epoch != expected_epoch:
-                        return 0
-                    self.data[keys[0]] = str(int(args[2]))
-                    self.data[keys[1]] = str(expected_generation)
-                    self.data.pop(keys[2], None)
-                    return 1
-
-                return reconcile
-
-            async def reserve(*, keys, args, client):  # type: ignore[no-untyped-def]
-                assert client is self
-                requested = int(args[1])
-                capacity = int(args[4])
-                usage = int(self.data.get(keys[3], "0"))
-                return int(usage + requested <= capacity)
-
-            return reserve
-
-    @asynccontextmanager
-    async def no_op_lock(*_args: object, **_kwargs: object):
-        yield
-
-    redis = RacingRedis()
-    db = AsyncMock()
-    db.scalar.return_value = 0
-    monkeypatch.setattr(settings, "max_storage_gb", 100 / (1024**3))
-    monkeypatch.setattr(storage_capacity.redis_core, "redis_lock", no_op_lock)
-    monkeypatch.setattr(
-        storage_capacity,
-        "_physical_cas_storage_usage",
-        AsyncMock(return_value=95),
-    )
-
-    with pytest.raises(BadRequestError):
-        await _reserve_storage_limit(10, "upload-1", cast(Any, redis), db)
-
-    assert redis.data["storage:total_usage_bytes"] == "95"
-    assert redis.data["storage:total_usage_generation"] == "0"
 
 
 @pytest.mark.asyncio

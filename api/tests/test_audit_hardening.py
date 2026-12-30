@@ -278,7 +278,6 @@ async def test_stale_pending_upload_cleanup(db_session: AsyncSession, fake_redis
         patch("app.workers.cleanup_uploads.list_multipart_uploads", mock_list_multipart),
         patch("app.core.storage.facade.object_exists", AsyncMock(return_value=True)),
         patch("app.workers.storage_ops.delete_storage_objects", AsyncMock()),
-        patch("app.workers.cleanup_uploads.reconcile_cas_storage_usage", new_callable=AsyncMock),
     ):
         await cleanup_uploads({"redis": fake_redis_setup})
 
@@ -289,12 +288,11 @@ async def test_stale_pending_upload_cleanup(db_session: AsyncSession, fake_redis
 
 
 @pytest.mark.asyncio
-async def test_cleanup_expired_cas_staging_claim_releases_once(
+async def test_cleanup_deletes_expired_cas_staging_claims(
     db_session: AsyncSession,
     fake_redis_setup,
     mock_redis: AsyncMock,
 ) -> None:
-    """Only an expired, unconsumed claim owns a CAS reference to release."""
     import app.core.database.database as database
     from app.workers.cleanup_uploads import cleanup_uploads
 
@@ -366,29 +364,13 @@ async def test_cleanup_expired_cas_staging_claim_releases_once(
         ),
         patch("app.workers.cleanup_uploads.delete", side_effect=sqlite_safe_delete),
         patch("app.workers.storage_ops.delete_storage_objects", new_callable=AsyncMock),
-        patch(
-            "app.workers.cleanup_uploads.reconcile_cas_storage_usage",
-            new_callable=AsyncMock,
-        ) as reconcile_usage,
     ):
         await cleanup_uploads({"redis": mock_redis})
 
-    reconcile_usage.assert_awaited_once_with(mock_redis)
     db_session.expire_all()
     claims = list((await db_session.scalars(select(CasStagingClaim))).all())
-    jobs = list((await db_session.scalars(select(OutboxJob))).all())
-
     assert claims == []
-    assert len(jobs) == 1
-    assert jobs[0].job_name == "release_cas_references"
-    assert jobs[0].args == [
-        [
-            {
-                "sha256": "a" * 64,
-                "operation_id": f"qcm-claim:{expired_id}:expire",
-            }
-        ]
-    ]
+    assert (await db_session.scalars(select(OutboxJob))).all() == []
 
 
 # ── CSP s3_domain helper ──────────────────────────────────────────────────────

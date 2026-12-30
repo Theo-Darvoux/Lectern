@@ -75,11 +75,12 @@ x-worker-base: &worker-base
   ulimits:
     core: 0
   healthcheck:
-    test: [ "CMD", "python", "-c", "import os,sys; sys.exit(0 if any(b'arq' in open(f'/proc/{p}/cmdline','rb').read() for p in os.listdir('/proc') if p.isdigit()) else 1)" ]
+    # The worker touches this file every 10 s (app/workers/heartbeat.py).
+    test: [ "CMD-SHELL", "find /tmp/worker-heartbeat -mmin -1 | grep -q ." ]
     interval: 30s
     timeout: 5s
     retries: 3
-    start_period: 20s
+    start_period: 60s
 
 x-worker-watch: &worker-watch
   develop:

@@ -1,5 +1,6 @@
 import json
 import uuid
+from contextlib import nullcontext
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -55,8 +56,15 @@ async def test_post_scan_preserves_immutable_cas_metadata_in_db_and_cache():
         ),
         patch("app.workers.process_upload_post_scan.delete_object", AsyncMock()),
         patch("app.workers.process_upload_post_scan._trigger_pending_auto_merges", AsyncMock()),
-        patch("app.workers.process_upload_post_scan.UploadWorkerRepository") as mock_repo,
+        patch(
+            "app.workers.process_upload_post_scan.UploadWorkerRepository", autospec=True
+        ) as mock_repo,
         patch("app.workers.process_upload_post_scan.notify_user", AsyncMock()),
+        # The lock runs a Redis script, which this mock cannot execute.
+        patch(
+            "app.workers.process_upload_post_scan.redis_lock",
+            lambda *_args, **_kwargs: nullcontext(),
+        ),
     ):
         repo_instance = mock_repo.return_value
         repo_instance.update_processing_status = AsyncMock()
@@ -130,7 +138,6 @@ async def test_exec_create_material_fetches_db_size():
         patch("app.services.pr.executors.Tag", MagicMock()),
         patch("app.services.pr.executors.select", MagicMock()),
         patch("app.services.pr.versions.select", MagicMock()),
-        patch("app.core.security.cas.increment_cas_ref", AsyncMock()),
     ):
         await _exec_create_material(mock_db, payload, MagicMock(), id_map={})
 

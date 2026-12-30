@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import asyncio
 import uuid
 from datetime import UTC, datetime, timedelta
 from unittest.mock import AsyncMock, patch
@@ -9,6 +8,7 @@ import pytest
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+import app.core.database.database as database
 import app.routers.materials as materials_router
 import app.services.pr.versions as pr_versions
 import app.workers.cleanup_uploads as cleanup_module
@@ -130,8 +130,8 @@ async def test_legacy_material_version_never_gets_payload_cas_hash(
 
 
 @pytest.mark.asyncio
-async def test_legacy_usage_counts_soft_deleted_version_inside_revert_grace(
-    db_session: AsyncSession, fake_redis_setup, monkeypatch
+async def test_usage_counts_soft_deleted_version_inside_revert_grace(
+    db_session: AsyncSession, monkeypatch
 ) -> None:
     monkeypatch.setattr(settings, "pr_revert_grace_days", 7)
     user = await _create_user(db_session)
@@ -156,42 +156,7 @@ async def test_legacy_usage_counts_soft_deleted_version_inside_revert_grace(
         )
     )
     await db_session.flush()
-    assert await capacity.refresh_legacy_storage_usage(db_session, fake_redis_setup) == 123
-
-
-@pytest.mark.asyncio
-async def test_promoted_release_fences_stale_reservation_snapshot(
-    db_session: AsyncSession, fake_redis_setup, monkeypatch
-) -> None:
-    monkeypatch.setattr(settings, "max_storage_gb", 1)
-    await capacity.reserve_storage_limit(100, "promoted", fake_redis_setup, db_session)
-
-    snapshot_read = asyncio.Event()
-    allow_reserve = asyncio.Event()
-    original_usage = capacity._legacy_storage_usage_from_database
-    calls = 0
-
-    async def controlled_usage(db):
-        nonlocal calls
-        calls += 1
-        result = await original_usage(db)
-        if calls == 1:
-            snapshot_read.set()
-            await allow_reserve.wait()
-        return result
-
-    monkeypatch.setattr(capacity, "_legacy_storage_usage_from_database", controlled_usage)
-
-    task = asyncio.create_task(
-        capacity.reserve_storage_limit(50, "new", fake_redis_setup, db_session)
-    )
-    await snapshot_read.wait()
-    await capacity.release_promoted_legacy_storage_reservation("promoted", fake_redis_setup)
-    allow_reserve.set()
-    await task
-
-    assert calls >= 2
-    assert int(await fake_redis_setup.get(capacity.LEGACY_STORAGE_GENERATION_KEY)) == 1
+    assert await capacity.get_storage_usage(db_session) == 123
 
 
 class _NoSplitStr(str):
@@ -298,7 +263,7 @@ async def test_expired_legacy_bytes_remain_charged_until_delete_succeeds(
     db_session.add_all([material, version])
     await db_session.commit()
 
-    assert await capacity._legacy_storage_usage_from_database(db_session) == 321
+    assert await capacity.get_storage_usage(db_session) == 321
     cutoff = datetime.now(UTC) - timedelta(days=7)
 
     with patch(
@@ -314,7 +279,7 @@ async def test_expired_legacy_bytes_remain_charged_until_delete_succeeds(
                 object_seen=True,
             )
     await db_session.rollback()
-    assert await capacity._legacy_storage_usage_from_database(db_session) == 321
+    assert await capacity.get_storage_usage(db_session) == 321
 
     delete_objects = AsyncMock()
     with patch("app.workers.storage_ops.delete_storage_objects", new=delete_objects):
@@ -326,11 +291,11 @@ async def test_expired_legacy_bytes_remain_charged_until_delete_succeeds(
             object_seen=True,
         )
     delete_objects.assert_awaited_once_with({"redis": fake_redis_setup}, [key])
-    assert await capacity._legacy_storage_usage_from_database(db_session) == 0
+    assert await capacity.get_storage_usage(db_session) == 0
 
 
 @pytest.mark.asyncio
-async def test_pr_cleanup_releases_cas_ref_without_payload_hash(
+async def test_pr_cleanup_ends_cas_ownership_without_payload_hash(
     db_session: AsyncSession,
     fake_redis_setup,
 ) -> None:
@@ -360,19 +325,10 @@ async def test_pr_cleanup_releases_cas_ref_without_payload_hash(
     await _cleanup_pr_resources(db_session, pr, redis=fake_redis_setup)
 
     assert upload.cas_ref_count == 0
-    release_job = next(
-        job for job in db_session.info[PostCommitKey.JOBS] if job[0] == "release_cas_references"
-    )
-    assert release_job[1] == [
-        {
-            "sha256": sha256,
-            "operation_id": f"pr:{pr.id}:staging:{sha256}:release",
-        }
-    ]
 
 
 @pytest.mark.asyncio
-async def test_expired_soft_deleted_cas_version_releases_ref_and_is_reaped(
+async def test_expired_soft_deleted_cas_version_is_reaped(
     db_session: AsyncSession,
     fake_redis_setup,
     monkeypatch,
@@ -394,119 +350,17 @@ async def test_expired_soft_deleted_cas_version_releases_ref_and_is_reaped(
         file_name="file.txt",
         file_size=100,
         file_mime_type="text/plain",
-        cas_sha256="f" * 64,
         deleted_at=datetime.now(UTC) - timedelta(days=8),
     )
     db_session.add_all([material, version])
     await db_session.commit()
 
-    decrement = AsyncMock(return_value=0)
-    cutoff = datetime.now(UTC) - timedelta(days=7)
-    with patch("app.core.security.cas.decrement_cas_ref", new=decrement):
-        released = await cleanup_module._release_expired_cas_material_versions(
-            db_session, fake_redis_setup, cutoff
-        )
-        assert released == 1
-        await db_session.commit()
+    with patch.object(cleanup_module, "async_session_factory", database.async_session_factory):
+        await cleanup_module._reap_expired_cas_versions()
 
-    decrement.assert_awaited_once_with(
-        fake_redis_setup,
-        "f" * 64,
-        operation_id=f"cleanup:material-version:{version.id}:expire",
-    )
     remaining = await db_session.scalar(
         select(MaterialVersion)
         .where(MaterialVersion.id == version.id)
         .execution_options(include_deleted=True)
     )
     assert remaining is None
-
-
-@pytest.mark.asyncio
-async def test_expired_cas_version_is_not_reaped_when_ref_release_fails(
-    db_session: AsyncSession,
-    fake_redis_setup,
-) -> None:
-    user = await _create_user(db_session)
-    directory = await _create_directory(db_session, user)
-    material = Material(
-        directory_id=directory.id,
-        title="CAS release failure",
-        slug="cas-release-failure",
-        type="document",
-        author_id=user.id,
-    )
-    version = MaterialVersion(
-        material=material,
-        version_number=1,
-        file_key=f"cas/{uuid.uuid4().hex}",
-        file_name="file.txt",
-        file_size=100,
-        file_mime_type="text/plain",
-        cas_sha256="a" * 64,
-        deleted_at=datetime.now(UTC) - timedelta(days=settings.pr_revert_grace_days + 1),
-    )
-    db_session.add_all([material, version])
-    await db_session.commit()
-    version_id = version.id
-
-    cutoff = datetime.now(UTC) - timedelta(days=settings.pr_revert_grace_days)
-    with patch(
-        "app.core.security.cas.decrement_cas_ref",
-        new=AsyncMock(side_effect=ConnectionError("Redis unavailable")),
-    ):
-        released = await cleanup_module._release_expired_cas_material_versions(
-            db_session, fake_redis_setup, cutoff
-        )
-    assert released == 0
-    await db_session.rollback()
-    remaining = await db_session.scalar(
-        select(MaterialVersion)
-        .where(MaterialVersion.id == version_id)
-        .execution_options(include_deleted=True)
-    )
-    assert remaining is not None
-
-
-@pytest.mark.asyncio
-async def test_cas_usage_cache_miss_rebuilds_from_physical_object_store(
-    db_session: AsyncSession, fake_redis_setup, monkeypatch
-) -> None:
-    await fake_redis_setup.delete(capacity._STORAGE_USAGE_KEY)
-
-    async def physical_objects(prefix: str):
-        assert prefix == "cas/"
-        yield {"Key": "cas/a", "Size": 111}
-        yield {"Key": "cas/b", "Size": 222}
-
-    monkeypatch.setattr(capacity, "list_objects", physical_objects)
-    usage = await capacity.get_storage_usage(db_session, fake_redis_setup)
-
-    assert usage == 333
-    assert int(await fake_redis_setup.get(capacity._STORAGE_USAGE_KEY)) == 333
-
-
-@pytest.mark.asyncio
-async def test_cas_usage_reconcile_retries_when_generation_changes(
-    fake_redis_setup, monkeypatch
-) -> None:
-    await fake_redis_setup.delete(capacity._STORAGE_USAGE_KEY)
-    scans = 0
-
-    async def physical_objects(prefix: str):
-        nonlocal scans
-        assert prefix == "cas/"
-        scans += 1
-        if scans == 1:
-            await fake_redis_setup.incr(capacity._STORAGE_USAGE_GENERATION_KEY)
-            yield {"Key": "cas/first", "Size": 10}
-        else:
-            yield {"Key": "cas/first", "Size": 10}
-            yield {"Key": "cas/second", "Size": 20}
-
-    monkeypatch.setattr(capacity, "list_objects", physical_objects)
-    usage = await capacity.reconcile_cas_storage_usage(fake_redis_setup)
-
-    assert scans == 2
-    assert usage == 30
-    assert int(await fake_redis_setup.get(capacity._STORAGE_USAGE_KEY)) == 30

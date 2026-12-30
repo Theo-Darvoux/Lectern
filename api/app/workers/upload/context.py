@@ -27,7 +27,6 @@ class WorkerContext:
     db_sessionmaker: async_sessionmaker[AsyncSession] | None
     job_try: int = 1
     scanner: Any | None = None
-    yara_compiled_at: float = 0.0
 
     @classmethod
     def from_arq_ctx(cls, ctx: dict[str, Any]) -> "WorkerContext":
@@ -36,7 +35,6 @@ class WorkerContext:
             db_sessionmaker=ctx.get("db_sessionmaker"),
             job_try=ctx.get("job_try", 1),
             scanner=ctx.get("scanner"),
-            yara_compiled_at=ctx.get("yara_compiled_at", 0.0),
         )
 
     def get(self, key: str, default: Any = None) -> Any:
