@@ -35,8 +35,8 @@ from app.core.storage.facade import delete_object, upload_file_multipart
 from app.core.storage.liveness import acquire_storage_lifecycle_xact_lock
 from app.models.material import MaterialVersion
 from app.models.upload import Upload
-from app.routers.upload.cancellation import upload_cancel_key
 from app.schemas.material import UploadStatus
+from app.services.upload import upload_cancel_key
 from app.workers.retry import retry_unless_exhausted
 from app.workers.upload.auto_merge import trigger_pending_auto_merges
 from app.workers.upload.cache_repo import UploadCacheRepository

@@ -126,7 +126,7 @@ async def test_hard_delete_allows_soft_deleted_admin_retention_purge(
 ) -> None:
     from datetime import UTC, datetime
 
-    from app.services.user import hard_delete_user
+    from app.services.account_data import hard_delete_user
 
     stale_admin = User(
         email="soft-deleted-admin@example.com",
@@ -148,7 +148,7 @@ async def test_hard_delete_allows_soft_deleted_admin_retention_purge(
 
 async def test_hard_delete_refuses_final_administrator(db_session: AsyncSession) -> None:
     from app.core.common.exceptions import ConflictError
-    from app.services.user import hard_delete_user
+    from app.services.account_data import hard_delete_user
 
     admin = User(
         email="only-admin@example.com",

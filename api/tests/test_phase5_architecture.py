@@ -3,7 +3,7 @@
 Covers:
 - 3.4: Redis degradation — quota check falls back to DB count on Redis failure
 - 3.5: CAS dual-write — _update_db_status receives cas_key + cas_ref_count
-- 3.6: Mandatory Upload DB row — _create_upload_row raises on DB failure
+- 3.6: Mandatory Upload DB row — create_upload_row raises on DB failure
 - 3.8: Status-based cleanup — query DB for terminal uploads (no S3 scan)
 - 3.10: Webhook retry — exponential backoff via ARQ re-enqueue, DLQ after 3 attempts
 - 3.11: Optimistic locking — version_lock on MaterialVersion, conflict detection
@@ -44,15 +44,15 @@ async def _create_user(db: AsyncSession, role: UserRole = UserRole.STUDENT) -> U
 
 @pytest.mark.asyncio
 async def test_create_upload_row_raises_on_db_failure():
-    """_create_upload_row must raise (not swallow) DB errors."""
-    from app.routers.upload.helpers import _create_upload_row
+    """create_upload_row must raise (not swallow) DB errors."""
+    from app.services.upload import create_upload_row
 
     mock_db = AsyncMock()
     mock_db.add = MagicMock()
     mock_db.flush = AsyncMock(side_effect=RuntimeError("DB unavailable"))
 
     with pytest.raises(RuntimeError, match="DB unavailable"):
-        await _create_upload_row(
+        await create_upload_row(
             upload_id=str(uuid.uuid4()),
             user_id=str(uuid.uuid4()),
             quarantine_key="quarantine/x/y/z.pdf",
@@ -69,7 +69,7 @@ async def test_create_upload_row_raises_on_db_failure():
 @pytest.mark.asyncio
 async def test_quota_check_falls_back_to_db_on_redis_failure(mock_redis: AsyncMock):
     """On Redis failure, quota check uses DB count and allows upload below cap."""
-    from app.routers.upload.helpers import _check_pending_cap
+    from app.services.upload import check_pending_cap
 
     user_id = str(uuid.uuid4())
     mock_redis.zremrangebyscore.side_effect = ConnectionError("Redis down")
@@ -83,14 +83,14 @@ async def test_quota_check_falls_back_to_db_on_redis_failure(mock_redis: AsyncMo
 
     with patch("app.core.database.database.async_session_factory", return_value=mock_session_ctx):
         # Should not raise
-        await _check_pending_cap(user_id, mock_redis, mock_db)
+        await check_pending_cap(user_id, mock_redis, mock_db)
 
 
 @pytest.mark.asyncio
 async def test_quota_check_db_fallback_enforces_cap(mock_redis: AsyncMock):
     """On Redis failure + DB shows cap exceeded, upload is rejected."""
     from app.core.common.exceptions import BadRequestError
-    from app.routers.upload.helpers import MAX_PENDING_UPLOADS, _check_pending_cap
+    from app.services.upload import MAX_PENDING_UPLOADS, check_pending_cap
 
     user_id = str(uuid.uuid4())
     mock_redis.zremrangebyscore.side_effect = ConnectionError("Redis down")
@@ -104,7 +104,7 @@ async def test_quota_check_db_fallback_enforces_cap(mock_redis: AsyncMock):
 
     with patch("app.core.database.database.async_session_factory", return_value=mock_session_ctx):
         with pytest.raises(BadRequestError):
-            await _check_pending_cap(user_id, mock_redis, mock_db)
+            await check_pending_cap(user_id, mock_redis, mock_db)
 
 
 # ── 3.5: CAS dual-write ───────────────────────────────────────────────────────
@@ -137,12 +137,12 @@ def test_material_version_has_version_lock_column():
 async def test_edit_material_conflict_raises_on_version_lock_mismatch(
     db_session: AsyncSession,
 ):
-    """_exec_edit_material raises ConflictError when version_lock mismatches."""
+    """The edit_material operation raises ConflictError when version_lock mismatches."""
     from app.core.common.exceptions import ConflictError
     from app.models.directory import Directory
     from app.models.material import Material, MaterialVersion
     from app.models.security import VirusScanResult
-    from app.services.pr.executors import _exec_edit_material
+    from app.services.pr.operations import FORWARD_OPERATIONS
 
     # Create minimal fixtures
     dir_ = Directory(
@@ -206,4 +206,4 @@ async def test_edit_material_conflict_raises_on_version_lock_mismatch(
         patch("app.services.pr.versions.copy_object", AsyncMock()),
         pytest.raises(ConflictError),
     ):
-        await _exec_edit_material(db_session, op, pr, {})
+        await FORWARD_OPERATIONS["edit_material"].execute(db_session, op, pr, {})

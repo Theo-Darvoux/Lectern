@@ -11,6 +11,7 @@ import logging
 from datetime import UTC, datetime
 
 from app.core.storage.facade import abort_multipart_upload, list_multipart_uploads
+from app.services.upload import TUS_ACTIVE_SESSIONS, TUS_STATE_PREFIX
 
 logger = logging.getLogger(__name__)
 
@@ -23,18 +24,16 @@ async def reconcile_multipart_uploads(ctx: dict) -> None:  # type: ignore[type-a
 
     # 1. Build set of active S3 upload IDs from all live tus sessions (Issue O9)
     active_s3_ids: set[str] = set()
-    from app.routers.tus import _TUS_ACTIVE_SESSIONS, _TUS_STATE_PREFIX
-
-    tus_ids = await redis.smembers(_TUS_ACTIVE_SESSIONS)
+    tus_ids = await redis.smembers(TUS_ACTIVE_SESSIONS)
     for tid_bytes in tus_ids:
         tid = tid_bytes.decode() if isinstance(tid_bytes, bytes) else tid_bytes
-        state_key = f"{_TUS_STATE_PREFIX}{tid}"
+        state_key = f"{TUS_STATE_PREFIX}{tid}"
         s3_id = await redis.hget(state_key, "s3_upload_id")
         if s3_id:
             active_s3_ids.add(s3_id.decode() if isinstance(s3_id, bytes) else s3_id)
         else:
             # Clean up stale ID from set if state is gone
-            await redis.srem(_TUS_ACTIVE_SESSIONS, tid)  # type: ignore[unused-ignore]
+            await redis.srem(TUS_ACTIVE_SESSIONS, tid)  # type: ignore[unused-ignore]
 
     # 2. The DB is authoritative for live upload ownership. Never perform
     # destructive reconciliation when that protection set cannot be loaded.

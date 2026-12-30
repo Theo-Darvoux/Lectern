@@ -57,22 +57,6 @@ async def _validate_token_payload(
     return user
 
 
-async def _validate_access_payload(
-    payload: dict,  # type: ignore[type-arg]
-    db: AsyncSession,
-    redis: RedisClient,
-) -> User:
-    return await _validate_token_payload(payload, db, redis, expected_type="access")
-
-
-async def _validate_browser_read_payload(
-    payload: dict,  # type: ignore[type-arg]
-    db: AsyncSession,
-    redis: RedisClient,
-) -> User:
-    return await _validate_token_payload(payload, db, redis, expected_type="browser_read")
-
-
 async def get_current_user(
     request: Request,
     credentials: Annotated[HTTPAuthorizationCredentials | None, Depends(security)],
@@ -87,7 +71,7 @@ async def get_current_user(
     except InvalidTokenError:
         raise UnauthorizedError("Invalid token")
 
-    user = await _validate_access_payload(payload, db, redis)
+    user = await _validate_token_payload(payload, db, redis, expected_type="access")
 
     # Central read-only enforcement for guests: every authenticated endpoint
     # funnels through this dependency, so blocking unsafe methods here makes the
@@ -162,7 +146,7 @@ async def get_read_user(
             payload = decode_token(credentials.credentials, expected_type="access")
         except InvalidTokenError:
             raise UnauthorizedError("Invalid token")
-        return await _validate_access_payload(payload, db, redis)
+        return await _validate_token_payload(payload, db, redis, expected_type="access")
 
     token = request.cookies.get(BROWSER_READ_COOKIE)
     if not token:
@@ -171,7 +155,7 @@ async def get_read_user(
         payload = decode_token(token, expected_type="browser_read")
     except InvalidTokenError:
         raise UnauthorizedError("Invalid browser read credential")
-    return await _validate_browser_read_payload(payload, db, redis)
+    return await _validate_token_payload(payload, db, redis, expected_type="browser_read")
 
 
 ReadUser = Annotated[User, Depends(get_read_user)]

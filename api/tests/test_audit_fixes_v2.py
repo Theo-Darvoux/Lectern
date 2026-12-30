@@ -104,7 +104,7 @@ async def test_prune_accepts_valid_prefixes(
 
     token, _ = create_access_token(user_id=str(admin.id), role=admin.role.value, email=admin.email)
 
-    with patch("app.routers.admin_storage.delete_object", new_callable=AsyncMock):
+    with patch("app.services.storage_reconciliation.delete_object", new_callable=AsyncMock):
         response = await client.post(
             "/api/admin/storage/prune",
             json=["cas/abc123", "thumbnails/xyz.webp"],
@@ -471,7 +471,9 @@ async def test_prune_rechecks_and_skips_cas_key_that_is_now_live(
 
     token, _ = create_access_token(user_id=str(admin.id), role=admin.role.value, email=admin.email)
 
-    with patch("app.routers.admin_storage.delete_object", new_callable=AsyncMock) as delete_object:
+    with patch(
+        "app.services.storage_reconciliation.delete_object", new_callable=AsyncMock
+    ) as delete_object:
         response = await client.post(
             "/api/admin/storage/prune",
             json=["cas/live123"],

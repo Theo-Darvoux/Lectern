@@ -15,6 +15,7 @@ from app.core.common.exceptions import AppError
 from app.core.events.limiter import limiter
 from app.core.http.body_limit import RequestBodyLimitMiddleware
 from app.core.observability.telemetry import instrument_fastapi, setup_telemetry
+from app.core.search import get_search_index
 from app.dependencies.auth import ReadUser
 from app.routers.admin import router as admin_router
 from app.routers.admin_backup import router as admin_backup_router
@@ -71,13 +72,12 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     setup_telemetry()
 
     from app.core.database.redis import close_arq_pool, init_arq_pool
-    from app.core.events.meilisearch import setup_meilisearch
     from app.core.security.scanner import MalwareScanner
     from app.core.storage.facade import close_s3_client, init_s3_client
 
     # Soft-fail: degraded but non-critical services
     try:
-        await setup_meilisearch()
+        await get_search_index().configure()
     except Exception as e:
         logger.error("MeiliSearch setup failed (search degraded): %s", e)
 
@@ -118,11 +118,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
 
     await close_redis_client()
 
-    from app.core.events.meilisearch import meili_admin_client, meili_search_client
-
-    await meili_admin_client.aclose()
-    if meili_search_client is not None and meili_search_client is not meili_admin_client:
-        await meili_search_client.aclose()
+    await get_search_index().close()
 
     from app.core.observability.telemetry import shutdown_telemetry
 

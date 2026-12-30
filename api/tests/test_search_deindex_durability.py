@@ -116,8 +116,8 @@ async def test_deindex_worker_acks_only_after_meili_task_succeeds(db_session: As
     index.delete_document = AsyncMock(return_value=SimpleNamespace(task_uid=42))
     wait_for_task = AsyncMock(return_value=SimpleNamespace(status="succeeded"))
     with (
-        patch("app.workers.index_content.meili_admin_client.index", return_value=index),
-        patch("app.workers.index_content.meili_admin_client.wait_for_task", wait_for_task),
+        patch("app.core.search.meilisearch.meili_admin_client.index", return_value=index),
+        patch("app.core.search.meilisearch.meili_admin_client.wait_for_task", wait_for_task),
     ):
         await delete_indexed_item(
             {"db_sessionmaker": db_core.async_session_factory},
@@ -184,8 +184,8 @@ async def test_index_update_outbox_survives_meili_task_failure_until_retry(
     index.add_documents = AsyncMock(return_value=SimpleNamespace(task_uid=73))
     wait_for_task = AsyncMock(side_effect=RuntimeError("meili update failed"))
     with (
-        patch("app.workers.index_content.meili_admin_client.index", return_value=index),
-        patch("app.workers.index_content.meili_admin_client.wait_for_task", wait_for_task),
+        patch("app.core.search.meilisearch.meili_admin_client.index", return_value=index),
+        patch("app.core.search.meilisearch.meili_admin_client.wait_for_task", wait_for_task),
     ):
         with pytest.raises(RuntimeError, match="meili update failed"):
             await index_material(
@@ -201,8 +201,8 @@ async def test_index_update_outbox_survives_meili_task_failure_until_retry(
     wait_for_task.side_effect = None
     wait_for_task.return_value = SimpleNamespace(status="succeeded")
     with (
-        patch("app.workers.index_content.meili_admin_client.index", return_value=index),
-        patch("app.workers.index_content.meili_admin_client.wait_for_task", wait_for_task),
+        patch("app.core.search.meilisearch.meili_admin_client.index", return_value=index),
+        patch("app.core.search.meilisearch.meili_admin_client.wait_for_task", wait_for_task),
     ):
         await index_material(
             {"db_sessionmaker": db_core.async_session_factory},
@@ -274,7 +274,7 @@ async def test_obsolete_material_deindex_cannot_delete_restored_live_document(
 
     index = MagicMock()
     index.delete_document = AsyncMock()
-    with patch("app.workers.index_content.meili_admin_client.index", return_value=index):
+    with patch("app.core.search.meilisearch.meili_admin_client.index", return_value=index):
         await delete_indexed_item(
             {"db_sessionmaker": db_core.async_session_factory},
             "materials",
@@ -318,7 +318,7 @@ async def test_obsolete_directory_deindex_cannot_delete_restored_live_subtree(
 
     index = MagicMock()
     index.delete_document = AsyncMock()
-    with patch("app.workers.index_content.meili_admin_client.index", return_value=index):
+    with patch("app.core.search.meilisearch.meili_admin_client.index", return_value=index):
         for target, job in ((parent, parent_job), (child, child_job)):
             await delete_indexed_item(
                 {"db_sessionmaker": db_core.async_session_factory},
@@ -344,8 +344,8 @@ async def test_deindex_worker_failure_stays_durable(db_session: AsyncSession) ->
     index.delete_document = AsyncMock(return_value=SimpleNamespace(task_uid=43))
     wait_for_task = AsyncMock(side_effect=OSError("meili task failed"))
     with (
-        patch("app.workers.index_content.meili_admin_client.index", return_value=index),
-        patch("app.workers.index_content.meili_admin_client.wait_for_task", wait_for_task),
+        patch("app.core.search.meilisearch.meili_admin_client.index", return_value=index),
+        patch("app.core.search.meilisearch.meili_admin_client.wait_for_task", wait_for_task),
     ):
         with pytest.raises(OSError, match="meili task failed"):
             await delete_indexed_item(
@@ -451,9 +451,9 @@ async def test_reconciler_repairs_soft_deleted_search_documents(db_session: Asyn
         return {"materials": materials_index, "directories": directories_index}[name]
 
     with (
-        patch("app.workers.index_content.meili_admin_client.index", side_effect=index_for),
+        patch("app.core.search.meilisearch.meili_admin_client.index", side_effect=index_for),
         patch(
-            "app.workers.index_content.meili_admin_client.wait_for_task",
+            "app.core.search.meilisearch.meili_admin_client.wait_for_task",
             AsyncMock(return_value=SimpleNamespace(status="succeeded")),
         ),
     ):
@@ -487,7 +487,7 @@ async def test_reconciler_rechecks_material_candidate_after_stale_scan(
             "app.workers.index_content._collect_orphan_search_ids",
             AsyncMock(return_value=[str(material.id)]),
         ),
-        patch("app.workers.index_content.meili_admin_client.index", return_value=index),
+        patch("app.core.search.meilisearch.meili_admin_client.index", return_value=index),
     ):
         removed = await _reconcile_search_index(
             db_core.async_session_factory,
@@ -526,7 +526,7 @@ async def test_reconciler_rechecks_restored_directory_subtree_candidates(
             "app.workers.index_content._collect_orphan_search_ids",
             AsyncMock(return_value=[str(parent.id), str(child.id)]),
         ),
-        patch("app.workers.index_content.meili_admin_client.index", return_value=index),
+        patch("app.core.search.meilisearch.meili_admin_client.index", return_value=index),
     ):
         removed = await _reconcile_search_index(
             db_core.async_session_factory,
@@ -591,7 +591,7 @@ async def test_search_never_returns_deleted_missing_or_malformed_meili_hits(
         ),
     ]
 
-    with patch("app.services.search.get_search_client", return_value=client):
+    with patch("app.core.search.meilisearch.get_search_client", return_value=client):
         result = await perform_search(db_session, "secret")
 
     assert [item["id"] for item in result["items"]] == [
@@ -641,7 +641,7 @@ async def test_search_filters_stale_hits_before_pagination_and_count(
         SimpleNamespace(hits=[], estimated_total_hits=0),
     ]
 
-    with patch("app.services.search.get_search_client", return_value=client):
+    with patch("app.core.search.meilisearch.get_search_client", return_value=client):
         page1 = await perform_search(db_session, "secret", page=1, limit=2)
         page2 = await perform_search(db_session, "secret", page=2, limit=2)
 
@@ -654,7 +654,7 @@ async def test_search_filters_stale_hits_before_pagination_and_count(
 
 
 def test_search_scan_bound_matches_explicit_meili_pagination_horizon() -> None:
-    from app.core.events.meilisearch import SEARCH_MAX_TOTAL_HITS
+    from app.core.search.meilisearch import SEARCH_MAX_TOTAL_HITS
     from app.services.search import _SEARCH_SCAN_MAX_HITS_PER_INDEX
 
     assert _SEARCH_SCAN_MAX_HITS_PER_INDEX == SEARCH_MAX_TOTAL_HITS == 1_000
@@ -670,7 +670,7 @@ async def test_search_broad_queries_return_validated_live_hits_without_error(
         SimpleNamespace(hits=[], estimated_total_hits=0),
     ]
 
-    with patch("app.services.search.get_search_client", return_value=client):
+    with patch("app.core.search.meilisearch.get_search_client", return_value=client):
         result = await perform_search(db_session, "broad")
         assert result["items"] == []
         assert result["total"] == 0

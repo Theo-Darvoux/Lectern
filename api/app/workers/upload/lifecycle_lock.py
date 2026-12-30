@@ -2,8 +2,9 @@
 
 from contextlib import AbstractAsyncContextManager
 
-from app.core.database.redis import RedisClient, redis_lock
-from app.routers.upload.cancellation import upload_lifecycle_lock_name
+from app.core.database.redis import RedisClient
+from app.core.database.redis_locks import redis_lock
+from app.services.upload import upload_lifecycle_lock_name
 
 
 def upload_lifecycle_guard(redis: RedisClient, upload_id: str) -> AbstractAsyncContextManager[None]:

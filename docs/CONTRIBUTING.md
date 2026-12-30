@@ -5,8 +5,31 @@ course materials, see [pull-requests.md](pull-requests.md) instead.
 
 ## Find the right file
 
+Shared code keeps what callers need apart from how it works:
+
+- `contracts/` holds the abstract classes and protocols: signatures and types.
+- `__init__.py` (or `facade.py`) of a package lists what the rest of the code may use.
+- The other files are implementations.
+
 Read the contract or the entry point first. Open an implementation only when you
 change it.
+
+### Contracts
+
+| Contract | Hides | Implementations |
+|---|---|---|
+| `core/storage/contracts/object_storage.py` | the object store | `core/storage/backends/` |
+| `core/storage/contracts/delivery.py` | how a file URL reaches the browser | `core/storage/delivery.py` |
+| `core/search/contracts/search_index.py` | MeiliSearch | `core/search/meilisearch.py` |
+| `core/security/contracts/malware_scanner.py` | YARA and MalwareBazaar | `core/security/scanner.py` |
+| `core/security/file_security/contracts/sanitizer.py` | metadata removal for one format | `core/security/file_security/formats/` |
+| `services/pr/contracts/operation.py` | one operation of a contribution | `services/pr/operations/` |
+| `services/health/contracts/health_check.py` | the check of one service | `services/health/checks/` |
+
+Paths are relative to `api/app/`. To add an implementation, write the class in the
+folder of the last column, then register it: `_SANITIZERS` in `file_security/strip.py`,
+`FORWARD_OPERATIONS` and `REVERSE_OPERATIONS` in `services/pr/operations/__init__.py`,
+the list in `services/health/report.py`.
 
 ### Object storage: `api/app/core/storage/`
 
@@ -23,6 +46,37 @@ change it.
 
 Application code outside this folder imports `facade`, `capacity`, `liveness` or
 `multipart_completion`. Only tests of a backend import `backends`.
+
+### Services: `api/app/services/`
+
+Routers handle HTTP and call a service. Services, workers and `core/` never import a
+router. Import a package from its `__init__.py`, not from its submodules.
+
+| You want to change | Open |
+|---|---|
+| Sign-in, passwords, sessions, admin rights | the file named after it in `auth/` |
+| Backup or restore | `backup/create.py`, `backup/restore.py` |
+| Directory listing, paths, previews, ZIP download | `directory/` |
+| How a contribution is applied or reverted | `pr/apply.py`, `pr/revert.py` |
+| What one operation of a contribution does | `pr/operations/` |
+| Pending-upload limit, upload row, processing queue, cancellation | `upload/` |
+| Saving text edited in the browser | `material_text.py` |
+| Export or deletion of an account | `account_data.py` |
+| Orphaned objects in storage | `storage_reconciliation.py` |
+
+The four upload transports (`routers/tus.py`, and `direct.py`, `presigned.py`,
+`batch_zip.py` in `routers/upload/`) have no common contract: they keep different state
+and reserve capacity in a different order.
+
+### File security: `api/app/core/security/`
+
+| You want to change | Open |
+|---|---|
+| How a hostile file is parsed outside the worker process | `isolated_parser.py` (caller), `parser_child.py` (child) |
+| The sandbox around a subprocess | `sandbox.py` |
+| Which failures reject a file | `file_security/strip.py` |
+| The rules of one format | `file_security/formats/` |
+| ZIP extraction limits | `zip_extraction.py` |
 
 ### Background jobs: `api/app/workers/`
 
@@ -45,14 +99,20 @@ Each file directly in `workers/` is one job or one family of jobs, named after i
 - Fix the cause, in the smallest place that owns it.
 - Add an abstract contract only when it has at least two implementations, or when it
   hides an external system. Put it in a `contracts/` folder, away from the
-  implementations. A contract contains signatures and types, and no logic.
-- Do not add a layer that only forwards calls. `storage/facade.py` is the one
-  exception: it hides which backend is configured.
+  implementations. A contract contains signatures and types, and no logic. Use an ABC
+  for classes that a registry lists, a `Protocol` for an external system.
+- Split a file that has several responsibilities into a package. Its `__init__.py`
+  re-exports the names used outside, and nothing else.
+- Do not add a layer that only forwards calls. The exceptions are `storage/facade.py`,
+  which hides the configured backend, and the `__init__.py` of a package.
 - Write shared logic once. Before you add a helper, search for an existing one.
 - Production code has no branch, export or fallback that exists only for tests.
 - Delete code that nothing calls. A test is not a caller.
 
 ### Comments
+
+Names and structure come first: if a comment explains what a file is for or how to use
+it, move the code or write a contract instead.
 
 - Explain why, or state a behaviour that the code does not show: an ordering, a race,
   a limit of an external system.

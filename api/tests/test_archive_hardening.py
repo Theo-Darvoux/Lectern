@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import gzip
 import importlib
 import io
 import sys
@@ -16,9 +15,7 @@ import pytest
 from PIL import Image
 
 from app.config import settings
-from app.core.security.file_security._zip import (
-    _gzip_compress_path,
-    _recompress_zip_path,
+from app.core.security.file_security.formats.zip import (
     _sanitize_embedded_image,
     _sanitize_zip_entry_name,
     _validate_zip_info,
@@ -45,7 +42,7 @@ def _load_office_module():
         stub.redis_client = object()
         stub.redis_semaphore = redis_semaphore
         sys.modules.setdefault("app.core.database.redis", stub)
-    return importlib.import_module("app.core.security.file_security._office")
+    return importlib.import_module("app.core.security.file_security.formats.office")
 
 
 def _write_zip(path: Path, entries: dict[str, bytes]) -> Path:
@@ -96,7 +93,7 @@ def test_embedded_image_metadata_is_removed_and_format_mismatch_rejected() -> No
         _sanitize_embedded_image(_jpeg_with_private_exif(), "media/photo.png")
 
 
-def test_recompressed_zip_preserves_directories_and_normalizes_timestamps(
+def test_rewritten_package_preserves_directories_and_normalizes_timestamps(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(settings, "processing_root", str(tmp_path / "processing"))
@@ -107,32 +104,17 @@ def test_recompressed_zip_preserves_directories_and_normalizes_timestamps(
         archive.writestr("folder/data.txt", b"hello " * 200)
         archive.writestr("media/photo.jpg", _jpeg_with_private_exif())
 
-    result = _recompress_zip_path(source)
-    try:
-        with zipfile.ZipFile(result) as archive:
-            assert archive.getinfo("folder/").is_dir()
-            assert all(info.date_time == (1980, 1, 1, 0, 0, 0) for info in archive.infolist())
-            with Image.open(io.BytesIO(archive.read("media/photo.jpg"))) as image:
-                assert not image.getexif()
-    finally:
-        if result != source:
-            result.unlink(missing_ok=True)
-
-
-def test_gzip_output_is_deterministic(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(settings, "processing_root", str(tmp_path / "processing"))
-    source = tmp_path / "data.txt"
-    source.write_bytes(b"repeatable data" * 1000)
-
-    first = _gzip_compress_path(source)
-    first_bytes = first.read_bytes()
-    first.unlink()
-    second = _gzip_compress_path(source)
-    second_bytes = second.read_bytes()
-    second.unlink()
-
-    assert first_bytes == second_bytes
-    assert gzip.decompress(first_bytes) == source.read_bytes()
+    result = tmp_path / "clean.docx"
+    _load_office_module()._zip_strip_file(
+        source,
+        result,
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    )
+    with zipfile.ZipFile(result) as archive:
+        assert archive.getinfo("folder/").is_dir()
+        assert all(info.date_time == (1980, 1, 1, 0, 0, 0) for info in archive.infolist())
+        with Image.open(io.BytesIO(archive.read("media/photo.jpg"))) as image:
+            assert not image.getexif()
 
 
 @pytest.mark.asyncio

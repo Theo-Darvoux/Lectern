@@ -3,14 +3,13 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from app.core.security.file_security._office import _zip_strip_file
-from app.core.security.file_security._zip import (
+from app.core.security.file_security.errors import SanitizationError, UnsafeFileError
+from app.core.security.file_security.formats.office import _zip_strip_file
+from app.core.security.file_security.formats.zip import (
     _read_zip_entry_bounded,
-    _recompress_zip_path,
     _sanitize_zip_entry_name,
     _validate_zip_name_conflicts,
 )
-from app.core.security.file_security.errors import SanitizationError, UnsafeFileError
 
 
 def test_zip_name_validation_retains_one_name_per_real_entry() -> None:
@@ -45,7 +44,7 @@ def test_canonical_duplicate_is_rejected() -> None:
 
 
 def test_aggregate_zip_name_budget_is_enforced(monkeypatch) -> None:
-    import app.core.security.file_security._zip as zip_security
+    import app.core.security.file_security.formats.zip as zip_security
 
     monkeypatch.setattr(zip_security, "_ZIP_MAX_TOTAL_NAME_CHARS", 10)
     with pytest.raises(ValueError, match="aggregate character limit"):
@@ -59,17 +58,21 @@ def test_sorted_validation_finds_descendant_after_similar_sibling() -> None:
         )
 
 
-def test_recompress_enforces_aggregate_name_budget(tmp_path, monkeypatch) -> None:
-    import app.core.security.file_security._zip as zip_security
+def test_package_rewrite_enforces_aggregate_name_budget(tmp_path, monkeypatch) -> None:
+    import app.core.security.file_security.formats.office as office
 
-    monkeypatch.setattr(zip_security, "_ZIP_MAX_TOTAL_NAME_CHARS", 10)
+    monkeypatch.setattr(office, "_ZIP_MAX_TOTAL_NAME_CHARS", 10)
     source = tmp_path / "names.zip"
     with zipfile.ZipFile(source, "w") as archive:
         archive.writestr("123456", b"a")
         archive.writestr("abcdef", b"b")
 
     with pytest.raises(ValueError, match="aggregate character limit"):
-        _recompress_zip_path(source)
+        _zip_strip_file(
+            source,
+            tmp_path / "clean.zip",
+            "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        )
 
 
 def test_transform_limit_rejects_declared_size_before_decompression() -> None:
@@ -92,7 +95,7 @@ def test_office_relationship_limit_is_applied_before_xml_parse(
     tmp_path,
     monkeypatch,
 ) -> None:
-    import app.core.security.file_security._office as office
+    import app.core.security.file_security.formats.office as office
 
     monkeypatch.setattr(office, "_MAX_PACKAGE_XML_BYTES", 16)
     source = tmp_path / "document.docx"

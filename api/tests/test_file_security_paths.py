@@ -1,11 +1,8 @@
-"""Tests for path-based file security APIs (strip_metadata_file, compress_file_path, helpers).
+"""Tests for path-based file security APIs (strip_metadata_file, ZIP limits, helpers).
 
-These functions are the active production codepath — the legacy in-memory variants
-(_compress_pdf, _compress_video, etc.) are deprecated. This file provides direct
-coverage for every path-based dispatcher and auxiliary helper.
+Direct coverage for the path-based dispatcher and auxiliary helpers.
 """
 
-import gzip
 import zipfile
 from io import BytesIO
 from pathlib import Path
@@ -15,17 +12,12 @@ import pikepdf
 import pytest
 from PIL import Image
 
-from app.core.security.file_security import (
-    CompressResultPath,
-    SvgSecurityError,
-    compress_file_path,
-    strip_metadata_file,
-)
-from app.core.security.file_security._zip import (
-    _gzip_compress_path,
-    _recompress_zip_path,
-    get_uncompressed_size,
-)
+from app.core.security.file_security import strip_metadata_file
+from app.core.security.file_security.errors import SanitizationError
+from app.core.security.file_security.formats.office import _zip_strip_file
+from app.core.security.file_security.formats.zip import get_uncompressed_size
+
+_DOCX_MIME = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
 
 # ── Helpers ──────────────────────────────────────────────────────────────────
 
@@ -102,7 +94,7 @@ class TestStripMetadataFile:
         clean_path = tmp_path / "clean.jpg"
         clean_path.write_bytes(b"\xff\xd8\xff\xe0" + b"\x00" * 80)
 
-        with patch("app.core.security.file_security.strip._strip_image_from_path") as m:
+        with patch("app.core.security.file_security.formats.image._strip_image_from_path") as m:
             m.return_value = clean_path
             result = await strip_metadata_file(img_path, "image/jpeg")
         assert result == clean_path
@@ -115,7 +107,7 @@ class TestStripMetadataFile:
         clean_path = tmp_path / "clean.pdf"
         clean_path.write_bytes(b"%PDF-1.4 stripped")
 
-        with patch("app.core.security.file_security.strip._strip_pdf_from_path") as m:
+        with patch("app.core.security.file_security.formats.pdf._strip_pdf_from_path") as m:
             m.return_value = clean_path
             result = await strip_metadata_file(pdf_path, "application/pdf")
         assert result == clean_path
@@ -129,7 +121,7 @@ class TestStripMetadataFile:
         clean_path.write_bytes(b"\x00\x00\x00\x08ftypisom" + b"\x00" * 15)
 
         with patch(
-            "app.core.security.file_security.strip._strip_video_from_path",
+            "app.core.security.file_security.formats.audio_video._strip_video_from_path",
             new_callable=AsyncMock,
             return_value=clean_path,
         ):
@@ -144,7 +136,9 @@ class TestStripMetadataFile:
         clean_path = tmp_path / "clean.mp3"
         clean_path.write_bytes(b"ID3" + b"\x00" * 30)
 
-        with patch("app.core.security.file_security.strip._strip_audio_from_path") as m:
+        with patch(
+            "app.core.security.file_security.formats.audio_video._strip_audio_from_path"
+        ) as m:
             m.return_value = clean_path
             result = await strip_metadata_file(mp3_path, "audio/mpeg")
         assert result == clean_path
@@ -158,7 +152,7 @@ class TestStripMetadataFile:
         clean_path.write_bytes(b"\xd0\xcf\x11\xe0" + b"\x00" * 80)
 
         with patch(
-            "app.core.security.file_security.strip._strip_ole2_from_path",
+            "app.core.security.file_security.formats.office._strip_ole2_from_path",
             new_callable=AsyncMock,
             return_value=clean_path,
         ):
@@ -175,7 +169,7 @@ class TestStripMetadataFile:
         clean_path.write_bytes(b"PK\x03\x04" + b"\x00" * 80)
 
         with patch(
-            "app.core.security.file_security.strip._strip_ooxml_from_path",
+            "app.core.security.file_security.formats.office._strip_ooxml_from_path",
             new_callable=AsyncMock,
             return_value=clean_path,
         ):
@@ -199,7 +193,7 @@ class TestStripMetadataFile:
 
         with (
             patch(
-                "app.core.security.file_security.strip._strip_image_from_path",
+                "app.core.security.file_security.formats.image._strip_image_from_path",
                 side_effect=RuntimeError("Pillow crashed"),
             ),
             pytest.raises(ValueError, match="sanitize"),
@@ -214,7 +208,7 @@ class TestStripMetadataFile:
 
         with (
             patch(
-                "app.core.security.file_security.strip._strip_ooxml_from_path",
+                "app.core.security.file_security.formats.office._strip_ooxml_from_path",
                 new_callable=AsyncMock,
                 side_effect=RuntimeError("processor unavailable"),
             ),
@@ -230,7 +224,7 @@ class TestStripMetadataFile:
 
         with (
             patch(
-                "app.core.security.file_security.strip._strip_ole2_from_path",
+                "app.core.security.file_security.formats.office._strip_ole2_from_path",
                 new_callable=AsyncMock,
                 side_effect=ValueError("Auto-exec macro"),
             ),
@@ -247,7 +241,7 @@ class TestStripPdfFromPath:
 
     def test_removes_open_action(self, tmp_path):
         """_strip_pdf_from_path removes /OpenAction from the catalog."""
-        from app.core.security.file_security._pdf import _strip_pdf_from_path
+        from app.core.security.file_security.formats.pdf import _strip_pdf_from_path
 
         pdf_path = _make_minimal_pdf(tmp_path)
 
@@ -265,7 +259,7 @@ class TestStripPdfFromPath:
             assert "/OpenAction" not in pdf.Root
 
     def test_removes_annotation_actions(self, tmp_path):
-        from app.core.security.file_security._pdf import _strip_pdf_from_path
+        from app.core.security.file_security.formats.pdf import _strip_pdf_from_path
 
         pdf_path = _make_minimal_pdf(tmp_path)
         with pikepdf.open(str(pdf_path), allow_overwriting_input=True) as pdf:
@@ -293,7 +287,7 @@ class TestStripPdfFromPath:
 
     def test_removes_embedded_files(self, tmp_path):
         """_strip_pdf_from_path removes /EmbeddedFiles from Names tree."""
-        from app.core.security.file_security._pdf import _strip_pdf_from_path
+        from app.core.security.file_security.formats.pdf import _strip_pdf_from_path
 
         pdf_path = _make_minimal_pdf(tmp_path)
 
@@ -313,7 +307,7 @@ class TestStripPdfFromPath:
 
     def test_clean_pdf_remains_valid(self, tmp_path):
         """_strip_pdf_from_path on a clean PDF produces a readable output."""
-        from app.core.security.file_security._pdf import _strip_pdf_from_path
+        from app.core.security.file_security.formats.pdf import _strip_pdf_from_path
 
         pdf_path = _make_minimal_pdf(tmp_path)
         clean = _strip_pdf_from_path(pdf_path)
@@ -321,7 +315,7 @@ class TestStripPdfFromPath:
             assert len(pdf.pages) == 1
 
     def test_corrupt_pdf_fails_closed(self, tmp_path):
-        from app.core.security.file_security._pdf import _strip_pdf_from_path
+        from app.core.security.file_security.formats.pdf import _strip_pdf_from_path
 
         bad = tmp_path / "bad.pdf"
         bad.write_bytes(b"not a pdf at all")
@@ -329,67 +323,11 @@ class TestStripPdfFromPath:
             _strip_pdf_from_path(bad)
 
 
-# ── _gzip_compress_path ──────────────────────────────────────────────────────
+# ── ZIP package limits ───────────────────────────────────────────────────────
 
 
-class TestGzipCompressPath:
-    """Tests for _gzip_compress_path."""
-
-    def test_produces_valid_gzip(self, tmp_path):
-        """Output is a valid gzip stream that decompresses to the original."""
-        src = tmp_path / "text.txt"
-        content = b"Hello world! " * 500
-        src.write_bytes(content)
-
-        result = _gzip_compress_path(src)
-        assert result != src  # smaller → new path returned
-        decompressed = gzip.decompress(result.read_bytes())
-        assert decompressed == content
-
-    def test_returns_original_when_larger(self, tmp_path):
-        """If gzip output is larger than input, return the original path."""
-        src = tmp_path / "incompressible.bin"
-        # Truly random / already-compressed data may not shrink with gzip.
-        # Use a designed incompressible pattern.
-        import os
-
-        src.write_bytes(os.urandom(50))  # small random — gzip overhead > savings
-        result = _gzip_compress_path(src)
-        # Either the original path comes back, or a smaller file; never crashes.
-        assert result.exists()
-
-    def test_cleanup_on_exception(self, tmp_path):
-        src = tmp_path / "src.txt"
-        src.write_bytes(b"data " * 100)
-
-        output = tmp_path / "partial.gz"
-
-        with (
-            patch(
-                "app.core.security.file_security._zip._make_temp_path",
-                return_value=output,
-            ),
-            patch("gzip.GzipFile", side_effect=OSError("disk full")),
-            pytest.raises(OSError),
-        ):
-            _gzip_compress_path(src)
-
-        assert not output.exists()
-
-
-# ── _recompress_zip_path ─────────────────────────────────────────────────────
-
-
-class TestRecompressZipPath:
-    """Tests for _recompress_zip_path."""
-
-    def test_valid_zip_recompressed(self, tmp_path):
-        """Normal ZIP is recompressed and remains readable."""
-        src = _make_zip(tmp_path, {"doc.txt": b"Hello" * 200, "sub/data.txt": b"More" * 100})
-        result = _recompress_zip_path(src)
-        with zipfile.ZipFile(result) as z:
-            assert "doc.txt" in z.namelist()
-            assert z.read("doc.txt") == b"Hello" * 200
+class TestZipPackageLimits:
+    """Name, size and frame limits applied while a package is rewritten."""
 
     def test_path_traversal_sanitised(self, tmp_path):
         """ZIP entries with path traversal are sanitised in the output."""
@@ -400,14 +338,15 @@ class TestRecompressZipPath:
         src = tmp_path / "traverse.zip"
         src.write_bytes(buf.getvalue())
 
-        result = _recompress_zip_path(src)
+        result = tmp_path / "clean.docx"
+        _zip_strip_file(src, result, _DOCX_MIME)
 
         with zipfile.ZipFile(result) as z:
             for name in z.namelist():
                 assert ".." not in name
 
     def test_bomb_single_entry_exceeds_limit(self, tmp_path):
-        """_recompress_zip_path raises ValueError when one entry exceeds 200 MiB."""
+        """The rewrite raises ValueError when one entry exceeds 200 MiB."""
         src = _make_zip(tmp_path, {"dummy.txt": b"x"})
 
         large_info = MagicMock()
@@ -419,10 +358,10 @@ class TestRecompressZipPath:
 
         with patch("zipfile.ZipFile.infolist", return_value=[large_info]):
             with pytest.raises(ValueError, match="too large"):
-                _recompress_zip_path(src)
+                _zip_strip_file(src, tmp_path / "clean.docx", _DOCX_MIME)
 
     def test_bomb_total_exceeds_limit(self, tmp_path):
-        """_recompress_zip_path raises ValueError when total uncompressed size exceeds 500 MiB."""
+        """The rewrite raises ValueError when total uncompressed size exceeds 500 MiB."""
         src = _make_zip(tmp_path, {"dummy.txt": b"x"})
 
         entries = []
@@ -435,249 +374,53 @@ class TestRecompressZipPath:
 
         with patch("zipfile.ZipFile.infolist", return_value=entries):
             with pytest.raises(ValueError, match="too large"):
-                _recompress_zip_path(src)
+                _zip_strip_file(src, tmp_path / "clean.docx", _DOCX_MIME)
 
     def test_excessive_entry_count_is_rejected(self, tmp_path):
         src = _make_zip(tmp_path, {"dummy.txt": b"x"})
 
         with patch("zipfile.ZipFile.infolist", return_value=[MagicMock()] * 10_001):
             with pytest.raises(ValueError, match="too many entries"):
-                _recompress_zip_path(src)
+                _zip_strip_file(src, tmp_path / "clean.docx", _DOCX_MIME)
 
     def test_uncompressed_size_propagates_entry_count_violation(self, tmp_path):
         src = _make_zip(tmp_path, {"one.txt": b"1", "two.txt": b"2"})
 
         with (
-            patch("app.core.security.file_security._zip._ZIP_MAX_ENTRIES", 1),
+            patch("app.core.security.file_security.formats.zip._ZIP_MAX_ENTRIES", 1),
             pytest.raises(ValueError, match="too many entries"),
         ):
             get_uncompressed_size(src)
 
     def test_invalid_zip_raises(self, tmp_path):
-        """Invalid ZIP input raises BadZipFile."""
+        """Invalid ZIP input is rejected."""
         bad = tmp_path / "notazip.bin"
         bad.write_bytes(b"this is not a zip")
-        with pytest.raises(zipfile.BadZipFile):
-            _recompress_zip_path(bad)
-
-    def test_returns_original_when_not_smaller(self, tmp_path):
-        """If the recompressed ZIP is not smaller, returns the original path."""
-        # Create a very small already-maximally-compressed ZIP
-        buf = BytesIO()
-        with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as z:
-            z.writestr("tiny.txt", b"x")
-        src = tmp_path / "tiny.zip"
-        src.write_bytes(buf.getvalue())
-        result = _recompress_zip_path(src)
-        # Either original or recompressed - must not crash
-        assert result.exists()
+        with pytest.raises(SanitizationError):
+            _zip_strip_file(bad, tmp_path / "clean.docx", _DOCX_MIME)
 
     def test_embedded_animation_output_frame_count_is_capped(self):
-        from app.core.security.file_security._zip import _compress_zip_image_entry
+        from app.core.security.file_security.formats.zip import _sanitize_embedded_image
 
         source = _make_animated_gif(frame_count=8)
 
-        with patch("app.core.security.file_security._zip._GIF_MAX_FRAMES", 3):
-            compressed, _ = _compress_zip_image_entry(source, "word/media/animation.gif")
+        with patch("app.core.security.file_security.formats.zip._GIF_MAX_FRAMES", 3):
+            sanitized = _sanitize_embedded_image(source, "word/media/animation.gif")
 
-        with Image.open(BytesIO(compressed)) as result:
+        with Image.open(BytesIO(sanitized)) as result:
             assert result.n_frames <= 3
 
     def test_embedded_animation_over_cumulative_pixel_budget_is_rejected(self):
-        from app.core.security.file_security._zip import _compress_zip_image_entry
+        from app.core.security.file_security.formats.zip import _sanitize_embedded_image
 
         source = _make_animated_gif(frame_count=3)
 
         with (
-            patch("app.core.security.file_security._zip._GIF_MAX_FRAMES", 2),
-            patch("app.core.security.file_security._zip.MAX_GIF_TOTAL_PIXELS", 5_000),
+            patch("app.core.security.file_security.formats.zip._GIF_MAX_FRAMES", 2),
+            patch("app.core.security.file_security.formats.zip.MAX_GIF_TOTAL_PIXELS", 5_000),
             pytest.raises(ValueError, match="cumulative pixel budget"),
         ):
-            _compress_zip_image_entry(source, "word/media/animation.gif")
-
-
-# ── compress_file_path dispatcher ────────────────────────────────────────────
-
-
-class TestCompressFilePath:
-    """Tests for compress_file_path path-based dispatcher."""
-
-    @pytest.mark.asyncio
-    async def test_pdf_dispatch(self, tmp_path):
-        """Dispatches PDF to _compress_pdf_path."""
-        # Create PDF larger than 10 KB compression threshold
-        pdf_path = _make_minimal_pdf(tmp_path, size_bytes=11 * 1024)
-        smaller = tmp_path / "small.pdf"
-        smaller.write_bytes(b"%PDF-1.4 smaller")
-
-        with patch(
-            "app.core.security.file_security.compress._compress_pdf_path",
-            new_callable=AsyncMock,
-            return_value=smaller,
-        ):
-            result = await compress_file_path(pdf_path, "application/pdf", "test.pdf")
-        assert isinstance(result, CompressResultPath)
-        assert result.path == smaller
-        assert result.mime_type == "application/pdf"
-        assert result.content_encoding is None
-
-    @pytest.mark.asyncio
-    async def test_video_mp4_dispatch(self, tmp_path):
-        """Dispatches video/mp4 to _compress_video_path."""
-        src = tmp_path / "video.mp4"
-        # Create file larger than 10 KB compression threshold
-        src.write_bytes(b"\x00\x00\x00\x08ftypisom" + b"\x00" * (11 * 1024))
-        small = tmp_path / "small.mp4"
-        small.write_bytes(b"\x00\x00\x00\x08ftypisom" + b"\x00" * 30)
-
-        with patch(
-            "app.core.security.file_security.compress._compress_video_path",
-            new_callable=AsyncMock,
-            return_value=small,
-        ):
-            result = await compress_file_path(src, "video/mp4")
-        assert result.mime_type == "video/mp4"
-        assert result.content_encoding is None
-
-    @pytest.mark.asyncio
-    async def test_wav_dispatch_and_mime_change(self, tmp_path):
-        """Dispatches audio/wav to _convert_to_opus_path; MIME matches its Ogg container."""
-        src = tmp_path / "audio.wav"
-        # Create file larger than 10 KB compression threshold
-        src.write_bytes(b"RIFF" + b"\x00" * (11 * 1024))
-        opus = tmp_path / "audio.webm"
-        opus.write_bytes(b"Opus" + b"\x00" * 30)
-
-        with patch(
-            "app.core.security.file_security.compress._convert_to_opus_path",
-            new_callable=AsyncMock,
-            return_value=opus,
-        ):
-            result = await compress_file_path(src, "audio/wav")
-        assert result.mime_type == "audio/ogg"
-
-    @pytest.mark.asyncio
-    async def test_wav_no_conversion_keeps_mime(self, tmp_path):
-        """If conversion returns the original path (no benefit), MIME stays audio/wav."""
-        src = tmp_path / "audio.wav"
-        # Create file larger than 10 KB compression threshold
-        src.write_bytes(b"RIFF" + b"\x00" * (11 * 1024))
-
-        with patch(
-            "app.core.security.file_security.compress._convert_to_opus_path",
-            new_callable=AsyncMock,
-            return_value=src,  # returns same path = no conversion
-        ):
-            result = await compress_file_path(src, "audio/wav")
-        assert result.mime_type == "audio/wav"
-
-    @pytest.mark.asyncio
-    async def test_zip_docx_dispatch(self, tmp_path):
-        """Dispatches DOCX (ZIP MIME) to _recompress_zip_path."""
-        docx_mime = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
-        src = _make_zip(tmp_path, {"[Content_Types].xml": b"<Types/>"})
-        # rename to .docx for clarity
-        dst = tmp_path / "doc.docx"
-        src.rename(dst)
-
-        result = await compress_file_path(dst, docx_mime, "doc.docx")
-        assert isinstance(result, CompressResultPath)
-        assert result.mime_type == docx_mime
-        assert result.content_encoding is None
-
-    @pytest.mark.asyncio
-    async def test_text_plain_gzipped(self, tmp_path):
-        """text/plain gets gzip-compressed with Content-Encoding: gzip."""
-        src = tmp_path / "file.txt"
-        src.write_bytes(b"Hello world! " * 1000)
-
-        result = await compress_file_path(src, "text/plain", "file.txt")
-        assert result.content_encoding == "gzip"
-        assert result.size < src.stat().st_size
-
-    @pytest.mark.asyncio
-    async def test_json_gzipped(self, tmp_path):
-        """application/json gets gzip-compressed."""
-        src = tmp_path / "data.json"
-        # Create file larger than 10 KB compression threshold
-        src.write_bytes(b'{"key": "value"}' * 1000)
-
-        result = await compress_file_path(src, "application/json", "data.json")
-        assert result.content_encoding == "gzip"
-
-    @pytest.mark.asyncio
-    async def test_svg_safe_gzipped(self, tmp_path):
-        """Safe SVG is validated, optimised with scour, then gzipped."""
-        svg_content = (
-            b'<svg xmlns="http://www.w3.org/2000/svg">'
-            + b"<!-- comment -->"
-            + b'<rect width="10" height="10"/>' * 100
-            + b"</svg>"
-        )
-        src = tmp_path / "image.svg"
-        src.write_bytes(svg_content)
-
-        result = await compress_file_path(src, "image/svg+xml", "image.svg")
-        assert isinstance(result, CompressResultPath)
-        # SVG should be gzip-encoded when it compresses well
-        # (may be gzip or plain scoured depending on size)
-        assert result.path.exists()
-
-    @pytest.mark.asyncio
-    async def test_svg_xss_raises(self, tmp_path):
-        """SVG with <script> raises SvgSecurityError (not caught/suppressed)."""
-        # SVG safety is checked regardless of file size (happens before compression skip)
-        svg = b'<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>'
-        src = tmp_path / "xss.svg"
-        src.write_bytes(svg)
-
-        with pytest.raises(SvgSecurityError):
-            await compress_file_path(src, "image/svg+xml", "xss.svg")
-
-    @pytest.mark.asyncio
-    async def test_image_dispatch(self, tmp_path):
-        """Dispatches image/jpeg to _compress_image_path."""
-        src = tmp_path / "photo.jpg"
-        # Create file larger than 10 KB compression threshold
-        src.write_bytes(b"\xff\xd8\xff\xe0" + b"\x00" * (11 * 1024))
-        small = tmp_path / "small.jpg"
-        small.write_bytes(b"\xff\xd8\xff\xe0" + b"\x00" * 50)
-
-        with patch(
-            "app.core.security.file_security.compress._compress_image_path",
-            return_value=(small, "image/webp"),
-        ):
-            result = await compress_file_path(src, "image/jpeg", "photo.jpg")
-        assert result.path == small
-        assert result.mime_type == "image/webp"
-        assert result.content_encoding is None
-
-    @pytest.mark.asyncio
-    async def test_exception_fail_open(self, tmp_path):
-        """Non-security exceptions during compression → fail-open, return original."""
-        src = tmp_path / "test.pdf"
-        src.write_bytes(b"%PDF some content")
-
-        with patch(
-            "app.core.security.file_security.compress._compress_pdf_path",
-            new_callable=AsyncMock,
-            side_effect=RuntimeError("GS crashed"),
-        ):
-            result = await compress_file_path(src, "application/pdf", "test.pdf")
-        assert result.path == src
-        assert result.content_encoding is None
-
-    @pytest.mark.asyncio
-    async def test_returns_compress_result_path_type(self, tmp_path):
-        """compress_file_path always returns a CompressResultPath namedtuple."""
-        src = tmp_path / "binary.bin"
-        src.write_bytes(b"\x00" * 100)
-
-        result = await compress_file_path(src, "application/octet-stream")
-        assert isinstance(result, CompressResultPath)
-        assert isinstance(result.path, Path)
-        assert isinstance(result.size, int)
-        assert result.size > 0
+            _sanitize_embedded_image(source, "word/media/animation.gif")
 
 
 # ── Scanner path-based scan additions ────────────────────────────────────────
@@ -740,7 +483,7 @@ class TestTempFileLeakProtection:
     """Tests to verify that temporary files are properly cleaned up on exceptions."""
 
     def test_strip_pdf_unlinks_temp_on_exception(self, tmp_path):
-        from app.core.security.file_security._pdf import _strip_pdf_from_path
+        from app.core.security.file_security.formats.pdf import _strip_pdf_from_path
 
         pdf_path = _make_minimal_pdf(tmp_path)
         output = tmp_path / "leaked_temp_pdf.pdf"
@@ -749,7 +492,7 @@ class TestTempFileLeakProtection:
         with (
             patch("pikepdf.Pdf.save", side_effect=RuntimeError("Save failed")),
             patch(
-                "app.core.security.file_security._pdf._make_temp_path",
+                "app.core.security.file_security.formats.pdf._make_temp_path",
                 return_value=output,
             ),
         ):
@@ -762,14 +505,14 @@ class TestTempFileLeakProtection:
         """_strip_image_from_path unlinks the temp file if saving fails."""
         from PIL import Image
 
-        from app.core.security.file_security._image import _strip_image_from_path
+        from app.core.security.file_security.formats.image import _strip_image_from_path
 
         img_path = tmp_path / "test.png"
         img = Image.new("RGB", (10, 10))
         img.save(img_path, format="PNG")
 
         with patch(
-            "app.core.security.file_security._image._save_stripped_image",
+            "app.core.security.file_security.formats.image._save_stripped_image",
             side_effect=RuntimeError("Save failed"),
         ):
             with patch("tempfile.NamedTemporaryFile") as mock_temp:
@@ -786,7 +529,7 @@ class TestTempFileLeakProtection:
 
     def test_strip_audio_unlinks_temp_on_exception(self, tmp_path):
         """_strip_audio_from_path unlinks the temp file if mutagen save fails."""
-        from app.core.security.file_security._audio_video import _strip_audio_from_path
+        from app.core.security.file_security.formats.audio_video import _strip_audio_from_path
 
         audio_path = tmp_path / "test.mp3"
         audio_path.write_bytes(b"ID3...")
@@ -803,33 +546,6 @@ class TestTempFileLeakProtection:
                 result = _strip_audio_from_path(audio_path, "audio/mpeg")
                 assert result == audio_path
                 assert not Path(mock_file.name).exists()
-
-    def test_optimize_svg_unlinks_temp_on_exception(self, tmp_path):
-        """_optimize_svg_to_path unlinks the temp file if safety check raises SvgSecurityError."""
-        from app.core.security.file_security.compress import _optimize_svg_to_path
-
-        svg_path = tmp_path / "test.svg"
-        svg_path.write_bytes(b"<svg></svg>")
-
-        with patch("app.core.security.file_security.compress.check_svg_safety") as mock_check:
-            # First safety check succeeds, second fails on optimized version
-            mock_check.side_effect = [None, SvgSecurityError("Malicious SVG")]
-
-            with patch(
-                "app.core.security.file_security.compress._optimize_svg", return_value=b"<svg/>"
-            ):
-                with patch("tempfile.NamedTemporaryFile") as mock_temp:
-                    mock_file = MagicMock()
-                    mock_file.name = str(tmp_path / "leaked_temp_svg.svg")
-                    mock_temp.return_value = mock_file
-
-                    Path(mock_file.name).write_bytes(b"dummy svg data")
-                    assert Path(mock_file.name).exists()
-
-                    with pytest.raises(SvgSecurityError):
-                        _optimize_svg_to_path(svg_path, "test.svg")
-
-                    assert not Path(mock_file.name).exists()
 
     @pytest.mark.asyncio
     async def test_run_scan_and_strip_unlinks_temp_on_scan_failure(self, tmp_path):

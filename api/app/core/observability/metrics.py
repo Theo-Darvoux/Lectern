@@ -9,7 +9,6 @@ Usage (worker/endpoint code)::
         upload_pipeline_total,
         upload_pipeline_duration,
         upload_file_size,
-        upload_compression_ratio,
         upload_scan_duration,
     )
 
@@ -26,7 +25,6 @@ __all__ = [
     "upload_pipeline_duration",
     "upload_scan_duration",
     "upload_file_size",
-    "upload_compression_ratio",
     "mime_category",
 ]
 
@@ -64,7 +62,6 @@ _FILE_SIZE_BUCKETS = (
     104_857_600,
     524_288_000,
 )
-_COMPRESSION_RATIO_BUCKETS = (0.5, 0.75, 0.9, 0.95, 1.0, 1.05, 1.1, 1.25, 1.5, 2.0, 5.0)
 
 upload_pipeline_duration = Histogram(
     "lectern_upload_pipeline_duration_seconds",
@@ -87,14 +84,6 @@ upload_file_size = Histogram(
     "Original file size at the time of upload (before pipeline processing).",
     labelnames=["mime_category"],
     buckets=_FILE_SIZE_BUCKETS,
-    registry=REGISTRY,
-)
-
-upload_compression_ratio = Histogram(
-    "lectern_upload_compression_ratio",
-    "Ratio of original size to final size (> 1 means size was reduced).",
-    labelnames=["mime_category"],
-    buckets=_COMPRESSION_RATIO_BUCKETS,
     registry=REGISTRY,
 )
 

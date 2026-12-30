@@ -110,29 +110,6 @@ def test_sandbox_rejects_paths_outside_processing_root(
 
 
 @pytest.mark.asyncio
-async def test_compression_dispatcher_preserves_sanitization_error(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    pytest.importorskip("redis")
-    pytest.importorskip("pikepdf")
-    pytest.importorskip("oletools")
-
-    from app.core.security.file_security import compress as dispatcher
-    from app.core.security.file_security.errors import SanitizationError
-
-    source = tmp_path / "large.png"
-    source.write_bytes(b"x" * (dispatcher._COMPRESSION_SKIP_THRESHOLD + 1))
-    monkeypatch.setattr(
-        dispatcher,
-        "_compress_image_path",
-        lambda _path: (_ for _ in ()).throw(SanitizationError("unsafe image")),
-    )
-
-    with pytest.raises(SanitizationError, match="unsafe image"):
-        await dispatcher.compress_file_path(source, "image/png", "large.png")
-
-
-@pytest.mark.asyncio
 async def test_async_sandbox_cancellation_during_spawn_reaps_child(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

@@ -66,10 +66,13 @@ def inprocess_zip_extraction():
     Spawning the isolated parser costs ~2 s per archive. Route tests that only care
     about admission/session logic use this; isolation itself is tested separately.
     """
+    from app.core.security import zip_extraction
     from app.routers.upload import batch_zip
 
     async def _extract(zip_path: str, tmp_dir: str, max_members: int):  # type: ignore[no-untyped-def]
-        return await asyncio.to_thread(batch_zip._extract_zip_sync, zip_path, tmp_dir, max_members)
+        return await asyncio.to_thread(
+            zip_extraction.extract_zip_sync, zip_path, tmp_dir, max_members
+        )
 
     with patch.object(batch_zip, "_extract_zip_bounded", _extract):
         yield
@@ -579,7 +582,7 @@ def fake_redis_setup(mock_redis, monkeypatch):
     # the real semaphore implementation against the backing FakeRedis so lease
     # ownership and renewal semantics are deterministic instead of depending on
     # nested AsyncMock return values.
-    from app.core.database.redis import redis_semaphore as real_redis_semaphore
+    from app.core.database.redis_locks import redis_semaphore as real_redis_semaphore
 
     @asynccontextmanager
     async def fake_route_semaphore(

@@ -26,7 +26,7 @@ from app.models.upload import Upload
 from app.services.notification import notify_user
 from app.services.pr import apply_pr, get_pr_all_file_keys
 from app.services.pr.create import _AUTO_MERGE_SETTLED_STATUSES
-from app.services.pr.operations import _pr_directory_topics
+from app.services.pr.payload import pr_directory_topics
 from app.services.pr.resources import _cleanup_pr_resources, _lock_and_validate_pr_cas_files
 from app.workers.upload.context import WorkerContext
 from app.workers.upload.lifecycle_lock import upload_lifecycle_guard
@@ -159,7 +159,7 @@ async def _merge_pr(
 
         sse_broadcasts = db.info.pop(PostCommitKey.SSE, [])
         event = {"type": "pr_closed", "id": str(pr.id)}
-        for topic in _pr_directory_topics(list(pr.payload)):
+        for topic in pr_directory_topics(list(pr.payload)):
             sse_broadcasts.append((topic, event))
         if pr.author_id:
             sse_broadcasts.append((f"pr_updates:{pr.author_id}", event))

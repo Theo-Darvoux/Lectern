@@ -58,7 +58,7 @@ def mock_meili_client():
     # isolated; dedicated durability tests exercise the real PostgreSQL liveness
     # filter against live/deleted/missing rows.
     with (
-        patch("app.services.search.get_search_client") as get_client,
+        patch("app.core.search.meilisearch.get_search_client") as get_client,
         patch("app.services.search._authoritative_live_ids", new_callable=AsyncMock) as live_ids,
     ):
         mock = AsyncMock()
@@ -725,7 +725,7 @@ async def test_settings_idempotency_no_update_when_unchanged():
         TypoTolerance,
     )
 
-    from app.core.events.meilisearch import (
+    from app.core.search.meilisearch import (
         _DIRECTORIES_RANKING_RULES,
         _MATERIALS_RANKING_RULES,
         SEARCH_MAX_TOTAL_HITS,
@@ -791,11 +791,11 @@ async def test_settings_idempotency_no_update_when_unchanged():
     mock_admin.wait_for_task = AsyncMock()
 
     with (
-        patch("app.core.events.meilisearch.meili_admin_client", mock_admin),
-        patch("app.core.events.meilisearch._ensure_search_key", AsyncMock(return_value="test-key")),
-        patch("app.core.events.meilisearch.AsyncClient"),
+        patch("app.core.search.meilisearch.meili_admin_client", mock_admin),
+        patch("app.core.search.meilisearch._ensure_search_key", AsyncMock(return_value="test-key")),
+        patch("app.core.search.meilisearch.AsyncClient"),
     ):
-        from app.core.events.meilisearch import setup_meilisearch
+        from app.core.search.meilisearch import setup_meilisearch
 
         await setup_meilisearch()
 
@@ -807,7 +807,7 @@ async def test_settings_update_called_when_changed():
     """setup_meilisearch calls update_settings when ranking_rules differ."""
     from meilisearch_python_sdk.models.settings import MeilisearchSettings, Pagination
 
-    from app.core.events.meilisearch import SEARCH_MAX_TOTAL_HITS
+    from app.core.search.meilisearch import SEARCH_MAX_TOTAL_HITS
 
     stale_settings = MeilisearchSettings(
         searchable_attributes=["title"],
@@ -841,11 +841,11 @@ async def test_settings_update_called_when_changed():
     mock_admin.wait_for_task = AsyncMock()
 
     with (
-        patch("app.core.events.meilisearch.meili_admin_client", mock_admin),
-        patch("app.core.events.meilisearch._ensure_search_key", AsyncMock(return_value="test-key")),
-        patch("app.core.events.meilisearch.AsyncClient"),
+        patch("app.core.search.meilisearch.meili_admin_client", mock_admin),
+        patch("app.core.search.meilisearch._ensure_search_key", AsyncMock(return_value="test-key")),
+        patch("app.core.search.meilisearch.AsyncClient"),
     ):
-        from app.core.events.meilisearch import setup_meilisearch
+        from app.core.search.meilisearch import setup_meilisearch
 
         await setup_meilisearch()
 
@@ -858,7 +858,7 @@ async def test_pagination_limit_is_explicitly_repaired_and_waited():
     """The authoritative scan bound and Meilisearch maxTotalHits cannot drift."""
     from meilisearch_python_sdk.models.settings import Pagination
 
-    from app.core.events.meilisearch import (
+    from app.core.search.meilisearch import (
         SEARCH_MAX_TOTAL_HITS,
         _apply_pagination_if_changed,
     )
@@ -870,7 +870,7 @@ async def test_pagination_limit_is_explicitly_repaired_and_waited():
     admin.index = MagicMock(return_value=index)
     admin.wait_for_task = AsyncMock(return_value=SimpleNamespace(status="succeeded"))
 
-    with patch("app.core.events.meilisearch.meili_admin_client", admin):
+    with patch("app.core.search.meilisearch.meili_admin_client", admin):
         await _apply_pagination_if_changed("materials")
 
     desired = index.update_pagination.await_args.args[0]
@@ -892,7 +892,7 @@ def test_search_client_starts_as_none_at_module_load():
 
     import importlib
 
-    import app.core.events.meilisearch as meili_mod
+    import app.core.search.meilisearch as meili_mod
 
     importlib.reload(meili_mod)
 
@@ -910,8 +910,8 @@ def test_search_client_starts_as_none_at_module_load():
 @pytest.mark.asyncio
 async def test_search_client_replaced_after_setup_meilisearch():
     """After setup_meilisearch(), meili_search_client is a distinct search-only client."""
-    import app.core.events.meilisearch as ms_module
-    from app.core.events.meilisearch import setup_meilisearch
+    import app.core.search.meilisearch as ms_module
+    from app.core.search.meilisearch import setup_meilisearch
 
     original_admin = ms_module.meili_admin_client
     new_search_client = MagicMock()
@@ -932,7 +932,7 @@ async def test_search_client_replaced_after_setup_meilisearch():
     with (
         patch.object(ms_module, "meili_admin_client", mock_admin),
         patch.object(ms_module, "_ensure_search_key", AsyncMock(return_value="auto-key")),
-        patch("app.core.events.meilisearch.AsyncClient", return_value=new_search_client),
+        patch("app.core.search.meilisearch.AsyncClient", return_value=new_search_client),
     ):
         await setup_meilisearch()
         assert ms_module.meili_search_client is new_search_client
@@ -1023,8 +1023,8 @@ def _make_keys_result(keys: list) -> MagicMock:
 @pytest.mark.asyncio
 async def test_ensure_search_key_uses_valid_env_key():
     """If MEILI_SEARCH_KEY is set and valid, _ensure_search_key returns it as-is."""
-    import app.core.events.meilisearch as ms_module
-    from app.core.events.meilisearch import _ensure_search_key
+    import app.core.search.meilisearch as ms_module
+    from app.core.search.meilisearch import _ensure_search_key
 
     probe = AsyncMock()
     probe.__aenter__ = AsyncMock(return_value=probe)
@@ -1033,7 +1033,7 @@ async def test_ensure_search_key_uses_valid_env_key():
 
     with (
         patch.object(ms_module.settings, "meili_search_key", "valid-key-abc"),
-        patch("app.core.events.meilisearch.AsyncClient", return_value=probe),
+        patch("app.core.search.meilisearch.AsyncClient", return_value=probe),
     ):
         result = await _ensure_search_key()
 
@@ -1045,8 +1045,8 @@ async def test_ensure_search_key_reuses_existing_provisioned_key():
     """If the env key is invalid but a named key already exists, reuse it."""
     from meilisearch_python_sdk.errors import MeilisearchApiError
 
-    import app.core.events.meilisearch as ms_module
-    from app.core.events.meilisearch import _SEARCH_KEY_NAME, _ensure_search_key
+    import app.core.search.meilisearch as ms_module
+    from app.core.search.meilisearch import _SEARCH_KEY_NAME, _ensure_search_key
 
     # Probe client raises 403
     probe = AsyncMock()
@@ -1066,7 +1066,7 @@ async def test_ensure_search_key_reuses_existing_provisioned_key():
 
     with (
         patch.object(ms_module.settings, "meili_search_key", "stale-key"),
-        patch("app.core.events.meilisearch.AsyncClient", return_value=probe),
+        patch("app.core.search.meilisearch.AsyncClient", return_value=probe),
         patch.object(ms_module, "meili_admin_client", mock_admin),
     ):
         result = await _ensure_search_key()
@@ -1078,8 +1078,8 @@ async def test_ensure_search_key_reuses_existing_provisioned_key():
 @pytest.mark.asyncio
 async def test_ensure_search_key_creates_key_when_none_exists():
     """If no valid key exists, _ensure_search_key creates and returns a new one."""
-    import app.core.events.meilisearch as ms_module
-    from app.core.events.meilisearch import _ensure_search_key
+    import app.core.search.meilisearch as ms_module
+    from app.core.search.meilisearch import _ensure_search_key
 
     new_key = _make_key("lectern-search-key", "brand-new-key")
 
@@ -1100,8 +1100,8 @@ async def test_ensure_search_key_creates_key_when_none_exists():
 @pytest.mark.asyncio
 async def test_setup_meilisearch_updates_search_client():
     """setup_meilisearch must replace meili_search_client with a valid-key client."""
-    import app.core.events.meilisearch as ms_module
-    from app.core.events.meilisearch import setup_meilisearch
+    import app.core.search.meilisearch as ms_module
+    from app.core.search.meilisearch import setup_meilisearch
 
     mock_admin = AsyncMock()
     mock_admin.get_indexes = AsyncMock(return_value=[])
@@ -1120,7 +1120,7 @@ async def test_setup_meilisearch_updates_search_client():
     with (
         patch.object(ms_module, "meili_admin_client", mock_admin),
         patch.object(ms_module, "_ensure_search_key", AsyncMock(return_value="auto-key")),
-        patch("app.core.events.meilisearch.AsyncClient", return_value=new_client),
+        patch("app.core.search.meilisearch.AsyncClient", return_value=new_client),
     ):
         await setup_meilisearch()
 

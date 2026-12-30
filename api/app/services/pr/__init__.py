@@ -5,7 +5,7 @@ Each submodule owns one concern; this package re-exports the public entry points
 
 from app.services.pr.apply import apply_pr
 from app.services.pr.create import create_pull_request_service
-from app.services.pr.operations import topo_sort_operations
+from app.services.pr.payload import topo_sort_operations
 from app.services.pr.queries import (
     count_prs_service,
     get_pr_diff_service,

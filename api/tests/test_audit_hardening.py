@@ -15,7 +15,7 @@ from app.models.cas_staging_claim import CasStagingClaim
 from app.models.outbox import OutboxJob
 from app.models.upload import Upload
 from app.models.user import User, UserRole
-from app.routers.upload.helpers import _UPLOAD_INTENT_PREFIX
+from app.services.upload import UPLOAD_INTENT_PREFIX
 
 
 async def _create_user(db: AsyncSession, role: UserRole = UserRole.STUDENT) -> User:
@@ -81,7 +81,7 @@ async def test_presigned_multipart_complete_mime_revalidation(
         "mime_type": "text/plain",
         "size": 1024,
     }
-    await fake_redis_setup.set(f"{_UPLOAD_INTENT_PREFIX}{upload_id}", json.dumps(intent))
+    await fake_redis_setup.set(f"{UPLOAD_INTENT_PREFIX}{upload_id}", json.dumps(intent))
 
     # Mock read_object_bytes to return fake PDF magic bytes
     mock_storage_audit["read"].return_value = b"%PDF-1.4"
@@ -117,7 +117,7 @@ async def test_presigned_multipart_abort_cleans_db_and_quota(
         "mime_type": "text/plain",
         "size": 1024,
     }
-    await fake_redis_setup.set(f"{_UPLOAD_INTENT_PREFIX}{upload_id}", json.dumps(intent))
+    await fake_redis_setup.set(f"{UPLOAD_INTENT_PREFIX}{upload_id}", json.dumps(intent))
     await fake_redis_setup.zadd(f"{UPLOAD_QUOTA_PREFIX}{user.id}", {quarantine_key: time.time()})
 
     up = Upload(

@@ -4,12 +4,12 @@ import pytest
 from redis.exceptions import ConnectionError as RedisConnectionError
 from redis.exceptions import LockError
 
-from app.core.database.redis import (
+from app.core.database.redis import get_redis
+from app.core.database.redis_locks import (
     RedisConcurrencyError,
     RedisLockTimeoutError,
     RedisSemaphoreTimeoutError,
     RedisSemaphoreUnavailableError,
-    get_redis,
     redis_lock,
     redis_semaphore,
 )

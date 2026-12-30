@@ -182,7 +182,7 @@ never executes notebook code; active HTML and SVG outputs are not rendered.
 
 ## Auto-merge
 
-If all uploads referenced by a PR reach `processing_status=complete` (post-scan compression finished), the PR is eligible for auto-merge. This prevents a PR from being blocked on background processing when the moderator approves before compression finishes.
+If all uploads referenced by a PR reach `processing_status=complete` (post-scan processing finished), the PR is eligible for auto-merge. This prevents a PR from being blocked on background processing when the moderator approves before it finishes.
 
 ---
 

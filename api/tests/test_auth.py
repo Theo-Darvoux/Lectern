@@ -226,6 +226,7 @@ async def test_classic_login_uses_distributed_source_and_account_budget(
 
 async def test_unknown_classic_account_runs_dummy_password_work() -> None:
     from app.services import auth as auth_service
+    from app.services.auth.passwords import _DUMMY_PASSWORD_HASH
 
     db = AsyncMock()
     result = MagicMock()
@@ -233,30 +234,28 @@ async def test_unknown_classic_account_runs_dummy_password_work() -> None:
     db.execute = AsyncMock(return_value=result)
 
     with patch(
-        "app.services.auth._verify_password_bounded",
+        "app.services.auth.passwords._verify_password_bounded",
         new_callable=AsyncMock,
         return_value=False,
     ) as verify:
         user = await auth_service.authenticate_user(db, "missing@example.com", "guess")
 
     assert user is None
-    verify.assert_awaited_once_with("guess", auth_service._DUMMY_PASSWORD_HASH)
+    verify.assert_awaited_once_with("guess", _DUMMY_PASSWORD_HASH)
 
 
 async def test_password_verification_is_offloaded_from_event_loop() -> None:
     from app.services import auth as auth_service
+    from app.services.auth import passwords
+    from app.services.auth.passwords import _DUMMY_PASSWORD_HASH
 
     with patch(
-        "app.services.auth.asyncio.to_thread",
+        "app.services.auth.passwords.asyncio.to_thread",
         new_callable=AsyncMock,
         return_value=False,
     ) as offload:
-        result = await auth_service._verify_password_bounded(
-            "guess", auth_service._DUMMY_PASSWORD_HASH
-        )
+        result = await passwords._verify_password_bounded("guess", _DUMMY_PASSWORD_HASH)
 
     assert result is False
 
-    offload.assert_awaited_once_with(
-        auth_service.verify_password, "guess", auth_service._DUMMY_PASSWORD_HASH
-    )
+    offload.assert_awaited_once_with(auth_service.verify_password, "guess", _DUMMY_PASSWORD_HASH)

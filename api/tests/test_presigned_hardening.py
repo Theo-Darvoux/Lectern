@@ -138,8 +138,8 @@ async def test_init_upload_stores_sha256_in_intent(
             new_callable=AsyncMock,
             return_value=presigned_url,
         ),
-        patch("app.routers.upload.presigned._create_upload_row", new_callable=AsyncMock),
-        patch("app.routers.upload.presigned._check_pending_cap", new_callable=AsyncMock),
+        patch("app.routers.upload.presigned.create_upload_row", new_callable=AsyncMock),
+        patch("app.routers.upload.presigned.check_pending_cap", new_callable=AsyncMock),
     ):
         response = await client.post(
             "/api/upload/init",
@@ -180,8 +180,8 @@ async def test_init_upload_stores_and_signs_canonical_mime(
             new_callable=AsyncMock,
             return_value="https://s3.example.test/upload",
         ) as generate,
-        patch("app.routers.upload.presigned._create_upload_row", new_callable=AsyncMock),
-        patch("app.routers.upload.presigned._check_pending_cap", new_callable=AsyncMock),
+        patch("app.routers.upload.presigned.create_upload_row", new_callable=AsyncMock),
+        patch("app.routers.upload.presigned.check_pending_cap", new_callable=AsyncMock),
     ):
         response = await client.post(
             "/api/upload/init",
@@ -256,7 +256,7 @@ async def test_complete_upload_revalidates_mime(
             new_callable=AsyncMock,
             return_value=pdf_header,
         ),
-        patch("app.routers.upload.presigned._enqueue_processing", new_callable=AsyncMock),
+        patch("app.routers.upload.presigned.enqueue_processing", new_callable=AsyncMock),
     ):
         response = await client.post(
             "/api/upload/complete",
@@ -299,7 +299,7 @@ async def test_presigned_init_rejects_when_atomic_storage_reservation_is_full(
             new_callable=AsyncMock,
             return_value=0,
         ),
-        patch("app.routers.upload.presigned._check_pending_cap", new_callable=AsyncMock),
+        patch("app.routers.upload.presigned.check_pending_cap", new_callable=AsyncMock),
         patch(
             "app.routers.upload.presigned.generate_presigned_put", new_callable=AsyncMock
         ) as generate_put,
@@ -360,9 +360,9 @@ async def test_single_complete_keeps_intent_retryable_when_enqueue_fails(
             new_callable=AsyncMock,
             return_value=b"%PDF-1.7",
         ),
-        patch("app.routers.upload.presigned._reserve_storage_limit", new_callable=AsyncMock),
+        patch("app.routers.upload.presigned.reserve_storage_limit", new_callable=AsyncMock),
         patch(
-            "app.routers.upload.presigned._enqueue_processing",
+            "app.routers.upload.presigned.enqueue_processing",
             new_callable=AsyncMock,
             side_effect=OSError("queue unavailable"),
         ),
@@ -419,8 +419,8 @@ async def test_multipart_complete_checkpoint_makes_downstream_failure_retryable(
             new_callable=AsyncMock,
             return_value={"size": 8 * 1024 * 1024},
         ),
-        patch("app.routers.upload.presigned._reserve_storage_limit", new_callable=AsyncMock),
-        patch("app.routers.upload.presigned._enqueue_processing", new_callable=AsyncMock),
+        patch("app.routers.upload.presigned.reserve_storage_limit", new_callable=AsyncMock),
+        patch("app.routers.upload.presigned.enqueue_processing", new_callable=AsyncMock),
     ):
         with pytest.raises(OSError, match="range read failed"):
             await client.post(
@@ -493,9 +493,7 @@ async def test_multipart_complete_rejects_object_size_different_from_intent(
             new_callable=AsyncMock,
             return_value={"size": declared_size - 1},
         ),
-        patch(
-            "app.routers.upload.presigned._enqueue_processing", new_callable=AsyncMock
-        ) as enqueue,
+        patch("app.routers.upload.presigned.enqueue_processing", new_callable=AsyncMock) as enqueue,
     ):
         response = await client.post(
             "/api/upload/presigned-multipart/complete",
@@ -545,8 +543,8 @@ async def test_successful_single_complete_deletes_intent(
             new_callable=AsyncMock,
             return_value=b"%PDF-1.7",
         ),
-        patch("app.routers.upload.presigned._reserve_storage_limit", new_callable=AsyncMock),
-        patch("app.routers.upload.presigned._enqueue_processing", new_callable=AsyncMock),
+        patch("app.routers.upload.presigned.reserve_storage_limit", new_callable=AsyncMock),
+        patch("app.routers.upload.presigned.enqueue_processing", new_callable=AsyncMock),
     ):
         response = await client.post(
             "/api/upload/complete",

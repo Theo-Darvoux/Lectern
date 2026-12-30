@@ -374,7 +374,7 @@ async def test_concurrent_cancel_upload_ends_cas_ownership() -> None:
     with (
         patch("app.routers.upload.status.redis_lock", serialized_lock),
         patch(
-            "app.routers.upload.status._release_storage_reservation",
+            "app.routers.upload.status.release_storage_reservation",
             new_callable=AsyncMock,
         ),
         patch(

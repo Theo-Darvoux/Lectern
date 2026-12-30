@@ -12,31 +12,32 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.common.exceptions import BadRequestError
 from app.core.media.mimetypes import MimeRegistry, guess_mime_from_bytes
 from app.models.user import User
-from app.routers.materials import _decompress_gzip_text, get_material_text_content
+from app.routers.materials import get_material_text_content
+from app.services.material_text import decompress_gzip_text
 from tests.test_material_text_content import fake_stream_object
 
 
 def test_bounded_gzip_decoder_accepts_small_legacy_text() -> None:
     payload = b"small legacy text\n"
-    assert _decompress_gzip_text(gzip.compress(payload), max_output_bytes=1024) == payload
+    assert decompress_gzip_text(gzip.compress(payload), max_output_bytes=1024) == payload
 
 
 def test_bounded_gzip_decoder_rejects_high_expansion_payload() -> None:
     compressed = gzip.compress(b"A" * (256 * 1024), compresslevel=9)
     with pytest.raises(BadRequestError, match="exceeds"):
-        _decompress_gzip_text(compressed, max_output_bytes=64 * 1024)
+        decompress_gzip_text(compressed, max_output_bytes=64 * 1024)
 
 
 def test_bounded_gzip_decoder_detects_limit_crossing_on_later_read() -> None:
     compressed = gzip.compress(b"B" * (64 * 1024 + 1), compresslevel=9)
     with pytest.raises(BadRequestError, match="exceeds"):
-        _decompress_gzip_text(compressed, max_output_bytes=64 * 1024)
+        decompress_gzip_text(compressed, max_output_bytes=64 * 1024)
 
 
 def test_bounded_gzip_decoder_rejects_invalid_deflate_stream() -> None:
     malformed = b"\x1f\x8b\x08\x00\x00\x00\x00\x00\x00\xff\x07\x00"
     with pytest.raises(BadRequestError, match="Failed to decompress"):
-        _decompress_gzip_text(malformed, max_output_bytes=1024)
+        decompress_gzip_text(malformed, max_output_bytes=1024)
 
 
 def test_gzip_magic_is_authoritative_and_cannot_fall_back_to_text_extension() -> None:

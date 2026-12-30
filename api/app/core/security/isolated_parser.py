@@ -17,10 +17,8 @@ from app.core.security.file_security._concurrency import (
     image_guard,
     run_managed_subprocess,
 )
-from app.core.security.file_security.errors import UnreadableFileError
+from app.core.security.file_security.errors import EXIT_UNREADABLE_FILE, UnreadableFileError
 from app.core.security.processing_paths import make_processing_temp_dir, make_processing_temp_path
-
-_EXIT_UNREADABLE_FILE = 3
 
 
 def _child_error_detail(stderr: bytes) -> str:
@@ -132,7 +130,7 @@ async def sanitize_upload(
                 python_runtime=True,
                 check=False,
             )
-        if result.returncode == _EXIT_UNREADABLE_FILE:
+        if result.returncode == EXIT_UNREADABLE_FILE:
             raise UnreadableFileError(_child_error_detail(result.stderr))
         if result.returncode != 0:
             detail = _child_error_detail(result.stderr)

@@ -9,7 +9,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 import app.core.database.database as database
-import app.routers.materials as materials_router
+import app.services.material_text as material_text
 import app.services.pr.versions as pr_versions
 import app.workers.cleanup_uploads as cleanup_module
 from app.config import settings
@@ -165,13 +165,13 @@ class _NoSplitStr(str):
 
 
 def test_text_diff_preflight_skips_split_and_difflib_for_many_lines() -> None:
-    hostile = _NoSplitStr("x\n" * (materials_router._TEXT_DIFF_MAX_LINES + 1))
+    hostile = _NoSplitStr("x\n" * (material_text._TEXT_DIFF_MAX_LINES + 1))
     with patch.object(
-        materials_router.difflib,
+        material_text.difflib,
         "unified_diff",
         side_effect=AssertionError("difflib must not run"),
     ):
-        diff = materials_router._build_bounded_text_diff(
+        diff = material_text._build_bounded_text_diff(
             hostile,
             hostile,
             old_size_bytes=len(hostile.encode()),
@@ -179,18 +179,18 @@ def test_text_diff_preflight_skips_split_and_difflib_for_many_lines() -> None:
             fromfile="old.txt",
             tofile="new.txt",
         )
-    assert materials_router._TEXT_DIFF_OMITTED in diff
+    assert material_text._TEXT_DIFF_OMITTED in diff
 
 
 @pytest.mark.parametrize("separator", ["\r", "\x85", "\u2028", "\u2029"])
 def test_text_diff_preflight_handles_all_splitlines_separators(separator: str) -> None:
-    hostile = _NoSplitStr(f"x{separator}" * (materials_router._TEXT_DIFF_MAX_LINES + 1))
+    hostile = _NoSplitStr(f"x{separator}" * (material_text._TEXT_DIFF_MAX_LINES + 1))
     with patch.object(
-        materials_router.difflib,
+        material_text.difflib,
         "unified_diff",
         side_effect=AssertionError("difflib must not run"),
     ):
-        diff = materials_router._build_bounded_text_diff(
+        diff = material_text._build_bounded_text_diff(
             hostile,
             "small",
             old_size_bytes=len(hostile.encode()),
@@ -198,17 +198,17 @@ def test_text_diff_preflight_handles_all_splitlines_separators(separator: str) -
             fromfile="old.txt",
             tofile="new.txt",
         )
-    assert materials_router._TEXT_DIFF_OMITTED in diff
+    assert material_text._TEXT_DIFF_OMITTED in diff
 
 
 def test_text_diff_preflight_skips_difflib_for_large_bytes() -> None:
-    text = _NoSplitStr("x" * (materials_router._TEXT_DIFF_INPUT_MAX_BYTES + 1))
+    text = _NoSplitStr("x" * (material_text._TEXT_DIFF_INPUT_MAX_BYTES + 1))
     with patch.object(
-        materials_router.difflib,
+        material_text.difflib,
         "unified_diff",
         side_effect=AssertionError("difflib must not run"),
     ):
-        diff = materials_router._build_bounded_text_diff(
+        diff = material_text._build_bounded_text_diff(
             text,
             "small",
             old_size_bytes=len(text),
@@ -216,11 +216,11 @@ def test_text_diff_preflight_skips_difflib_for_large_bytes() -> None:
             fromfile="old.txt",
             tofile="new.txt",
         )
-    assert materials_router._TEXT_DIFF_OMITTED in diff
+    assert material_text._TEXT_DIFF_OMITTED in diff
 
 
 def test_text_diff_small_inputs_still_produce_unified_diff() -> None:
-    diff = materials_router._build_bounded_text_diff(
+    diff = material_text._build_bounded_text_diff(
         "old\n",
         "new\n",
         old_size_bytes=4,

@@ -14,7 +14,7 @@ from app.core.database.post_commit import PostCommitKey
 from app.core.events.coalesce import JobKind
 from app.models.directory import Directory
 from app.models.material import Material
-from app.services.directory import slugify
+from app.services.directory import get_directory_path, slugify
 
 # All directory-parent mutations take this transaction-level lock on PostgreSQL.
 # Row locks cannot prevent two independent directory rows from being moved below
@@ -23,7 +23,7 @@ from app.services.directory import slugify
 _DIRECTORY_TREE_LOCK_KEY = 0x57494B494E54
 
 
-async def _acquire_directory_tree_lock(db: AsyncSession) -> None:
+async def acquire_directory_tree_lock(db: AsyncSession) -> None:
     """Serialize directory hierarchy and live namespace mutation on PostgreSQL."""
     if db.get_bind().dialect.name == "postgresql":
         await db.execute(
@@ -32,7 +32,7 @@ async def _acquire_directory_tree_lock(db: AsyncSession) -> None:
         )
 
 
-async def _validate_directory_parent(
+async def validate_directory_parent(
     db: AsyncSession, target_id: uuid.UUID, new_parent_id: uuid.UUID | None
 ) -> None:
     """Require a present parent and preserve an acyclic directory hierarchy."""
@@ -65,7 +65,7 @@ def _slug_pattern(base: str) -> re.Pattern[str]:
     return re.compile(r"^" + re.escape(base) + r"(?:-\d+)?$")
 
 
-async def _unique_material_slug(
+async def unique_material_slug(
     db: AsyncSession,
     directory_id: uuid.UUID | None,
     title: str,
@@ -107,7 +107,7 @@ async def _unique_material_slug(
     return f"{base}-{uuid.uuid4().hex[:8]}"
 
 
-async def _assert_directory_slug_available(
+async def assert_directory_slug_available(
     db: AsyncSession,
     parent_id: uuid.UUID | None,
     slug: str,
@@ -120,7 +120,7 @@ async def _assert_directory_slug_available(
     transaction-level lock makes application create/move/restore schedules
     deterministic even when there is no existing row available to lock.
     """
-    await _acquire_directory_tree_lock(db)
+    await acquire_directory_tree_lock(db)
 
     stmt = select(Directory.id).where(Directory.slug == slug, Directory.deleted_at.is_(None))
     if parent_id is None:
@@ -136,11 +136,11 @@ async def _assert_directory_slug_available(
         )
 
 
-async def _assert_directory_restore_paths_available(
+async def assert_directory_restore_paths_available(
     db: AsyncSession, restore_rows: list[Directory]
 ) -> None:
     """Preflight an entire undelete subtree against the current live namespace."""
-    await _acquire_directory_tree_lock(db)
+    await acquire_directory_tree_lock(db)
 
     restoring_ids = {directory.id for directory in restore_rows}
     restoring_keys: set[tuple[uuid.UUID | None, str]] = set()
@@ -178,7 +178,7 @@ async def _assert_directory_restore_paths_available(
         )
 
 
-async def _unique_directory_slug(
+async def unique_directory_slug(
     db: AsyncSession,
     parent_id: uuid.UUID | None,
     name: str,
@@ -188,9 +188,9 @@ async def _unique_directory_slug(
 
     The transaction-level directory namespace lock closes the empty-result race
     that SELECT ... FOR UPDATE alone cannot serialize. Same prefix-collision fix
-    as _unique_material_slug.
+    as unique_material_slug.
     """
-    await _acquire_directory_tree_lock(db)
+    await acquire_directory_tree_lock(db)
 
     base = slugify(name) or "untitled"
     pattern = _slug_pattern(base)
@@ -220,7 +220,16 @@ async def _unique_directory_slug(
     return f"{base}-{uuid.uuid4().hex[:8]}"
 
 
-async def _enqueue_deindex_material_recursive(db: AsyncSession, material_id: uuid.UUID) -> None:
+def enqueue_index_once(db: AsyncSession, kind: JobKind, item_id: uuid.UUID) -> None:
+    """Add an index job unless its key is already queued."""
+    seen: set[tuple[str, str]] = db.info.setdefault(PostCommitKey.JOB_KEYS, set())
+    key = (str(kind), str(item_id))
+    if key not in seen:
+        seen.add(key)
+        db.info.setdefault(PostCommitKey.JOBS, []).append((kind, item_id))
+
+
+async def enqueue_deindex_material_recursive(db: AsyncSession, material_id: uuid.UUID) -> None:
     """Recursively find a material and all its attachments and enqueue de-indexing."""
     mat_cte = (
         select(Material.id)
@@ -240,7 +249,7 @@ async def _enqueue_deindex_material_recursive(db: AsyncSession, material_id: uui
         )
 
 
-async def _enqueue_reindex_directory_recursive(db: AsyncSession, directory_id: uuid.UUID) -> None:
+async def enqueue_reindex_directory_recursive(db: AsyncSession, directory_id: uuid.UUID) -> None:
     """Enqueue index_directory for a directory and all its descendants, plus their materials."""
     dir_cte = (
         select(Directory.id)
@@ -258,24 +267,15 @@ async def _enqueue_reindex_directory_recursive(db: AsyncSession, directory_id: u
         await db.scalars(select(Material.id).where(Material.directory_id.in_(all_dir_ids)))
     ).all()
 
-    seen: set[tuple[str, str]] = db.info.setdefault(PostCommitKey.JOB_KEYS, set())
-
     for did in all_dir_ids:
-        key = ("index_directory", str(did))
-        if key not in seen:
-            seen.add(key)
-            db.info.setdefault(PostCommitKey.JOBS, []).append((JobKind.INDEX_DIRECTORY, did))
+        enqueue_index_once(db, JobKind.INDEX_DIRECTORY, did)
 
     for mid in mat_ids:
-        key = ("index_material", str(mid))
-        if key not in seen:
-            seen.add(key)
-            db.info.setdefault(PostCommitKey.JOBS, []).append((JobKind.INDEX_MATERIAL, mid))
+        enqueue_index_once(db, JobKind.INDEX_MATERIAL, mid)
 
 
-async def _enqueue_deindex_directory_recursive(db: AsyncSession, directory_id: uuid.UUID) -> None:
+async def enqueue_deindex_directory_recursive(db: AsyncSession, directory_id: uuid.UUID) -> None:
     """Recursively find all subdirectories and materials (including attachments) to de-index them."""
-    # 1. Find all descendant directories (recursive subfolders)
     dir_cte = (
         select(Directory.id)
         .where(Directory.id == directory_id)
@@ -288,16 +288,14 @@ async def _enqueue_deindex_directory_recursive(db: AsyncSession, directory_id: u
 
     all_dir_ids = (await db.scalars(select(dir_cte.c.id))).all()
 
-    # 2. Find all materials directly in these directories
     mat_ids = (
         await db.scalars(select(Material.id).where(Material.directory_id.in_(all_dir_ids)))
     ).all()
 
-    # 3. For each material, perform recursive de-indexing (handles attachments in system dirs)
+    # Recursive de-indexing also handles attachments in system directories.
     for mid in mat_ids:
-        await _enqueue_deindex_material_recursive(db, mid)
+        await enqueue_deindex_material_recursive(db, mid)
 
-    # 4. Enqueue the directories themselves (dedup via set)
     seen_deindex: set[tuple[str, str, str]] = db.info.setdefault(PostCommitKey.DEINDEX_KEYS, set())
     for did in all_dir_ids:
         key = ("delete_indexed_item", "directories", str(did))
@@ -307,8 +305,6 @@ async def _enqueue_deindex_directory_recursive(db: AsyncSession, directory_id: u
 
 
 async def _material_browse_path(db: AsyncSession, material_id: uuid.UUID) -> str | None:
-    from app.services.directory import get_directory_path
-
     mat = await db.scalar(select(Material).where(Material.id == material_id))
     if not mat:
         return None
@@ -320,13 +316,11 @@ async def _material_browse_path(db: AsyncSession, material_id: uuid.UUID) -> str
 
 
 async def _directory_browse_path(db: AsyncSession, directory_id: uuid.UUID) -> str | None:
-    from app.services.directory import get_directory_path
-
     path_parts = await get_directory_path(db, directory_id)
     return "/".join(p["slug"] for p in path_parts) if path_parts else None
 
 
-async def _build_browse_path(db: AsyncSession, op_type: str, result_id: uuid.UUID) -> str | None:
+async def build_browse_path(db: AsyncSession, op_type: str, result_id: uuid.UUID) -> str | None:
     """Build the slug-based browse path for a result item."""
     if "directory" in op_type:
         return await _directory_browse_path(db, result_id)

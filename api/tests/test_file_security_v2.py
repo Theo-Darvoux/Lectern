@@ -12,7 +12,7 @@ import pytest
 from PIL import Image
 
 from app.core.security.file_security import check_pdf_safety
-from app.core.security.file_security._pdf import (
+from app.core.security.file_security.formats.pdf import (
     _PDF_DANGEROUS_ACTION_KEYS,
     _apply_pdf_security_strip,
     _walk_page_tree_for_actions,
@@ -239,7 +239,7 @@ class TestOfficeSanitization:
     def test_docx_content_types_preserves_unprefixed_namespace(self, tmp_path):
         import zipfile
 
-        from app.core.security.file_security._office import _zip_strip_file
+        from app.core.security.file_security.formats.office import _zip_strip_file
 
         docx_path = tmp_path / "test.docx"
         with zipfile.ZipFile(docx_path, "w", zipfile.ZIP_DEFLATED) as z:

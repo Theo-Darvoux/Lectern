@@ -6,7 +6,7 @@ from httpx import AsyncClient
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.common.upload_errors import UploadErrorCode
-from app.core.database.redis import RedisSemaphoreTimeoutError
+from app.core.database.redis_locks import RedisSemaphoreTimeoutError
 from app.routers.tus import tus_patch
 from tests.test_tus import _create_user
 
@@ -50,7 +50,7 @@ async def test_tus_checksum_missing_header(
     with (
         patch("app.routers.tus.upload_part", new_callable=AsyncMock) as m_upload,
         patch("app.routers.tus.complete_multipart_verified", new_callable=AsyncMock),
-        patch("app.routers.tus._enqueue_processing", new_callable=AsyncMock),
+        patch("app.routers.tus.enqueue_processing", new_callable=AsyncMock),
     ):
         m_upload.return_value = "etag-123"
         import uuid
@@ -80,7 +80,7 @@ async def test_tus_concurrency_limit_hit(
 
     with (
         patch(
-            "app.routers.tus._load_state",
+            "app.routers.tus.load_tus_session",
             new_callable=AsyncMock,
             return_value={
                 "user_id": str(user.id),

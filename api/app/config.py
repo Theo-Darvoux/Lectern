@@ -217,16 +217,6 @@ class Settings(BaseSettings):
     worker_fast_max_jobs: int = 4  # small files: I/O-bound, safe to over-subscribe
     worker_slow_max_jobs: int = 2  # large files: heavier compression, keep lower
 
-    # Video compression profile (controls ffmpeg resolution capping and CRF limits)
-    video_compression_profile: Literal[
-        "none", "light", "medium", "aggressive", "heavy", "extreme"
-    ] = "medium"
-
-    # PDF compression quality level (0-100).
-    # Can be set via PDF_QUALITY (int) or PDF_COMPRESSION_LEVEL (Ghostscript alias).
-    pdf_quality: int = 75
-    pdf_compression_level: str | None = None
-
     thumbnail_quality: int = Field(default=85, ge=0, le=100)
     thumbnail_size_px: int = Field(default=640, ge=64, le=2048)
 
@@ -234,25 +224,6 @@ class Settings(BaseSettings):
     allowed_extensions: str | None = None
     # Comma-separated allowed MIME types. Empty = allow all.
     allowed_mime_types: str | None = None
-
-    @model_validator(mode="after")
-    def _map_pdf_quality(self) -> "Settings":
-        if self.pdf_compression_level:
-            # Map Ghostscript levels to quality integers
-            mapping = {
-                "/screen": 50,
-                "/ebook": 70,
-                "/printer": 85,
-                "/prepress": 95,
-                "screen": 50,
-                "ebook": 70,
-                "printer": 85,
-                "prepress": 95,
-            }
-            val = self.pdf_compression_level.lower()
-            if val in mapping:
-                self.pdf_quality = mapping[val]
-        return self
 
     # Webhook signing secret (HMAC-SHA256).  Defaults to a derivative of secret_key.
     # Set explicitly to rotate independently of the JWT secret.

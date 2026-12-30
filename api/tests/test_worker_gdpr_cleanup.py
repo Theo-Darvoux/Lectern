@@ -113,12 +113,12 @@ async def test_gdpr_cleanup_handles_exactly_at_cutoff(db_session: AsyncSession) 
 
 async def test_hard_delete_user_removes_user_row(db_session: AsyncSession) -> None:
     """hard_delete_user must delete the user from the DB."""
-    from app.services.user import hard_delete_user
+    from app.services.account_data import hard_delete_user
 
     user = await _make_user(db_session)
     await db_session.flush()
 
-    with patch("app.services.user.delete_object", new_callable=AsyncMock):
+    with patch("app.core.storage.facade.delete_object", new_callable=AsyncMock):
         await hard_delete_user(db_session, user)
     await db_session.flush()
 
@@ -135,14 +135,14 @@ async def test_hard_delete_defers_owned_avatar_removal_until_database_commit(
 ) -> None:
     """A failed user deletion transaction must not destroy the user's avatar."""
     from app.core.database.post_commit import PostCommitKey
-    from app.services.user import hard_delete_user
+    from app.services.account_data import hard_delete_user
 
     user = await _make_user(db_session)
     user.avatar_url = f"avatars/{user.id}/profile.webp"
     db_session.info[PostCommitKey.JOBS] = []
     delete = AsyncMock()
 
-    with patch("app.services.user.delete_object", delete):
+    with patch("app.core.storage.facade.delete_object", delete):
         await hard_delete_user(db_session, user)
 
     delete.assert_not_awaited()

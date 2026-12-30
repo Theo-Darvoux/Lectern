@@ -75,6 +75,8 @@ Transfers survive interruptions:
 - Multipart sessions last 24 hours. `POST /api/upload/presigned-multipart/{id}/resume`
   returns the ETags of stored parts and fresh URLs for the missing ones, so a retry,
   pause, or page reload re-sends only what is missing.
+  Resume and completion answer `409` once the upload is cancelled, failed, malicious,
+  or applied; the client then starts a new session.
 - tus sessions last 24 hours and retry busy-server (`429`) responses.
 
 The queue is kept per browser tab. After a reload, files already stored continue
@@ -109,7 +111,7 @@ worker's security gate.
 | Any other type, size < 5 MiB | `upload-fast` |
 | Any other type, size ≥ 5 MiB | `upload-slow` |
 
-The fast and slow queues run on separate worker replicas with different resource limits, preventing a large video transcode from blocking a quick image upload.
+The fast and slow queues run on separate worker replicas with different resource limits, preventing a large video from blocking a quick image upload.
 
 The same rule routes the post-scan job of Phase 2, so thumbnails are rendered by the
 upload workers and not by the main worker.

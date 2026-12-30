@@ -23,8 +23,10 @@ from app.core.common.upload_errors import UploadErrorCode
 from app.core.common.upload_keys import UPLOAD_QUOTA_PREFIX
 from app.core.common.upload_limits import configured_allowed_extensions, configured_allowed_mimes
 from app.core.database.database import get_db
-from app.core.database.redis import RedisClient, get_redis, redis_lock
+from app.core.database.redis import RedisClient, get_redis
+from app.core.database.redis_locks import redis_lock
 from app.core.media.mimetypes import MimeRegistry, guess_mime_from_bytes
+from app.core.storage.capacity import release_storage_reservation, reserve_storage_limit
 from app.core.storage.facade import (
     abort_multipart_upload,
     create_multipart_upload,
@@ -42,21 +44,6 @@ from app.dependencies.auth import CurrentUser
 from app.dependencies.rate_limit import rate_limit_uploads
 from app.models.upload import Upload
 from app.models.user import MODERATOR_ROLES
-from app.routers.upload.cancellation import (
-    cancel_upload_lifecycle,
-    upload_cancel_key,
-    upload_lifecycle_lock_name,
-)
-from app.routers.upload.helpers import (
-    _MULTIPART_INTENT_TTL,
-    _UPLOAD_INTENT_PREFIX,
-    _UPLOAD_INTENT_TTL,
-    _check_pending_cap,
-    _create_upload_row,
-    _enqueue_processing,
-    _release_storage_reservation,
-    _reserve_storage_limit,
-)
 from app.routers.upload.validators import (
     _apply_mime_correction,
     _check_per_type_size,
@@ -71,6 +58,17 @@ from app.schemas.material import (
     UploadInitRequest,
     UploadPendingOut,
     UploadStatus,
+)
+from app.services.upload import (
+    MULTIPART_INTENT_TTL,
+    UPLOAD_INTENT_PREFIX,
+    UPLOAD_INTENT_TTL,
+    cancel_upload_lifecycle,
+    check_pending_cap,
+    create_upload_row,
+    enqueue_processing,
+    upload_cancel_key,
+    upload_lifecycle_lock_name,
 )
 
 logger = logging.getLogger(__name__)
@@ -104,28 +102,10 @@ async def _reserve_or_release_quota(
 ) -> None:
     """Reserve storage, giving back the pending-upload slot when storage is full."""
     try:
-        await _reserve_storage_limit(size, upload_id, redis, db)
+        await reserve_storage_limit(size, upload_id, redis, db)
     except Exception:
         await redis.zrem(f"{UPLOAD_QUOTA_PREFIX}{user_id}", quarantine_key)
         raise
-
-
-async def _presigned_upload_is_cancelled(
-    intent: dict[str, Any],
-    redis: RedisClient,
-    db: AsyncSession,
-) -> bool:
-    if intent.get("cancelled"):
-        return True
-    try:
-        if await redis.get(upload_cancel_key(str(intent["upload_id"]))):
-            return True
-    except Exception as exc:
-        raise ServiceUnavailableError(
-            "Upload cancellation state is temporarily unavailable. Retry the request."
-        ) from exc
-    status = await db.scalar(select(Upload.status).where(Upload.upload_id == intent["upload_id"]))
-    return status == "cancelled"
 
 
 async def _ensure_presigned_upload_active(
@@ -133,8 +113,25 @@ async def _ensure_presigned_upload_active(
     redis: RedisClient,
     db: AsyncSession,
 ) -> None:
-    if await _presigned_upload_is_cancelled(intent, redis, db):
+    """Raise ``ConflictError`` when the upload was cancelled or already has a final outcome."""
+    if intent.get("cancelled"):
         raise ConflictError("Upload was cancelled")
+    try:
+        cancel_requested = await redis.get(upload_cancel_key(str(intent["upload_id"])))
+    except Exception as exc:
+        raise ServiceUnavailableError(
+            "Upload cancellation state is temporarily unavailable. Retry the request."
+        ) from exc
+    if cancel_requested:
+        raise ConflictError("Upload was cancelled")
+
+    status = await db.scalar(select(Upload.status).where(Upload.upload_id == intent["upload_id"]))
+    if status == "cancelled":
+        raise ConflictError("Upload was cancelled")
+    if status in ("failed", "malicious"):
+        raise ConflictError("This upload already failed. Please restart the upload.")
+    if status == "applied":
+        raise ConflictError("This upload was already published.")
 
 
 def _validated_multipart_manifest(
@@ -191,8 +188,8 @@ async def _discard_multipart_intent(
             "The invalid multipart object could not be removed. Retry completion or abort."
         ) from exc
 
-    await redis.delete(f"{_UPLOAD_INTENT_PREFIX}{intent['upload_id']}")
-    await _release_storage_reservation(intent["upload_id"], redis)
+    await redis.delete(f"{UPLOAD_INTENT_PREFIX}{intent['upload_id']}")
+    await release_storage_reservation(intent["upload_id"], redis)
     await redis.zrem(
         f"{UPLOAD_QUOTA_PREFIX}{intent['user_id']}",
         intent["quarantine_key"],
@@ -239,7 +236,7 @@ async def init_upload(
     upload_id = str(uuid4())
     quarantine_key = f"quarantine/{user_id}/{upload_id}/{safe_name}"
 
-    await _check_pending_cap(
+    await check_pending_cap(
         user_id,
         redis,
         db,
@@ -251,7 +248,7 @@ async def init_upload(
         presigned_url = await generate_presigned_put(
             quarantine_key,
             content_type=resolved_mime,
-            ttl=_UPLOAD_INTENT_TTL,
+            ttl=UPLOAD_INTENT_TTL,
             content_length=data.size,
         )
 
@@ -265,9 +262,9 @@ async def init_upload(
                 "sha256": getattr(data, "sha256", None),
             }
         )
-        await redis.set(f"{_UPLOAD_INTENT_PREFIX}{upload_id}", intent, ex=_UPLOAD_INTENT_TTL)
+        await redis.set(f"{UPLOAD_INTENT_PREFIX}{upload_id}", intent, ex=UPLOAD_INTENT_TTL)
 
-        await _create_upload_row(
+        await create_upload_row(
             upload_id=upload_id,
             user_id=user_id,
             quarantine_key=quarantine_key,
@@ -277,7 +274,7 @@ async def init_upload(
             db=db,
         )
     except Exception:
-        await _release_storage_reservation(upload_id, redis)
+        await release_storage_reservation(upload_id, redis)
         await redis.zrem(f"{UPLOAD_QUOTA_PREFIX}{user_id}", quarantine_key)
         raise
 
@@ -285,7 +282,7 @@ async def init_upload(
         quarantine_key=quarantine_key,
         upload_id=upload_id,
         presigned_url=presigned_url,
-        expires_in=_UPLOAD_INTENT_TTL,
+        expires_in=UPLOAD_INTENT_TTL,
     )
 
 
@@ -302,7 +299,7 @@ async def complete_upload(
     """Confirm a presigned upload and enqueue background processing."""
     user_id = str(user.id)
 
-    intent_key = f"{_UPLOAD_INTENT_PREFIX}{data.upload_id}"
+    intent_key = f"{UPLOAD_INTENT_PREFIX}{data.upload_id}"
     async with redis_lock(redis, upload_lifecycle_lock_name(data.upload_id), timeout=5, expire=120):
         intent_raw = await redis.get(intent_key)
         if not intent_raw:
@@ -341,9 +338,9 @@ async def complete_upload(
             intent["mime_type"] = real_mime
 
         _check_per_type_size(intent["mime_type"], info["size"])
-        await _reserve_storage_limit(info["size"], data.upload_id, redis, db)
+        await reserve_storage_limit(info["size"], data.upload_id, redis, db)
         await redis.zadd(f"{UPLOAD_QUOTA_PREFIX}{user_id}", {data.quarantine_key: time.time()})
-        await _enqueue_processing(
+        await enqueue_processing(
             user_id,
             intent["upload_id"],
             data.quarantine_key,
@@ -398,7 +395,7 @@ async def presigned_multipart_init(
     upload_id = str(uuid4())
     quarantine_key = f"quarantine/{user_id}/{upload_id}/{safe_name}"
 
-    await _check_pending_cap(
+    await check_pending_cap(
         user_id,
         redis,
         db,
@@ -422,7 +419,7 @@ async def presigned_multipart_init(
                 quarantine_key,
                 s3_multipart_id,
                 i,
-                ttl=_MULTIPART_INTENT_TTL,
+                ttl=MULTIPART_INTENT_TTL,
                 content_length=expected_part_size,
             )
             parts.append(
@@ -446,9 +443,9 @@ async def presigned_multipart_init(
                 "num_parts": num_parts,
             }
         )
-        await redis.set(f"{_UPLOAD_INTENT_PREFIX}{upload_id}", intent, ex=_MULTIPART_INTENT_TTL)
+        await redis.set(f"{UPLOAD_INTENT_PREFIX}{upload_id}", intent, ex=MULTIPART_INTENT_TTL)
 
-        await _create_upload_row(
+        await create_upload_row(
             upload_id=upload_id,
             user_id=user_id,
             quarantine_key=quarantine_key,
@@ -467,7 +464,7 @@ async def presigned_multipart_init(
                     s3_multipart_id,
                     abort_exc,
                 )
-        await _release_storage_reservation(upload_id, redis)
+        await release_storage_reservation(upload_id, redis)
         await redis.zrem(f"{UPLOAD_QUOTA_PREFIX}{user_id}", quarantine_key)
         raise
 
@@ -476,7 +473,7 @@ async def presigned_multipart_init(
         upload_id=upload_id,
         s3_multipart_id=s3_multipart_id,
         parts=parts,
-        expires_in=_MULTIPART_INTENT_TTL,
+        expires_in=MULTIPART_INTENT_TTL,
     )
 
 
@@ -488,7 +485,7 @@ async def presigned_multipart_resume(
     db: Annotated[AsyncSession, Depends(get_db)],
 ) -> PresignedMultipartInitOut:
     """Return stored ETags and fresh part URLs so a client can continue an upload."""
-    intent_key = f"{_UPLOAD_INTENT_PREFIX}{upload_id}"
+    intent_key = f"{UPLOAD_INTENT_PREFIX}{upload_id}"
     async with redis_lock(redis, upload_lifecycle_lock_name(upload_id), timeout=5, expire=120):
         intent_raw = await redis.get(intent_key)
         if not intent_raw:
@@ -500,9 +497,6 @@ async def presigned_multipart_resume(
         if intent["user_id"] != str(user.id):
             raise ForbiddenError("You do not own this upload intent")
         await _ensure_presigned_upload_active(intent, redis, db)
-        status = await db.scalar(select(Upload.status).where(Upload.upload_id == upload_id))
-        if status in ("failed", "malicious"):
-            raise ConflictError("This upload already failed. Please restart the upload.")
 
         size = int(intent["size"])
         part_size = int(intent["part_size"])
@@ -543,20 +537,20 @@ async def presigned_multipart_resume(
                     intent["quarantine_key"],
                     intent["s3_multipart_id"],
                     number,
-                    ttl=_MULTIPART_INTENT_TTL,
+                    ttl=MULTIPART_INTENT_TTL,
                     content_length=expected_size,
                 ),
             )
             for number, expected_size in expected_sizes.items()
         ]
-        await redis.expire(intent_key, _MULTIPART_INTENT_TTL)
+        await redis.expire(intent_key, MULTIPART_INTENT_TTL)
 
     return PresignedMultipartInitOut(
         quarantine_key=intent["quarantine_key"],
         upload_id=upload_id,
         s3_multipart_id=intent["s3_multipart_id"],
         parts=parts,
-        expires_in=_MULTIPART_INTENT_TTL,
+        expires_in=MULTIPART_INTENT_TTL,
     )
 
 
@@ -569,7 +563,7 @@ async def presigned_multipart_complete(
 ) -> UploadPendingOut:
     """Finalise a presigned multipart upload under the cancellation lock."""
     user_id = str(user.id)
-    intent_key = f"{_UPLOAD_INTENT_PREFIX}{data.upload_id}"
+    intent_key = f"{UPLOAD_INTENT_PREFIX}{data.upload_id}"
 
     async with redis_lock(redis, upload_lifecycle_lock_name(data.upload_id), timeout=5, expire=120):
         intent_raw = await redis.get(intent_key)
@@ -613,7 +607,7 @@ async def presigned_multipart_complete(
             # Checkpoint the exact manifest before the non-atomic S3 operation.
             intent["part_manifest"] = part_manifest
             intent["finalizing"] = True
-            await redis.set(intent_key, json.dumps(intent), ex=_MULTIPART_INTENT_TTL)
+            await redis.set(intent_key, json.dumps(intent), ex=MULTIPART_INTENT_TTL)
 
             try:
                 await complete_multipart_verified(
@@ -642,7 +636,7 @@ async def presigned_multipart_complete(
             intent["multipart_completed"] = True
             intent["finalizing"] = False
             intent["actual_size"] = int(intent["size"])
-            await redis.set(intent_key, json.dumps(intent), ex=_MULTIPART_INTENT_TTL)
+            await redis.set(intent_key, json.dumps(intent), ex=MULTIPART_INTENT_TTL)
 
         from app.core.storage.facade import read_object_bytes
 
@@ -690,13 +684,13 @@ async def presigned_multipart_complete(
             raise
 
         await _ensure_presigned_upload_active(intent, redis, db)
-        await _reserve_storage_limit(actual_size, data.upload_id, redis, db)
+        await reserve_storage_limit(actual_size, data.upload_id, redis, db)
         await redis.zadd(
             f"{UPLOAD_QUOTA_PREFIX}{user_id}",
             {intent["quarantine_key"]: time.time()},
         )
         await _ensure_presigned_upload_active(intent, redis, db)
-        await _enqueue_processing(
+        await enqueue_processing(
             user_id=user_id,
             upload_id=intent["upload_id"],
             quarantine_key=intent["quarantine_key"],
@@ -708,7 +702,7 @@ async def presigned_multipart_complete(
 
         intent["actual_size"] = actual_size
         intent["enqueued"] = True
-        await redis.set(intent_key, json.dumps(intent), ex=_MULTIPART_INTENT_TTL)
+        await redis.set(intent_key, json.dumps(intent), ex=MULTIPART_INTENT_TTL)
 
     return UploadPendingOut(
         upload_id=data.upload_id,
@@ -728,7 +722,7 @@ async def presigned_multipart_abort(
 ) -> None:
     """Cancel multipart state and CAS ownership through one lifecycle operation."""
     user_id = str(user.id)
-    intent_key = f"{_UPLOAD_INTENT_PREFIX}{upload_id}"
+    intent_key = f"{UPLOAD_INTENT_PREFIX}{upload_id}"
 
     async with redis_lock(
         redis,
@@ -745,7 +739,7 @@ async def presigned_multipart_abort(
             raise ForbiddenError("You do not own this upload intent")
 
         intent["cancelled"] = True
-        await redis.set(intent_key, json.dumps(intent), ex=_MULTIPART_INTENT_TTL)
+        await redis.set(intent_key, json.dumps(intent), ex=MULTIPART_INTENT_TTL)
 
         await cancel_upload_lifecycle(
             upload_id=upload_id,
@@ -754,7 +748,7 @@ async def presigned_multipart_abort(
             db=db,
             reason="Aborted by user",
             delete_object_fn=delete_object,
-            release_reservation_fn=_release_storage_reservation,
+            release_reservation_fn=release_storage_reservation,
             cleanup_operations=(
                 lambda: abort_multipart_upload(
                     intent["quarantine_key"],

@@ -9,14 +9,9 @@ from unittest.mock import AsyncMock, patch
 import pytest
 
 from app.core.database.database import get_db
-from app.services.backup import (
-    _TABLE_INSERT_ORDER,
-    BACKUP_VERSION,
-    _dump_table_to_path,
-    _validate_backup_archive,
-    create_backup_zip,
-    restore_from_zip_path,
-)
+from app.services.backup import BACKUP_VERSION, create_backup_zip, restore_from_zip_path
+from app.services.backup.archive_validation import validate_backup_archive
+from app.services.backup.table_io import TABLE_INSERT_ORDER, dump_table_to_path
 
 
 def _write_backup(
@@ -31,7 +26,7 @@ def _write_backup(
     with zipfile.ZipFile(path, "w") as archive:
         archive.writestr("manifest.json", json.dumps(manifest))
         archive.writestr("s3_metadata.json", "{}")
-        for table in _TABLE_INSERT_ORDER:
+        for table in TABLE_INSERT_ORDER:
             archive.writestr(f"db/{table}.json", "[]")
         archive.writestr("s3/cas/object", payload)
 
@@ -46,7 +41,7 @@ def test_backup_preflight_rejects_an_object_that_fails_manifest_integrity(tmp_pa
     _write_backup(backup, expected_sha256="0" * 64)
 
     with pytest.raises(ValueError, match="failed its integrity check"):
-        _validate_backup_archive(backup)
+        validate_backup_archive(backup)
 
 
 @pytest.mark.asyncio
@@ -61,7 +56,7 @@ async def test_table_backup_writes_rows_before_consuming_the_next_row(tmp_path: 
     db = AsyncMock()
     db.stream.return_value = rows()
 
-    count, encoded_bytes = await _dump_table_to_path(db, "uploads", destination)
+    count, encoded_bytes = await dump_table_to_path(db, "uploads", destination)
 
     assert count == 2
     assert encoded_bytes == destination.stat().st_size
@@ -78,8 +73,8 @@ async def test_invalid_backup_is_rejected_before_destructive_restore_calls(tmp_p
     db = AsyncMock()
     delete = AsyncMock()
     with (
-        patch("app.services.backup.delete_object", delete),
-        patch("app.services.backup.upload_file", new_callable=AsyncMock),
+        patch("app.services.backup.restore.delete_object", delete),
+        patch("app.services.backup.restore.upload_file", new_callable=AsyncMock),
     ):
         with pytest.raises(ValueError, match="unexpected entries"):
             await restore_from_zip_path(db, backup)
@@ -102,12 +97,14 @@ async def test_backup_uses_collision_free_workspace_paths(tmp_path: Path) -> Non
 
     with (
         patch(
-            "app.services.backup._dump_table_to_path",
+            "app.services.backup.create.dump_table_to_path",
             side_effect=_empty_table_dump,
         ),
-        patch("app.services.backup.list_objects", side_effect=list_objects),
-        patch("app.services.backup.download_file_raw", side_effect=download),
-        patch("app.services.backup.get_object_headers", new_callable=AsyncMock, return_value={}),
+        patch("app.services.backup.create.list_objects", side_effect=list_objects),
+        patch("app.services.backup.create.download_file_raw", side_effect=download),
+        patch(
+            "app.services.backup.create.get_object_headers", new_callable=AsyncMock, return_value={}
+        ),
     ):
         manifest = await create_backup_zip(AsyncMock(), destination)
 
@@ -126,12 +123,12 @@ async def test_backup_fails_closed_when_an_object_cannot_be_captured(tmp_path: P
 
     with (
         patch(
-            "app.services.backup._dump_table_to_path",
+            "app.services.backup.create.dump_table_to_path",
             side_effect=_empty_table_dump,
         ),
-        patch("app.services.backup.list_objects", side_effect=list_objects),
+        patch("app.services.backup.create.list_objects", side_effect=list_objects),
         patch(
-            "app.services.backup.download_file_raw",
+            "app.services.backup.create.download_file_raw",
             new_callable=AsyncMock,
             side_effect=OSError("short read"),
         ),
@@ -170,12 +167,14 @@ async def test_backup_starts_only_one_bounded_download_batch(tmp_path: Path) -> 
 
     with (
         patch(
-            "app.services.backup._dump_table_to_path",
+            "app.services.backup.create.dump_table_to_path",
             side_effect=_empty_table_dump,
         ),
-        patch("app.services.backup.list_objects", side_effect=list_objects),
-        patch("app.services.backup.download_file_raw", side_effect=download),
-        patch("app.services.backup.get_object_headers", new_callable=AsyncMock, return_value={}),
+        patch("app.services.backup.create.list_objects", side_effect=list_objects),
+        patch("app.services.backup.create.download_file_raw", side_effect=download),
+        patch(
+            "app.services.backup.create.get_object_headers", new_callable=AsyncMock, return_value={}
+        ),
     ):
         backup_task = asyncio.create_task(create_backup_zip(AsyncMock(), destination))
         await asyncio.wait_for(first_batch_started.wait(), timeout=2)
@@ -201,13 +200,13 @@ async def test_backup_rejects_unbounded_object_cardinality_before_download(
 
     download = AsyncMock()
     with (
-        patch("app.services.backup._BACKUP_MAX_OBJECTS", 1),
+        patch("app.services.backup.create.BACKUP_MAX_OBJECTS", 1),
         patch(
-            "app.services.backup._dump_table_to_path",
+            "app.services.backup.create.dump_table_to_path",
             side_effect=_empty_table_dump,
         ),
-        patch("app.services.backup.list_objects", side_effect=list_objects),
-        patch("app.services.backup.download_file_raw", download),
+        patch("app.services.backup.create.list_objects", side_effect=list_objects),
+        patch("app.services.backup.create.download_file_raw", download),
     ):
         with pytest.raises(RuntimeError, match="object-count limit"):
             await create_backup_zip(AsyncMock(), destination)
@@ -227,11 +226,11 @@ async def test_restore_upload_failure_restores_the_storage_snapshot(tmp_path: Pa
     copy = AsyncMock()
     delete = AsyncMock()
     with (
-        patch("app.services.backup.list_objects", side_effect=existing_objects),
-        patch("app.services.backup.copy_object", copy),
-        patch("app.services.backup.delete_object", delete),
+        patch("app.services.backup.restore.list_objects", side_effect=existing_objects),
+        patch("app.services.backup.restore.copy_object", copy),
+        patch("app.services.backup.restore.delete_object", delete),
         patch(
-            "app.services.backup.upload_file",
+            "app.services.backup.restore.upload_file",
             new_callable=AsyncMock,
             side_effect=OSError("storage unavailable"),
         ),
@@ -257,11 +256,11 @@ async def test_restore_cancellation_waits_for_storage_compensation(tmp_path: Pat
     copy = AsyncMock()
     delete = AsyncMock()
     with (
-        patch("app.services.backup.list_objects", side_effect=existing_objects),
-        patch("app.services.backup.copy_object", copy),
-        patch("app.services.backup.delete_object", delete),
+        patch("app.services.backup.restore.list_objects", side_effect=existing_objects),
+        patch("app.services.backup.restore.copy_object", copy),
+        patch("app.services.backup.restore.delete_object", delete),
         patch(
-            "app.services.backup.upload_file",
+            "app.services.backup.restore.upload_file",
             new_callable=AsyncMock,
             side_effect=asyncio.CancelledError,
         ),
@@ -296,10 +295,10 @@ async def test_restore_preserves_recovery_journal_when_commit_outcome_is_unknown
 
     with (
         patch("app.core.database.database.async_session_factory", return_value=session_cm),
-        patch("app.services.backup.list_objects", side_effect=existing_objects),
-        patch("app.services.backup.copy_object", copy),
-        patch("app.services.backup.delete_object", delete),
-        patch("app.services.backup.upload_file", new_callable=AsyncMock),
+        patch("app.services.backup.restore.list_objects", side_effect=existing_objects),
+        patch("app.services.backup.restore.copy_object", copy),
+        patch("app.services.backup.restore.delete_object", delete),
+        patch("app.services.backup.restore.upload_file", new_callable=AsyncMock),
     ):
         dependency = get_db()
         session = await dependency.__anext__()

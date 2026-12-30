@@ -26,13 +26,9 @@ import pytest
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.installation import InstallationState
-from app.services.backup import (
-    _RESTORE_MULTIPART_THRESHOLD,
-    _TABLE_INSERT_ORDER,
-    BACKUP_PREFIXES,
-    BACKUP_VERSION,
-    restore_from_zip_path,
-)
+from app.services.backup import BACKUP_PREFIXES, BACKUP_VERSION, restore_from_zip_path
+from app.services.backup.restore import _RESTORE_MULTIPART_THRESHOLD
+from app.services.backup.table_io import TABLE_INSERT_ORDER
 
 # ── helpers ───────────────────────────────────────────────────────────────────
 
@@ -58,7 +54,7 @@ def _make_zip(
     manifest = {
         "version": version,
         "created_at": "2026-06-05T00:00:00+00:00",
-        "tables": _TABLE_INSERT_ORDER,
+        "tables": TABLE_INSERT_ORDER,
         "s3_prefixes": list(BACKUP_PREFIXES),
         "s3_object_count": len(s3_entries_dict),
         "s3_objects": s3_objects,
@@ -69,7 +65,7 @@ def _make_zip(
         zf.writestr("manifest.json", json.dumps(manifest))
         if include_metadata_sidecar and s3_metadata is not None:
             zf.writestr("s3_metadata.json", json.dumps(s3_metadata))
-        for tbl in _TABLE_INSERT_ORDER:
+        for tbl in TABLE_INSERT_ORDER:
             if tbl not in (omit_tables or set()):
                 zf.writestr(f"db/{tbl}.json", "[]")
         for key, data in s3_entries_dict.items():
@@ -95,9 +91,9 @@ async def test_legacy_backup_restore_consumes_http_bootstrap(
     )
 
     with (
-        patch("app.services.backup.list_objects", side_effect=lambda p: _empty_gen()),
-        patch("app.services.backup.delete_object", new_callable=AsyncMock),
-        patch("app.services.backup.upload_file", new_callable=AsyncMock),
+        patch("app.services.backup.restore.list_objects", side_effect=lambda p: _empty_gen()),
+        patch("app.services.backup.restore.delete_object", new_callable=AsyncMock),
+        patch("app.services.backup.restore.upload_file", new_callable=AsyncMock),
     ):
         await restore_from_zip_path(db_session, zip_path)
 
@@ -127,9 +123,9 @@ async def test_restore_applies_content_type_from_sidecar(
     )
     upload_mock = AsyncMock()
     with (
-        patch("app.services.backup.list_objects", side_effect=lambda p: _empty_gen()),
-        patch("app.services.backup.delete_object", new_callable=AsyncMock),
-        patch("app.services.backup.upload_file", upload_mock),
+        patch("app.services.backup.restore.list_objects", side_effect=lambda p: _empty_gen()),
+        patch("app.services.backup.restore.delete_object", new_callable=AsyncMock),
+        patch("app.services.backup.restore.upload_file", upload_mock),
     ):
         await restore_from_zip_path(db_session, zip_path)
 
@@ -157,9 +153,9 @@ async def test_restore_applies_content_encoding_from_sidecar(
     )
     upload_mock = AsyncMock()
     with (
-        patch("app.services.backup.list_objects", side_effect=lambda p: _empty_gen()),
-        patch("app.services.backup.delete_object", new_callable=AsyncMock),
-        patch("app.services.backup.upload_file", upload_mock),
+        patch("app.services.backup.restore.list_objects", side_effect=lambda p: _empty_gen()),
+        patch("app.services.backup.restore.delete_object", new_callable=AsyncMock),
+        patch("app.services.backup.restore.upload_file", upload_mock),
     ):
         await restore_from_zip_path(db_session, zip_path)
 
@@ -184,9 +180,9 @@ async def test_restore_applies_content_disposition_from_sidecar(
     )
     upload_mock = AsyncMock()
     with (
-        patch("app.services.backup.list_objects", side_effect=lambda p: _empty_gen()),
-        patch("app.services.backup.delete_object", new_callable=AsyncMock),
-        patch("app.services.backup.upload_file", upload_mock),
+        patch("app.services.backup.restore.list_objects", side_effect=lambda p: _empty_gen()),
+        patch("app.services.backup.restore.delete_object", new_callable=AsyncMock),
+        patch("app.services.backup.restore.upload_file", upload_mock),
     ):
         await restore_from_zip_path(db_session, zip_path)
 
@@ -205,9 +201,9 @@ async def test_restore_missing_key_in_sidecar_uses_defaults(
     )
     upload_mock = AsyncMock()
     with (
-        patch("app.services.backup.list_objects", side_effect=lambda p: _empty_gen()),
-        patch("app.services.backup.delete_object", new_callable=AsyncMock),
-        patch("app.services.backup.upload_file", upload_mock),
+        patch("app.services.backup.restore.list_objects", side_effect=lambda p: _empty_gen()),
+        patch("app.services.backup.restore.delete_object", new_callable=AsyncMock),
+        patch("app.services.backup.restore.upload_file", upload_mock),
     ):
         await restore_from_zip_path(db_session, zip_path)
 
@@ -224,9 +220,9 @@ async def test_restore_v1_backup_accepted(db_session: AsyncSession, tmp_path: Pa
     """v1.0 backups must be accepted (no ValueError)."""
     zip_path = _make_zip(tmp_path, version="1.0", include_metadata_sidecar=False)
     with (
-        patch("app.services.backup.list_objects", side_effect=lambda p: _empty_gen()),
-        patch("app.services.backup.delete_object", new_callable=AsyncMock),
-        patch("app.services.backup.upload_file", new_callable=AsyncMock),
+        patch("app.services.backup.restore.list_objects", side_effect=lambda p: _empty_gen()),
+        patch("app.services.backup.restore.delete_object", new_callable=AsyncMock),
+        patch("app.services.backup.restore.upload_file", new_callable=AsyncMock),
     ):
         result = await restore_from_zip_path(db_session, zip_path)
 
@@ -238,10 +234,10 @@ async def test_restore_v1_backup_logs_warning(db_session: AsyncSession, tmp_path
     """v1.0 restore must emit a warning about missing metadata."""
     zip_path = _make_zip(tmp_path, version="1.0", include_metadata_sidecar=False)
     with (
-        patch("app.services.backup.list_objects", side_effect=lambda p: _empty_gen()),
-        patch("app.services.backup.delete_object", new_callable=AsyncMock),
-        patch("app.services.backup.upload_file", new_callable=AsyncMock),
-        patch("app.services.backup.logger") as mock_log,
+        patch("app.services.backup.restore.list_objects", side_effect=lambda p: _empty_gen()),
+        patch("app.services.backup.restore.delete_object", new_callable=AsyncMock),
+        patch("app.services.backup.restore.upload_file", new_callable=AsyncMock),
+        patch("app.services.backup.restore.logger") as mock_log,
     ):
         await restore_from_zip_path(db_session, zip_path)
 
@@ -263,9 +259,9 @@ async def test_restore_v1_backup_uses_safe_defaults(
     )
     upload_mock = AsyncMock()
     with (
-        patch("app.services.backup.list_objects", side_effect=lambda p: _empty_gen()),
-        patch("app.services.backup.delete_object", new_callable=AsyncMock),
-        patch("app.services.backup.upload_file", upload_mock),
+        patch("app.services.backup.restore.list_objects", side_effect=lambda p: _empty_gen()),
+        patch("app.services.backup.restore.delete_object", new_callable=AsyncMock),
+        patch("app.services.backup.restore.upload_file", upload_mock),
     ):
         await restore_from_zip_path(db_session, zip_path)
 
@@ -280,9 +276,9 @@ async def test_restore_v99_rejected(db_session: AsyncSession, tmp_path: Path) ->
     zip_path = _make_zip(tmp_path, version="99.0")
     with pytest.raises(ValueError, match="Incompatible"):
         with (
-            patch("app.services.backup.list_objects", side_effect=lambda p: _empty_gen()),
-            patch("app.services.backup.delete_object", new_callable=AsyncMock),
-            patch("app.services.backup.upload_file", new_callable=AsyncMock),
+            patch("app.services.backup.restore.list_objects", side_effect=lambda p: _empty_gen()),
+            patch("app.services.backup.restore.delete_object", new_callable=AsyncMock),
+            patch("app.services.backup.restore.upload_file", new_callable=AsyncMock),
         ):
             await restore_from_zip_path(db_session, zip_path)
 
@@ -309,10 +305,10 @@ async def test_large_object_uses_multipart(db_session: AsyncSession, tmp_path: P
     upload_mock = AsyncMock()
     multipart_mock = AsyncMock()
     with (
-        patch("app.services.backup.list_objects", side_effect=lambda p: _empty_gen()),
-        patch("app.services.backup.delete_object", new_callable=AsyncMock),
-        patch("app.services.backup.upload_file", upload_mock),
-        patch("app.services.backup.upload_file_multipart", multipart_mock),
+        patch("app.services.backup.restore.list_objects", side_effect=lambda p: _empty_gen()),
+        patch("app.services.backup.restore.delete_object", new_callable=AsyncMock),
+        patch("app.services.backup.restore.upload_file", upload_mock),
+        patch("app.services.backup.restore.upload_file_multipart", multipart_mock),
     ):
         await restore_from_zip_path(db_session, zip_path)
 
@@ -339,10 +335,10 @@ async def test_small_object_uses_single_put(db_session: AsyncSession, tmp_path: 
     upload_mock = AsyncMock()
     multipart_mock = AsyncMock()
     with (
-        patch("app.services.backup.list_objects", side_effect=lambda p: _empty_gen()),
-        patch("app.services.backup.delete_object", new_callable=AsyncMock),
-        patch("app.services.backup.upload_file", upload_mock),
-        patch("app.services.backup.upload_file_multipart", multipart_mock),
+        patch("app.services.backup.restore.list_objects", side_effect=lambda p: _empty_gen()),
+        patch("app.services.backup.restore.delete_object", new_callable=AsyncMock),
+        patch("app.services.backup.restore.upload_file", upload_mock),
+        patch("app.services.backup.restore.upload_file_multipart", multipart_mock),
     ):
         await restore_from_zip_path(db_session, zip_path)
 
@@ -370,10 +366,10 @@ async def test_multipart_receives_correct_metadata(
     )
     multipart_mock = AsyncMock()
     with (
-        patch("app.services.backup.list_objects", side_effect=lambda p: _empty_gen()),
-        patch("app.services.backup.delete_object", new_callable=AsyncMock),
-        patch("app.services.backup.upload_file", new_callable=AsyncMock),
-        patch("app.services.backup.upload_file_multipart", multipart_mock),
+        patch("app.services.backup.restore.list_objects", side_effect=lambda p: _empty_gen()),
+        patch("app.services.backup.restore.delete_object", new_callable=AsyncMock),
+        patch("app.services.backup.restore.upload_file", new_callable=AsyncMock),
+        patch("app.services.backup.restore.upload_file_multipart", multipart_mock),
     ):
         await restore_from_zip_path(db_session, zip_path)
 
@@ -397,10 +393,10 @@ async def test_branding_objects_wiped_on_restore(db_session: AsyncSession, tmp_p
             yield {"Key": "branding/old_logo.png"}
 
     with (
-        patch("app.services.backup.list_objects", side_effect=_fake_list),
-        patch("app.services.backup.copy_object", copy_mock),
-        patch("app.services.backup.delete_object", delete_mock),
-        patch("app.services.backup.upload_file", new_callable=AsyncMock),
+        patch("app.services.backup.restore.list_objects", side_effect=_fake_list),
+        patch("app.services.backup.restore.copy_object", copy_mock),
+        patch("app.services.backup.restore.delete_object", delete_mock),
+        patch("app.services.backup.restore.upload_file", new_callable=AsyncMock),
     ):
         await restore_from_zip_path(db_session, zip_path)
 
@@ -427,9 +423,9 @@ async def test_branding_object_reuploaded_on_restore(
     )
     upload_mock = AsyncMock()
     with (
-        patch("app.services.backup.list_objects", side_effect=lambda p: _empty_gen()),
-        patch("app.services.backup.delete_object", new_callable=AsyncMock),
-        patch("app.services.backup.upload_file", upload_mock),
+        patch("app.services.backup.restore.list_objects", side_effect=lambda p: _empty_gen()),
+        patch("app.services.backup.restore.delete_object", new_callable=AsyncMock),
+        patch("app.services.backup.restore.upload_file", upload_mock),
     ):
         await restore_from_zip_path(db_session, zip_path)
 
@@ -458,9 +454,9 @@ async def test_truncate_failure_aborts_restore(db_session: AsyncSession, tmp_pat
     db_session.execute = _patched_execute  # type: ignore[method-assign]
     try:
         with (
-            patch("app.services.backup.list_objects", side_effect=lambda p: _empty_gen()),
-            patch("app.services.backup.delete_object", new_callable=AsyncMock),
-            patch("app.services.backup.upload_file", new_callable=AsyncMock),
+            patch("app.services.backup.restore.list_objects", side_effect=lambda p: _empty_gen()),
+            patch("app.services.backup.restore.delete_object", new_callable=AsyncMock),
+            patch("app.services.backup.restore.upload_file", new_callable=AsyncMock),
         ):
             with pytest.raises(Exception, match="table missing"):
                 await restore_from_zip_path(db_session, zip_path)
@@ -499,9 +495,9 @@ async def test_gzip_bytes_restored_without_decompression(
     )
     upload_mock = AsyncMock()
     with (
-        patch("app.services.backup.list_objects", side_effect=lambda p: _empty_gen()),
-        patch("app.services.backup.delete_object", new_callable=AsyncMock),
-        patch("app.services.backup.upload_file", upload_mock),
+        patch("app.services.backup.restore.list_objects", side_effect=lambda p: _empty_gen()),
+        patch("app.services.backup.restore.delete_object", new_callable=AsyncMock),
+        patch("app.services.backup.restore.upload_file", upload_mock),
     ):
         await restore_from_zip_path(db_session, zip_path)
 

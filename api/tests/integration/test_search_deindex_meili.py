@@ -38,7 +38,7 @@ async def test_real_meili_delete_waits_until_document_is_absent() -> None:
             raise_for_status=True,
         )
 
-        with patch("app.workers.index_content.meili_admin_client", client):
+        with patch("app.core.search.meilisearch.meili_admin_client", client):
             await delete_indexed_item({}, "materials", document_id)
 
         result = await index.search(marker)
@@ -57,7 +57,7 @@ async def test_real_meili_delete_waits_until_document_is_absent() -> None:
 
 @pytest.mark.asyncio
 async def test_real_meili_pagination_horizon_matches_authoritative_scan() -> None:
-    from app.core.events.meilisearch import (
+    from app.core.search.meilisearch import (
         SEARCH_MAX_TOTAL_HITS,
         _apply_pagination_if_changed,
     )
@@ -75,7 +75,7 @@ async def test_real_meili_pagination_horizon_matches_authoritative_scan() -> Non
             raise_for_status=True,
         )
 
-        with patch("app.core.events.meilisearch.meili_admin_client", client):
+        with patch("app.core.search.meilisearch.meili_admin_client", client):
             await _apply_pagination_if_changed("materials")
 
         pagination = await index.get_pagination()
@@ -104,7 +104,7 @@ async def test_real_meili_normal_update_waits_until_new_fields_are_searchable() 
     new_marker = f"normal-update-new-{uuid.uuid4().hex}"
 
     try:
-        with patch("app.workers.index_content.meili_admin_client", client):
+        with patch("app.core.search.meilisearch.meili_admin_client", client):
             await _submit_index_documents("materials", [{"id": document_id, "title": old_marker}])
             await _submit_index_documents("materials", [{"id": document_id, "title": new_marker}])
 

@@ -13,11 +13,11 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.common.upload_queues import processing_queue_name
 from app.models.upload import Upload
-from app.routers.upload.helpers import (
-    _MULTIPART_INTENT_TTL,
-    _UPLOAD_INTENT_PREFIX,
-)
 from app.schemas.material import UploadStatus
+from app.services.upload import (
+    MULTIPART_INTENT_TTL,
+    UPLOAD_INTENT_PREFIX,
+)
 from app.workers.upload.context import WorkerContext
 from app.workers.upload.exceptions import UploadError
 from app.workers.upload.pipeline import UploadPipeline
@@ -270,7 +270,7 @@ async def test_bazaar_lookup_is_skipped_without_an_api_key() -> None:
 
 async def _store_intent(fake_redis: Any, user_id: str, upload_id: str, **extra: Any) -> None:
     await fake_redis.set(
-        f"{_UPLOAD_INTENT_PREFIX}{upload_id}",
+        f"{UPLOAD_INTENT_PREFIX}{upload_id}",
         json.dumps(
             {
                 "user_id": user_id,
@@ -285,7 +285,7 @@ async def _store_intent(fake_redis: Any, user_id: str, upload_id: str, **extra: 
                 **extra,
             }
         ),
-        ex=_MULTIPART_INTENT_TTL,
+        ex=MULTIPART_INTENT_TTL,
     )
 
 
@@ -357,10 +357,14 @@ async def test_resume_replays_checkpointed_manifest(
 
 
 @pytest.mark.asyncio
-async def test_resume_rejects_failed_upload(
+@pytest.mark.parametrize("status", ["cancelled", "failed", "malicious", "applied"])
+@pytest.mark.parametrize("action", ["resume", "multipart_complete", "single_complete"])
+async def test_presigned_upload_with_a_final_status_is_refused(
     client: AsyncClient,
     db_session: AsyncSession,
     fake_redis_setup: Any,
+    action: str,
+    status: str,
 ) -> None:
     user = await _create_user(db_session)
     upload_id = str(uuid.uuid4())
@@ -372,18 +376,33 @@ async def test_resume_rejects_failed_upload(
             filename="large.pdf",
             mime_type="application/pdf",
             size_bytes=2 * _PART + 1024,
-            status="failed",
+            status=status,
         )
     )
     await db_session.commit()
     await _store_intent(fake_redis_setup, str(user.id), upload_id)
 
-    response = await client.post(
-        f"/api/upload/presigned-multipart/{upload_id}/resume",
-        headers=_auth_headers(user),
-    )
+    quarantine_key = f"quarantine/{user.id}/{upload_id}/large.pdf"
+    parts = [{"PartNumber": n, "ETag": f'"{n}"'} for n in (1, 2, 3)]
+    url, body = {
+        "resume": (f"/api/upload/presigned-multipart/{upload_id}/resume", None),
+        "multipart_complete": (
+            "/api/upload/presigned-multipart/complete",
+            {"upload_id": upload_id, "parts": parts},
+        ),
+        "single_complete": (
+            "/api/upload/complete",
+            {"upload_id": upload_id, "quarantine_key": quarantine_key},
+        ),
+    }[action]
+
+    with patch(
+        "app.routers.upload.presigned.enqueue_processing", new_callable=AsyncMock
+    ) as enqueue:
+        response = await client.post(url, json=body, headers=_auth_headers(user))
 
     assert response.status_code == 409
+    enqueue.assert_not_awaited()
 
 
 @pytest.mark.asyncio

@@ -184,8 +184,8 @@ async def test_index_materials_batch_single_add_documents_call(db_session: Async
 
     try:
         with (
-            patch("app.workers.index_content.meili_admin_client") as mock_admin,
-            patch("app.workers.index_content._wait_for_meili_task", new_callable=AsyncMock),
+            patch("app.core.search.meilisearch.meili_admin_client") as mock_admin,
+            patch("app.core.search.meilisearch._wait_for_task", new_callable=AsyncMock),
         ):
             mock_admin.index = MagicMock(return_value=mock_index)
             from app.workers.index_content import index_materials_batch
@@ -222,8 +222,8 @@ async def test_index_materials_batch_ancestor_path_correct(db_session: AsyncSess
 
     try:
         with (
-            patch("app.workers.index_content.meili_admin_client") as mock_admin,
-            patch("app.workers.index_content._wait_for_meili_task", new_callable=AsyncMock),
+            patch("app.core.search.meilisearch.meili_admin_client") as mock_admin,
+            patch("app.core.search.meilisearch._wait_for_task", new_callable=AsyncMock),
         ):
             mock_idx = AsyncMock()
             mock_idx.add_documents = AsyncMock(side_effect=lambda docs: captured_docs.extend(docs))
@@ -243,7 +243,7 @@ async def test_index_materials_batch_ancestor_path_correct(db_session: AsyncSess
 @pytest.mark.asyncio
 async def test_index_materials_batch_empty_list(db_session: AsyncSession):
     """Empty list → no DB query, no Meili call."""
-    with patch("app.workers.index_content.meili_admin_client") as mock_admin:
+    with patch("app.core.search.meilisearch.meili_admin_client") as mock_admin:
         from app.workers.index_content import index_materials_batch
 
         await index_materials_batch({}, [])
@@ -277,8 +277,8 @@ async def test_index_directories_batch_single_add_documents_call(db_session: Asy
 
     try:
         with (
-            patch("app.workers.index_content.meili_admin_client") as mock_admin,
-            patch("app.workers.index_content._wait_for_meili_task", new_callable=AsyncMock),
+            patch("app.core.search.meilisearch.meili_admin_client") as mock_admin,
+            patch("app.core.search.meilisearch._wait_for_task", new_callable=AsyncMock),
         ):
             mock_admin.index = MagicMock(return_value=mock_idx)
             from app.workers.index_content import index_directories_batch
@@ -311,8 +311,8 @@ async def test_index_directories_batch_ancestor_path_uses_parent(db_session: Asy
 
     try:
         with (
-            patch("app.workers.index_content.meili_admin_client") as mock_admin,
-            patch("app.workers.index_content._wait_for_meili_task", new_callable=AsyncMock),
+            patch("app.core.search.meilisearch.meili_admin_client") as mock_admin,
+            patch("app.core.search.meilisearch._wait_for_task", new_callable=AsyncMock),
         ):
             mock_idx = AsyncMock()
             mock_idx.add_documents = AsyncMock(side_effect=lambda docs: captured.extend(docs))
@@ -348,8 +348,8 @@ async def test_index_directories_batch_root_has_empty_ancestor_path(db_session: 
 
     try:
         with (
-            patch("app.workers.index_content.meili_admin_client") as mock_admin,
-            patch("app.workers.index_content._wait_for_meili_task", new_callable=AsyncMock),
+            patch("app.core.search.meilisearch.meili_admin_client") as mock_admin,
+            patch("app.core.search.meilisearch._wait_for_task", new_callable=AsyncMock),
         ):
             mock_idx = AsyncMock()
             mock_idx.add_documents = AsyncMock(side_effect=lambda docs: captured.extend(docs))
@@ -366,7 +366,7 @@ async def test_index_directories_batch_root_has_empty_ancestor_path(db_session: 
 
 @pytest.mark.asyncio
 async def test_index_directories_batch_empty_list():
-    with patch("app.workers.index_content.meili_admin_client") as mock_admin:
+    with patch("app.core.search.meilisearch.meili_admin_client") as mock_admin:
         from app.workers.index_content import index_directories_batch
 
         await index_directories_batch({}, [])
@@ -379,7 +379,7 @@ async def test_delete_indexed_item_propagates_failure_for_worker_retry() -> None
 
     index = MagicMock()
     index.delete_document = AsyncMock(side_effect=OSError("search unavailable"))
-    with patch("app.workers.index_content.meili_admin_client.index", return_value=index):
+    with patch("app.core.search.meilisearch.meili_admin_client.index", return_value=index):
         with pytest.raises(OSError, match="search unavailable"):
             await delete_indexed_item({}, "materials", "material-id")
 

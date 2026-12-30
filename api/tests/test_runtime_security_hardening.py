@@ -8,9 +8,9 @@ from pathlib import Path
 import pytest
 from PIL import Image
 
-from app.core.security.file_security._jpeg import strip_jpeg_metadata
-from app.core.security.file_security._svg import SvgSecurityError, check_svg_safety
 from app.core.security.file_security.errors import SanitizationError
+from app.core.security.file_security.formats.jpeg import strip_jpeg_metadata
+from app.core.security.file_security.formats.svg import SvgSecurityError, check_svg_safety
 
 
 def _jpeg_metadata_segment(payload: bytes) -> bytes:
@@ -77,32 +77,9 @@ def test_svg_rejects_css_escaped_active_content(payload: bytes) -> None:
         check_svg_safety(payload)
 
 
-@pytest.mark.asyncio
-async def test_pdf_compression_preserves_sanitization_error(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    pytest.importorskip("pikepdf")
-    from app.core.security.file_security import _pdf
-
-    source = tmp_path / "source.pdf"
-    source.write_bytes(b"%PDF-1.4\n")
-
-    async def no_ghostscript(path: Path, _quality: int) -> Path:
-        return path
-
-    def reject_image(*_args: object, **_kwargs: object) -> bool:
-        raise SanitizationError("oversized embedded image")
-
-    monkeypatch.setattr(_pdf, "_compress_pdf_ghostscript", no_ghostscript)
-    monkeypatch.setattr(_pdf, "_pikepdf_repack_streams", reject_image)
-
-    with pytest.raises(SanitizationError, match="oversized embedded image"):
-        await _pdf._compress_pdf_path(source)
-
-
 def test_pdf_strip_removes_embedded_jpeg_metadata(tmp_path: Path) -> None:
     pikepdf = pytest.importorskip("pikepdf")
-    from app.core.security.file_security._pdf import _strip_pdf_from_path
+    from app.core.security.file_security.formats.pdf import _strip_pdf_from_path
 
     image = Image.new("RGB", (32, 32), (100, 20, 200))
     jpeg_buffer = BytesIO()

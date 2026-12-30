@@ -15,7 +15,7 @@ from httpx import AsyncClient
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.database.redis import RedisSemaphoreTimeoutError, redis_semaphore
+from app.core.database.redis_locks import RedisSemaphoreTimeoutError, redis_semaphore
 from app.models.upload import Upload
 from app.models.user import User, UserRole
 from app.workers.upload.context import WorkerContext
@@ -210,10 +210,10 @@ async def test_tus_head_finalization_and_delete_are_serialized_cancellation_wins
         patch("app.routers.tus.redis_lock", shared_lock),
         patch("app.routers.tus._ensure_upload_active", new_callable=AsyncMock),
         patch("app.routers.tus.complete_multipart_verified", new_callable=AsyncMock),
-        patch("app.routers.tus._enqueue_processing", side_effect=blocked_enqueue),
+        patch("app.routers.tus.enqueue_processing", side_effect=blocked_enqueue),
         patch("app.routers.tus.abort_multipart_upload", new_callable=AsyncMock),
         patch("app.routers.tus.delete_object", new_callable=AsyncMock) as delete_object,
-        patch("app.routers.tus._release_storage_reservation", new_callable=AsyncMock),
+        patch("app.routers.tus.release_storage_reservation", new_callable=AsyncMock),
     ):
         head_task = asyncio.create_task(tus_head(uuid.UUID(tus_id), user, fake_redis_setup, db))
         await asyncio.wait_for(enqueue_entered.wait(), timeout=2)
@@ -310,10 +310,10 @@ async def test_presigned_completion_and_abort_are_serialized_cancellation_wins(
             return_value={"size": size},
         ),
         patch(
-            "app.routers.upload.presigned._reserve_storage_limit",
+            "app.routers.upload.presigned.reserve_storage_limit",
             new_callable=AsyncMock,
         ),
-        patch("app.routers.upload.presigned._enqueue_processing", side_effect=blocked_enqueue),
+        patch("app.routers.upload.presigned.enqueue_processing", side_effect=blocked_enqueue),
         patch(
             "app.routers.upload.presigned.abort_multipart_upload",
             new_callable=AsyncMock,
@@ -323,7 +323,7 @@ async def test_presigned_completion_and_abort_are_serialized_cancellation_wins(
             new_callable=AsyncMock,
         ) as delete_object,
         patch(
-            "app.routers.upload.presigned._release_storage_reservation",
+            "app.routers.upload.presigned.release_storage_reservation",
             new_callable=AsyncMock,
         ),
     ):
@@ -457,7 +457,7 @@ async def test_shared_cancellation_ends_published_cas_ownership(
     db_session: AsyncSession,
     fake_redis_setup: Any,
 ) -> None:
-    from app.routers.upload.cancellation import cancel_upload_lifecycle
+    from app.services.upload import cancel_upload_lifecycle
 
     upload_id = str(uuid.uuid4())
     user = await _create_user_and_upload(
@@ -871,7 +871,7 @@ async def test_post_scan_holds_lifecycle_lock_through_clean_event_and_followups(
     from types import SimpleNamespace
 
     import app.core.database.database as database
-    from app.routers.upload.cancellation import (
+    from app.services.upload import (
         cancel_upload_lifecycle,
         upload_lifecycle_lock_name,
     )
@@ -1128,7 +1128,7 @@ async def test_cancellation_rejects_upload_claimed_by_open_pr(
     from app.core.common.exceptions import ConflictError
     from app.models.pull_request import PRFileClaim, PRStatus, PullRequest
     from app.models.security import VirusScanResult
-    from app.routers.upload.cancellation import cancel_upload_lifecycle
+    from app.services.upload import cancel_upload_lifecycle
 
     upload_id = str(uuid.uuid4())
     user = await _create_user_and_upload(
@@ -1431,7 +1431,7 @@ async def test_auto_merge_holds_lifecycle_lock_through_apply_and_claim_transfer(
     from app.core.common.exceptions import ConflictError
     from app.models.pull_request import PRFileClaim, PRStatus, PullRequest
     from app.models.security import VirusScanResult
-    from app.routers.upload.cancellation import (
+    from app.services.upload import (
         cancel_upload_lifecycle,
         upload_lifecycle_lock_name,
     )
@@ -1600,7 +1600,7 @@ async def test_cancellation_removes_upload_specific_thumbnail(
     db_session: AsyncSession,
     fake_redis_setup: Any,
 ) -> None:
-    from app.routers.upload.cancellation import cancel_upload_lifecycle
+    from app.services.upload import cancel_upload_lifecycle
 
     upload_id = str(uuid.uuid4())
     user = await _create_user_and_upload(
@@ -1648,7 +1648,7 @@ async def test_cancellation_winning_lifecycle_lock_suppresses_deferred_webhook(
     """A queued webhook must revalidate only after cancellation releases the lock."""
     import app.core.database.database as database
     from app.core.security.url_validation import ResolvedHttpsUrl
-    from app.routers.upload.cancellation import (
+    from app.services.upload import (
         cancel_upload_lifecycle,
         upload_lifecycle_lock_name,
     )

@@ -106,7 +106,7 @@ async def test_ooxml_stripping(db_session: AsyncSession):
     import zipfile
     from pathlib import Path
 
-    from app.core.security.file_security._office import _strip_ooxml_from_path
+    from app.core.security.file_security.formats.office import _strip_ooxml_from_path
 
     # Create a dummy DOCX with docProps
     tmp_in = Path(tempfile.mktemp(suffix=".docx"))

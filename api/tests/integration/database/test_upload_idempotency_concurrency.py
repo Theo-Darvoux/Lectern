@@ -8,7 +8,7 @@ import pytest
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from app.routers.upload.direct import _claim_direct_upload_idempotency
-from app.routers.upload.helpers import _create_upload_row
+from app.services.upload import create_upload_row
 
 DATABASE_URL = os.environ.get("REVERT_TEST_DATABASE_URL")
 pytestmark = [
@@ -32,7 +32,7 @@ async def test_concurrent_same_upload_id_loser_cannot_delete_winner_quarantine_o
         assert await _claim_direct_upload_idempotency(winner, user_id, upload_id) is None
 
         object_store[quarantine_key] = b"winner"
-        await _create_upload_row(
+        await create_upload_row(
             upload_id=upload_id,
             user_id=user_id,
             quarantine_key=quarantine_key,

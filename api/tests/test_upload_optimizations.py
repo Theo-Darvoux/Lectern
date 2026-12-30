@@ -156,12 +156,12 @@ async def test_atomic_pr_application_copy_not_move(db_session: AsyncSession):
 @pytest.mark.asyncio
 async def test_slug_generation_no_race(db_session: AsyncSession):
     """Verify slug generation doesn't skip locks."""
-    from app.services.pr.hierarchy import _unique_material_slug
+    from app.services.pr.hierarchy import unique_material_slug
 
     user = await _create_user(db_session)
     d = await _create_directory(db_session, "Dir", user_id=user.id)
 
-    slug1 = await _unique_material_slug(db_session, d.id, "My Notes")
+    slug1 = await unique_material_slug(db_session, d.id, "My Notes")
     assert slug1 == "my-notes"
 
     m1 = Material(
@@ -175,5 +175,5 @@ async def test_slug_generation_no_race(db_session: AsyncSession):
     db_session.add(m1)
     await db_session.flush()
 
-    slug2 = await _unique_material_slug(db_session, d.id, "My Notes")
+    slug2 = await unique_material_slug(db_session, d.id, "My Notes")
     assert slug2 == "my-notes-2"

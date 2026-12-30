@@ -10,7 +10,7 @@ import pytest
 from PIL import Image
 
 from app.config import settings
-from app.core.database.redis import RedisSemaphoreUnavailableError
+from app.core.database.redis_locks import RedisSemaphoreUnavailableError
 from app.core.security.async_utils import shielded_to_thread as _shielded_to_thread
 from app.core.security.file_security._concurrency import (
     _get_concurrency_guard,
@@ -234,7 +234,7 @@ async def test_redis_expired_lease_renewal_fails():
     """Verify that attempting to renew an expired or missing lease returns 0 and raises RedisConcurrencyError."""
     from unittest.mock import AsyncMock
 
-    from app.core.database.redis import RedisConcurrencyError, redis_semaphore
+    from app.core.database.redis_locks import RedisConcurrencyError, redis_semaphore
 
     mock_client = AsyncMock()
     mock_client.zrem.return_value = 1
@@ -258,7 +258,7 @@ async def test_redis_body_exception_preserved_over_cleanup_error():
     """Verify that a body exception is never overwritten by a cleanup or renewal error."""
     from unittest.mock import AsyncMock
 
-    from app.core.database.redis import redis_semaphore
+    from app.core.database.redis_locks import redis_semaphore
 
     mock_client = AsyncMock()
     # Mock zrem to raise an exception during cleanup
@@ -274,47 +274,30 @@ async def test_redis_body_exception_preserved_over_cleanup_error():
 
 
 # =============================================================================
-# 9. Image compression EXIF orientation and MIME accuracy tests
+# 9. Image EXIF orientation
 # =============================================================================
-def test_compress_image_applies_exif_orientation():
-    """Verify that image compression applies EXIF orientation before resizing and returns image/webp."""
-    from app.core.security.file_security._image import _compress_image_path, _make_temp_path
+def test_strip_image_applies_exif_orientation():
+    """Verify that image sanitisation applies the EXIF orientation before dropping it."""
+    from app.core.security.file_security.formats.image import (
+        _make_temp_path,
+        _strip_image_from_path,
+    )
 
     # Create EXIF-oriented image (width 3000, height 1000 with 90 CW EXIF flag)
     img = Image.new("RGB", (3000, 1000), (255, 0, 0))
     exif = img.getexif()
-    exif[0x0112] = 6  # 90 CW (transposed dimensions should be 1000x3000, resized to <= 2048)
+    exif[0x0112] = 6  # 90 CW (transposed dimensions should be 1000x3000)
     tmp_input = _make_temp_path(suffix=".jpg")
     img.save(tmp_input, format="JPEG", exif=exif)
 
     try:
-        compressed_path, res_mime = _compress_image_path(tmp_input)
-        assert res_mime == "image/webp"
-        with Image.open(compressed_path) as out_img:
-            # Transposed and resized: height should be 2048, width < 2048
-            assert out_img.height == 2048
-            assert out_img.width < 2048
+        stripped_path = _strip_image_from_path(tmp_input)
+        with Image.open(stripped_path) as out_img:
+            assert out_img.size == (1000, 3000)
     finally:
         tmp_input.unlink(missing_ok=True)
-        if "compressed_path" in locals() and compressed_path != tmp_input:
-            compressed_path.unlink(missing_ok=True)
-
-
-def test_compress_image_mime_accuracy_for_uncompressed_or_failed():
-    """Verify that uncompressed PNG/JPEG files return their accurate original MIME types rather than JPEG fallback."""
-    from app.core.security.file_security._image import _compress_image_path, _make_temp_path
-
-    # Single-pixel WebP file where re-encoding does not yield size savings
-    tiny = Image.new("RGB", (1, 1), (255, 0, 0))
-    tmp_webp = _make_temp_path(suffix=".webp")
-    tiny.save(tmp_webp, format="WEBP")
-
-    try:
-        compressed_path, res_mime = _compress_image_path(tmp_webp)
-        assert res_mime == "image/webp"
-        assert compressed_path == tmp_webp
-    finally:
-        tmp_webp.unlink(missing_ok=True)
+        if "stripped_path" in locals():
+            stripped_path.unlink(missing_ok=True)
 
 
 @pytest.mark.asyncio
@@ -322,7 +305,7 @@ async def test_redis_lock_body_exception_preserved():
     """Verify that redis_lock preserves body exceptions even if release fails."""
     from unittest.mock import AsyncMock
 
-    from app.core.database.redis import redis_lock
+    from app.core.database.redis_locks import redis_lock
 
     mock_client = MagicMock()
     mock_lock = AsyncMock()

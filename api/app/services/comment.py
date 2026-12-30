@@ -7,6 +7,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import joinedload
 
 from app.core.common.exceptions import BadRequestError, ForbiddenError, NotFoundError
+from app.core.common.uuids import to_uuid
 from app.models.comment import Comment
 from app.models.directory import Directory
 from app.models.material import Material
@@ -16,17 +17,8 @@ from app.services.notification import notify_material_subscribers
 logger = logging.getLogger(__name__)
 
 
-def _to_uuid(value: str | uuid.UUID) -> uuid.UUID:
-    if isinstance(value, uuid.UUID):
-        return value
-    try:
-        return uuid.UUID(value)
-    except ValueError:
-        raise BadRequestError(f"Invalid UUID: {value}")
-
-
 async def validate_target(db: AsyncSession, target_type: str, target_id: str) -> None:
-    uid = _to_uuid(target_id)
+    uid = to_uuid(target_id)
     if target_type == "directory":
         result = await db.execute(
             select(Directory).where(Directory.id == uid, Directory.deleted_at.is_(None))
@@ -51,7 +43,7 @@ async def get_comments(
     offset: int,
 ) -> tuple[list[Comment], int]:
     await validate_target(db, target_type, target_id)
-    uid = _to_uuid(target_id)
+    uid = to_uuid(target_id)
     base = select(Comment).where(
         Comment.target_type == target_type,
         Comment.target_id == uid,
@@ -78,7 +70,7 @@ async def create_comment(
     body: str,
 ) -> Comment:
     await validate_target(db, target_type, target_id)
-    uid = _to_uuid(target_id)
+    uid = to_uuid(target_id)
 
     comment = Comment(
         target_type=target_type,
@@ -114,7 +106,7 @@ async def update_comment(
     user: User,
     body: str,
 ) -> Comment:
-    cid = _to_uuid(comment_id)
+    cid = to_uuid(comment_id)
     result = await db.execute(
         select(Comment).options(joinedload(Comment.author)).where(Comment.id == cid)
     )
@@ -136,7 +128,7 @@ async def delete_comment(
     comment_id: str,
     user: User,
 ) -> None:
-    cid = _to_uuid(comment_id)
+    cid = to_uuid(comment_id)
     result = await db.execute(select(Comment).where(Comment.id == cid))
     comment = result.scalar_one_or_none()
     if not comment:

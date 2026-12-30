@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import base64
-import time
 import uuid
 from datetime import UTC, datetime
 from typing import Annotated, Any
@@ -19,14 +18,15 @@ from app.dependencies.auth import require_role
 from app.models.auth_config import AllowedDomain
 from app.models.dead_letter import DeadLetterJob
 from app.models.user import ADMIN_ROLES, User, UserRole
-from app.schemas.common import DetailedHealthResponse, ServiceStatus
+from app.schemas.common import DetailedHealthResponse
+from app.services.account_data import hard_delete_user
 from app.services.auth import (
     ensure_admin_removal_safe,
     get_full_auth_config,
     lock_admin_authority_change,
 )
+from app.services.health import build_health_report
 from app.services.notification import notify_user
-from app.services.user import hard_delete_user
 
 router = APIRouter(prefix="/api/admin", tags=["admin"])
 
@@ -313,209 +313,7 @@ async def get_detailed_health(
     db: Annotated[AsyncSession, Depends(get_db)],
     redis: Annotated[RedisClient, Depends(get_redis)],
 ) -> DetailedHealthResponse:
-    from sqlalchemy import text
-
-    from app.core.events.meilisearch import meili_admin_client
-    from app.core.security.scanner import MalwareScanner
-    from app.models.material import Material, MaterialVersion
-
-    services: dict[str, ServiceStatus] = {}
-
-    # 1. Database Check
-    start = time.perf_counter()
-    try:
-        await db.execute(text("SELECT 1"))
-        latency = (time.perf_counter() - start) * 1000
-        services["database"] = ServiceStatus(status="healthy", latency_ms=latency)
-    except Exception as e:
-        services["database"] = ServiceStatus(status="unhealthy", message=str(e))
-
-    # 2. Redis Check
-    start = time.perf_counter()
-    try:
-        await redis.ping()
-        latency = (time.perf_counter() - start) * 1000
-        services["redis"] = ServiceStatus(status="healthy", latency_ms=latency)
-    except Exception as e:
-        services["redis"] = ServiceStatus(status="unhealthy", message=str(e))
-
-    # 3. S3 Check (Dynamic)
-    start = time.perf_counter()
-    try:
-        from app.core.storage.capacity import get_storage_usage
-        from app.core.storage.facade import get_s3_client
-
-        bucket = settings.s3_bucket
-        endpoint = settings.s3_endpoint
-
-        async with get_s3_client() as s3:
-            await s3.head_bucket(Bucket=bucket)  # type: ignore[attr-defined]
-        latency = (time.perf_counter() - start) * 1000
-
-        usage_bytes = await get_storage_usage(db)
-
-        services["storage"] = ServiceStatus(
-            status="healthy",
-            latency_ms=latency,
-            metadata={
-                "bucket": bucket,
-                "usage_bytes": usage_bytes,
-                "max_storage_bytes": settings.max_storage_gb * 1024 * 1024 * 1024,  # type: ignore[operator]
-                "endpoint": endpoint,
-                "ssl": settings.s3_use_ssl,
-            },
-        )
-    except Exception as e:
-        services["storage"] = ServiceStatus(status="unhealthy", message=str(e))
-
-    # 4. Email (SMTP) Check (Dynamic)
-    start = time.perf_counter()
-    try:
-        import aiosmtplib
-
-        from app.core.events.email import get_smtp_tls_mode
-
-        host = settings.smtp_host
-        port = settings.smtp_port
-
-        if host or settings.smtp_ip:
-            # Quick ping to SMTP port
-            # Use IP if provided, otherwise hostname
-            connect_host = settings.smtp_ip or host
-            tls_mode = get_smtp_tls_mode()
-            if settings.smtp_ip and tls_mode == "implicit":
-                raise ValueError("SMTP_IP is incompatible with implicit TLS certificate SNI")
-            smtp = aiosmtplib.SMTP(
-                hostname=connect_host,
-                port=port,
-                timeout=2,
-                use_tls=tls_mode == "implicit",
-                start_tls=False,
-            )
-            await smtp.connect()
-            if tls_mode == "starttls":
-                await smtp.starttls(server_hostname=host if settings.smtp_ip else None)
-            await smtp.quit()
-            latency = (time.perf_counter() - start) * 1000
-            services["email"] = ServiceStatus(
-                status="healthy",
-                latency_ms=latency,
-                metadata={
-                    "host": host,
-                    "ip": settings.smtp_ip,
-                    "port": port,
-                    "user": settings.smtp_user,
-                },
-            )
-        else:
-            services["email"] = ServiceStatus(status="degraded", message="SMTP not configured")
-    except Exception as e:
-        services["email"] = ServiceStatus(status="unhealthy", message=str(e))
-
-    # 5. MeiliSearch Check
-    start = time.perf_counter()
-    try:
-        health = await meili_admin_client.health()
-        latency = (time.perf_counter() - start) * 1000
-        services["search"] = ServiceStatus(
-            status="healthy" if health.status == "available" else "degraded", latency_ms=latency
-        )
-    except Exception as e:
-        services["search"] = ServiceStatus(status="unhealthy", message=str(e))
-
-    # 6. ARQ Workers
-    start = time.perf_counter()
-    try:
-        # Check heartbeats and pending jobs for the three worker queues
-        queues = ["arq:queue", "upload-fast", "upload-slow"]
-        heartbeats = {}
-        queue_counts = {}
-        for q in queues:
-            hc = await redis.get(f"{q}:health-check")
-            heartbeats[q] = hc is not None
-            # ARQ queues are sorted sets scored by scheduled time
-            count = await redis.zcard(q)
-            queue_counts[q] = count
-
-        active_queues = [q for q, alive in heartbeats.items() if alive]
-        latency = (time.perf_counter() - start) * 1000
-
-        services["workers"] = ServiceStatus(
-            status="healthy"
-            if len(active_queues) == len(queues)
-            else "unhealthy"
-            if not active_queues
-            else "degraded",
-            latency_ms=latency,
-            message=None if active_queues else "No active heartbeats detected from worker pool",
-            metadata={
-                "active_queues": active_queues,
-                "missing_queues": [q for q, alive in heartbeats.items() if not alive],
-                "queue_counts": queue_counts,
-            },
-        )
-    except Exception as e:
-        services["workers"] = ServiceStatus(status="unhealthy", message=str(e))
-
-    # 7. Malware Scanner
-    start = time.perf_counter()
-    try:
-        scanner: MalwareScanner = getattr(request.app.state, "scanner", None)  # type: ignore[assignment]
-        latency = (time.perf_counter() - start) * 1000
-
-        is_ready = scanner is not None and scanner.initialized  # type: ignore[redundant-expr]
-        pending_scans = await db.scalar(
-            select(func.count())
-            .select_from(MaterialVersion)
-            .where(MaterialVersion.virus_scan_result == "pending")
-        )
-
-        scan_enabled = settings.malware_scan_enabled
-        if not scan_enabled:
-            scanner_message = "Malware scanning disabled by MALWARE_SCAN_ENABLED=false"
-        elif not is_ready:
-            scanner_message = "Scanner not initialized"
-        else:
-            scanner_message = None
-
-        services["scanner"] = ServiceStatus(
-            status="healthy" if is_ready and scan_enabled else "degraded",
-            latency_ms=latency,
-            message=scanner_message,
-            metadata={
-                "yara_enabled": is_ready and scan_enabled,
-                "malwarebazaar_enabled": scan_enabled and bool(settings.malwarebazaar_api_key),
-                "pending_scans": pending_scans,
-            },
-        )
-    except Exception as e:
-        services["scanner"] = ServiceStatus(status="unhealthy", message=str(e))
-
-    # Global Metrics
-    user_count = await db.scalar(select(func.count()).select_from(User))
-    material_count = await db.scalar(select(func.count()).select_from(Material))
-    pending_dlq = await db.scalar(
-        select(func.count()).select_from(DeadLetterJob).where(DeadLetterJob.resolved_at.is_(None))
-    )
-
-    overall_status = (
-        "healthy" if all(s.status == "healthy" for s in services.values()) else "degraded"
-    )
-    if any(s.status == "unhealthy" for s in services.values()):
-        overall_status = "unhealthy"
-
-    return DetailedHealthResponse(
-        status=overall_status,
-        timestamp=datetime.now(UTC).isoformat(),
-        services=services,
-        metrics={
-            "total_users": user_count,
-            "total_materials": material_count,
-            "pending_jobs": pending_dlq,
-            "max_upload_size_mb": settings.max_file_size_mb,
-            "google_auth_enabled": settings.google_oauth_enabled,
-        },
-    )
+    return await build_health_report(db, redis, getattr(request.app.state, "scanner", None))
 
 
 # ── Auth configuration ────────────────────────────────────────────────────────

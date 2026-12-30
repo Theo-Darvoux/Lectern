@@ -8,13 +8,9 @@ from app.models.directory import Directory
 from app.models.material import Material
 from app.models.pull_request import PRStatus, PullRequest
 from app.models.user import User, UserRole
-from app.services.pr.executors import (
-    _exec_create_directory,
-    _exec_create_material,
-    _exec_edit_material,
-    _soft_delete_directory_tree,
-    _soft_delete_material_tree,
-)
+from app.services.pr.operations import FORWARD_OPERATIONS
+from app.services.pr.operations.directories import _soft_delete_directory_tree
+from app.services.pr.operations.materials import soft_delete_material_tree
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -106,7 +102,7 @@ class TestSoftDeleteMaterialBroadcasts:
         mat = await _make_material(db_session, user, directory)
         db_session.info["post_commit_sse_broadcasts"] = []
 
-        await _soft_delete_material_tree(db_session, mat)
+        await soft_delete_material_tree(db_session, mat)
 
         broadcasts = _broadcasts(db_session)
         topics = [b[0] for b in broadcasts]
@@ -132,7 +128,7 @@ class TestSoftDeleteMaterialBroadcasts:
         )
         db_session.info["post_commit_sse_broadcasts"] = []
 
-        await _soft_delete_material_tree(db_session, parent_mat)
+        await soft_delete_material_tree(db_session, parent_mat)
 
         broadcasts = _broadcasts(db_session)
         topics = {b[0] for b in broadcasts}
@@ -149,7 +145,7 @@ class TestSoftDeleteMaterialBroadcasts:
         mat = await _make_material(db_session, user, directory)
         db_session.info["post_commit_sse_broadcasts"] = []
 
-        await _soft_delete_material_tree(db_session, mat)
+        await soft_delete_material_tree(db_session, mat)
 
         broadcasts = _broadcasts(db_session)
         # The material itself is deleted, and its removal is broadcast to the parent directory
@@ -237,7 +233,7 @@ class TestCreateMaterialBroadcasts:
             "type": "document",
             "directory_id": str(directory.id),
         }
-        await _exec_create_material(db_session, payload, pr, {})
+        await FORWARD_OPERATIONS["create_material"].execute(db_session, payload, pr, {})
 
         broadcasts = _broadcasts(db_session)
         child_broadcasts = [b for b in broadcasts if b[1].get("type") == "child_added"]
@@ -256,7 +252,7 @@ class TestCreateMaterialBroadcasts:
             "title": "Root Material",
             "type": "document",
         }
-        await _exec_create_material(db_session, payload, pr, {})
+        await FORWARD_OPERATIONS["create_material"].execute(db_session, payload, pr, {})
 
         broadcasts = _broadcasts(db_session)
         child_broadcasts = [b for b in broadcasts if b[1].get("type") == "child_added"]
@@ -277,7 +273,7 @@ class TestCreateMaterialBroadcasts:
             "type": "document",
             "directory_id": str(directory.id),
         }
-        new_id = await _exec_create_material(db_session, payload, pr, {})
+        new_id = await FORWARD_OPERATIONS["create_material"].execute(db_session, payload, pr, {})
 
         broadcasts = _broadcasts(db_session)
         child_broadcasts = [b for b in broadcasts if b[1].get("type") == "child_added"]
@@ -300,7 +296,7 @@ class TestEditMaterialBroadcasts:
         db_session.info["post_commit_sse_broadcasts"] = []
 
         payload = {"material_id": str(mat.id), "title": "Renamed Title"}
-        await _exec_edit_material(db_session, payload, pr, {})
+        await FORWARD_OPERATIONS["edit_material"].execute(db_session, payload, pr, {})
 
         broadcasts = _broadcasts(db_session)
         updated = [b for b in broadcasts if b[1].get("type") == "child_updated"]
@@ -318,7 +314,7 @@ class TestEditMaterialBroadcasts:
         db_session.info["post_commit_sse_broadcasts"] = []
 
         payload = {"material_id": str(mat.id), "title": "Renamed Root Material"}
-        await _exec_edit_material(db_session, payload, pr, {})
+        await FORWARD_OPERATIONS["edit_material"].execute(db_session, payload, pr, {})
 
         broadcasts = _broadcasts(db_session)
         updated = [b for b in broadcasts if b[1].get("type") == "child_updated"]
@@ -334,7 +330,7 @@ class TestEditMaterialBroadcasts:
         db_session.info["post_commit_sse_broadcasts"] = []
 
         payload = {"material_id": str(mat.id), "title": "Changed"}
-        await _exec_edit_material(db_session, payload, pr, {})
+        await FORWARD_OPERATIONS["edit_material"].execute(db_session, payload, pr, {})
 
         broadcasts = _broadcasts(db_session)
         assert not any(b[1].get("type") == "child_added" for b in broadcasts)
@@ -355,7 +351,7 @@ class TestCreateDirectoryBroadcasts:
         db_session.info["post_commit_sse_broadcasts"] = []
 
         payload = {"name": "Child Dir", "parent_id": str(parent.id)}
-        await _exec_create_directory(db_session, payload, pr, {})
+        await FORWARD_OPERATIONS["create_directory"].execute(db_session, payload, pr, {})
 
         broadcasts = _broadcasts(db_session)
         child_broadcasts = [b for b in broadcasts if b[1].get("type") == "child_added"]
@@ -371,7 +367,7 @@ class TestCreateDirectoryBroadcasts:
         db_session.info["post_commit_sse_broadcasts"] = []
 
         payload = {"name": "Top Level Dir"}
-        await _exec_create_directory(db_session, payload, pr, {})
+        await FORWARD_OPERATIONS["create_directory"].execute(db_session, payload, pr, {})
 
         broadcasts = _broadcasts(db_session)
         child_broadcasts = [b for b in broadcasts if b[1].get("type") == "child_added"]
@@ -387,7 +383,7 @@ class TestCreateDirectoryBroadcasts:
         db_session.info["post_commit_sse_broadcasts"] = []
 
         payload = {"name": "Identified Dir"}
-        new_id = await _exec_create_directory(db_session, payload, pr, {})
+        new_id = await FORWARD_OPERATIONS["create_directory"].execute(db_session, payload, pr, {})
 
         broadcasts = _broadcasts(db_session)
         child_broadcasts = [b for b in broadcasts if b[1].get("type") == "child_added"]

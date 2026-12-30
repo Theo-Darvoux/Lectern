@@ -23,10 +23,8 @@ from app.core.security.security import (
 from app.models.directory import Directory
 from app.models.material import Material, MaterialVersion
 from app.models.user import User, UserRole
-from app.services.directory import (
-    _DOWNLOAD_MAX_BYTES,
-    get_directory_download_entries,
-)
+from app.services.directory import get_directory_download_entries
+from app.services.directory.download import _DOWNLOAD_MAX_BYTES
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -277,7 +275,7 @@ class TestGetDirectoryDownloadEntries:
     async def test_file_count_limit_raises(
         self, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        monkeypatch.setattr("app.services.directory._DOWNLOAD_MAX_FILES", 3)
+        monkeypatch.setattr("app.services.directory.download._DOWNLOAD_MAX_FILES", 3)
         user = await _create_user(db_session)
         directory = await _create_directory(db_session, user)
         for i in range(3 + 1):

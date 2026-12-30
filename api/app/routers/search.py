@@ -6,7 +6,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.common.exceptions import BadRequestError
 from app.core.database.database import get_db
-from app.core.events.meilisearch import SEARCH_MAX_TOTAL_HITS
+from app.core.search import SEARCH_MAX_TOTAL_HITS
 from app.dependencies.auth import CurrentUser
 from app.dependencies.rate_limit import rate_limit_search
 from app.models.content_status import ContentStatus

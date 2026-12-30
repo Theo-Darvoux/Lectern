@@ -29,11 +29,11 @@ from app.routers.qcm import (
     QCM_MAX_QUESTIONS,
     QCMStageRequest,
     _check_qcm_staging_quota,
-    _parse_moodle_xml,
     _validate_qcm_structure,
     router,
     stage_qcm,
 )
+from app.services import qcm_moodle
 
 # ── Helpers ───────────────────────────────────────────────────────────────────
 
@@ -269,7 +269,7 @@ class TestValidateQCMStructure:
         _validate_qcm_structure(qcm)  # no exception
 
 
-# ── _parse_moodle_xml unit tests ──────────────────────────────────────────────
+# ── parse_moodle_xml unit tests ──────────────────────────────────────────────
 
 
 class TestParseMoodleXML:
@@ -277,7 +277,7 @@ class TestParseMoodleXML:
         xml = _moodle_xml(
             [{"name": "Maths: What is 2+2?", "text": "What is 2+2?", "type": "multichoice"}]
         )
-        result = _parse_moodle_xml(xml)
+        result = qcm_moodle.parse_moodle_xml(xml)
         assert result["version"] == 1
         assert len(result["chapters"]) == 1
         assert result["chapters"][0]["title"] == "Maths"
@@ -289,7 +289,7 @@ class TestParseMoodleXML:
         xml = _moodle_xml(
             [{"type": "truefalse", "name": "Q: Is sky blue?", "text": "Is the sky blue?"}]
         )
-        result = _parse_moodle_xml(xml)
+        result = qcm_moodle.parse_moodle_xml(xml)
         assert len(result["chapters"]) == 1
 
     def test_unsupported_type_skipped(self):
@@ -299,13 +299,13 @@ class TestParseMoodleXML:
                 {"type": "multichoice", "name": "Chapter: Real Q", "text": "Real Q?"},
             ]
         )
-        result = _parse_moodle_xml(xml)
+        result = qcm_moodle.parse_moodle_xml(xml)
         total_questions = sum(len(ch["questions"]) for ch in result["chapters"])
         assert total_questions == 1
 
     def test_default_chapter_when_no_prefix(self):
         xml = _moodle_xml([{"name": "NoPrefix question", "text": "A question?"}])
-        result = _parse_moodle_xml(xml)
+        result = qcm_moodle.parse_moodle_xml(xml)
         assert result["chapters"][0]["title"] == "Questions"
 
     def test_chapter_grouping(self):
@@ -316,7 +316,7 @@ class TestParseMoodleXML:
                 {"name": "Science: Q1", "text": "Science Q1?"},
             ]
         )
-        result = _parse_moodle_xml(xml)
+        result = qcm_moodle.parse_moodle_xml(xml)
         titles = [ch["title"] for ch in result["chapters"]]
         assert "Math" in titles
         assert "Science" in titles
@@ -336,7 +336,7 @@ class TestParseMoodleXML:
             b"<answer fraction='100'><text>Correct</text></answer>"
             b"</question></quiz>"
         )
-        result = _parse_moodle_xml(xml)
+        result = qcm_moodle.parse_moodle_xml(xml)
         q_text = result["chapters"][0]["questions"][0]["text"]
         assert "<" not in q_text
         assert "Bold" in q_text
@@ -347,7 +347,7 @@ class TestParseMoodleXML:
             '<answer fraction="0"><text>Wrong</text></answer>'
         )
         xml = _moodle_xml([{"name": "Test: Q", "text": "Pick one?", "answers": answers_xml}])
-        result = _parse_moodle_xml(xml)
+        result = qcm_moodle.parse_moodle_xml(xml)
         answers = result["chapters"][0]["questions"][0]["answers"]
         correct = [a for a in answers if a["correct"]]
         wrong = [a for a in answers if not a["correct"]]
@@ -361,20 +361,20 @@ class TestParseMoodleXML:
             '<answer fraction="0"><text>Valid answer</text></answer>'
         )
         xml = _moodle_xml([{"name": "Test: Q", "text": "Q?", "answers": answers_xml}])
-        result = _parse_moodle_xml(xml)
+        result = qcm_moodle.parse_moodle_xml(xml)
         answers = result["chapters"][0]["questions"][0]["answers"]
         assert len(answers) == 1
         assert answers[0]["text"] == "Valid answer"
 
     def test_explanation_extracted_from_feedback(self):
         xml = _moodle_xml([{"name": "Test: Q", "text": "Q?", "feedback": "This is why."}])
-        result = _parse_moodle_xml(xml)
+        result = qcm_moodle.parse_moodle_xml(xml)
         q = result["chapters"][0]["questions"][0]
         assert q.get("explanation") == "This is why."
 
     def test_no_feedback_no_explanation_field(self):
         xml = _moodle_xml([{"name": "Test: Q", "text": "Q?"}])
-        result = _parse_moodle_xml(xml)
+        result = qcm_moodle.parse_moodle_xml(xml)
         q = result["chapters"][0]["questions"][0]
         assert "explanation" not in q
 
@@ -386,20 +386,24 @@ class TestParseMoodleXML:
             for i in range(QCM_MAX_ANSWERS_PER_QUESTION + 5)
         )
         xml = _moodle_xml([{"name": "Test: Q", "text": "Q?", "answers": answers_xml}])
-        result = _parse_moodle_xml(xml)
+        result = qcm_moodle.parse_moodle_xml(xml)
         answers = result["chapters"][0]["questions"][0]["answers"]
         assert len(answers) <= QCM_MAX_ANSWERS_PER_QUESTION
 
-    def test_invalid_xml_raises_422(self):
-        from fastapi import HTTPException
+    async def test_invalid_xml_raises_422(self):
+        from app.routers.qcm import parse_moodle_xml
+
+        upload = AsyncMock()
+        upload.filename = "quiz.xml"
+        upload.read.return_value = b"this is not xml <<< >>>"
 
         with pytest.raises(HTTPException) as exc:
-            _parse_moodle_xml(b"this is not xml <<< >>>")
+            await parse_moodle_xml(_make_user(), upload)
         assert exc.value.status_code == 422
 
     def test_empty_quiz_returns_empty_chapter(self):
         xml = b"<?xml version='1.0'?><quiz></quiz>"
-        result = _parse_moodle_xml(xml)
+        result = qcm_moodle.parse_moodle_xml(xml)
         assert result["version"] == 1
         assert len(result["chapters"]) == 1
         assert result["chapters"][0]["questions"] == []
@@ -411,13 +415,13 @@ class TestParseMoodleXML:
                 {"name": "Ch: Q2", "text": "Q2?"},
             ]
         )
-        result = _parse_moodle_xml(xml)
+        result = qcm_moodle.parse_moodle_xml(xml)
         all_q_ids = [q["id"] for ch in result["chapters"] for q in ch["questions"]]
         assert len(set(all_q_ids)) == len(all_q_ids)
 
     def test_answer_ids_are_unique_uuids(self):
         xml = _moodle_xml([{"name": "Ch: Q", "text": "Q?"}])
-        result = _parse_moodle_xml(xml)
+        result = qcm_moodle.parse_moodle_xml(xml)
         answers = result["chapters"][0]["questions"][0]["answers"]
         ids = [a["id"] for a in answers]
         assert len(set(ids)) == len(ids)

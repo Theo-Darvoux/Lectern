@@ -10,6 +10,7 @@ from app.core.common.upload_errors import UploadErrorCode
 from app.core.events.processing import ProcessingFile
 from app.core.observability.metrics import upload_scan_duration
 from app.core.security.async_utils import shielded_await, shielded_to_thread
+from app.core.security.contracts.malware_scanner import MalwareScannerContract
 from app.core.security.file_security import strip_metadata_file
 from app.core.security.file_security.errors import UnreadableFileError
 from app.core.security.isolated_parser import (
@@ -17,7 +18,6 @@ from app.core.security.isolated_parser import (
     requires_isolated_sanitization,
     sanitize_upload,
 )
-from app.core.security.scanner import MalwareScanner
 from app.schemas.material import UploadStatus
 from app.workers.upload.context import WorkerContext
 from app.workers.upload.exceptions import MalwareError, UploadError
@@ -43,7 +43,7 @@ async def run_scan_and_strip(
     upload_id: str,
     tracer: Any,
 ) -> None:
-    scanner: MalwareScanner = ctx.scanner or get_fallback_scanner()
+    scanner: MalwareScannerContract = ctx.scanner or get_fallback_scanner()
     scan_start = time.monotonic()
     scan_copy = tmp_path.with_suffix(".scan")
     try:
@@ -79,7 +79,7 @@ async def run_scan_and_strip(
 
 
 async def _scan(
-    scanner: MalwareScanner,
+    scanner: MalwareScannerContract,
     scan_copy: Path,
     original_filename: str,
     mime_category: str,

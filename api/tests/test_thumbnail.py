@@ -297,7 +297,7 @@ async def test_run_thumbnail_stage_svg() -> None:
             Path(thumb_path_str).unlink(missing_ok=True)
 
 
-@pytest.mark.integration  # needs soffice (libreoffice) and Ghostscript
+@pytest.mark.integration  # needs soffice (libreoffice)
 @pytest.mark.asyncio
 async def test_run_thumbnail_stage_xlsx_from_extensionless_processing_path() -> None:
     """XLSX uploads retain a usable filename when sent to LibreOffice.

@@ -5,7 +5,7 @@ from datetime import UTC, datetime, timedelta
 from sqlalchemy import select
 
 from app.models.user import User
-from app.services.user import hard_delete_user
+from app.services.account_data import hard_delete_user
 
 logger = logging.getLogger(__name__)
 

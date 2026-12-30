@@ -102,8 +102,8 @@ async def test_post_scan_preserves_immutable_cas_metadata_in_db_and_cache():
 
 @pytest.mark.asyncio
 async def test_exec_create_material_fetches_db_size():
-    """Directly test _exec_create_material uses Upload table size."""
-    from app.services.pr.executors import _exec_create_material
+    """Directly test the create_material operation uses Upload table size."""
+    from app.services.pr.operations import FORWARD_OPERATIONS
 
     mock_db = AsyncMock()
     mock_db.info = {}
@@ -131,15 +131,20 @@ async def test_exec_create_material_fetches_db_size():
 
     with (
         patch(
-            "app.services.pr.executors.Material", return_value=MagicMock(id=uuid.uuid4())
+            "app.services.pr.operations.materials.Material", return_value=MagicMock(id=uuid.uuid4())
         ) as mock_mat,
         patch("app.services.pr.versions.MaterialVersion") as mock_ver,
-        patch("app.services.pr.executors._unique_material_slug", AsyncMock(return_value="slug")),
-        patch("app.services.pr.executors.Tag", MagicMock()),
-        patch("app.services.pr.executors.select", MagicMock()),
+        patch(
+            "app.services.pr.operations.materials.unique_material_slug",
+            AsyncMock(return_value="slug"),
+        ),
+        patch("app.services.pr.operations.materials.Tag", MagicMock()),
+        patch("app.services.pr.operations.materials.select", MagicMock()),
         patch("app.services.pr.versions.select", MagicMock()),
     ):
-        await _exec_create_material(mock_db, payload, MagicMock(), id_map={})
+        await FORWARD_OPERATIONS["create_material"].execute(
+            mock_db, payload, MagicMock(), id_map={}
+        )
 
         # Verify MaterialVersion was created with the authoritative upload size.
         _, kwargs = mock_ver.call_args
@@ -151,6 +156,7 @@ async def test_apply_pr_prepares_files_before_hierarchy_lock():
     """External file preparation must precede the transaction-scoped tree lock."""
     from app.services.pr import apply as pr_apply
     from app.services.pr import versions as pr_versions
+    from app.services.pr.operations import FORWARD_OPERATIONS
 
     events: list[str] = []
     result_id = uuid.uuid4()
@@ -195,9 +201,9 @@ async def test_apply_pr_prepares_files_before_hierarchy_lock():
 
     with (
         patch.object(pr_apply, "_prepare_pr_version_files", fake_prepare),
-        patch.object(pr_apply, "_acquire_directory_tree_lock", fake_lock),
-        patch.dict(pr_apply._EXECUTORS, {"create_material": fake_executor}),
-        patch.object(pr_apply, "_build_browse_path", AsyncMock(return_value=None)),
+        patch.object(pr_apply, "acquire_directory_tree_lock", fake_lock),
+        patch.object(FORWARD_OPERATIONS["create_material"], "execute", fake_executor),
+        patch.object(pr_apply, "build_browse_path", AsyncMock(return_value=None)),
         patch.object(pr_apply, "flag_modified"),
     ):
         await pr_apply.apply_pr(db, contribution)

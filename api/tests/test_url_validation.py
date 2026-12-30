@@ -4,7 +4,7 @@ from unittest.mock import patch
 
 import pytest
 
-from app.core.security.url_validation import is_safe_url, resolve_safe_url
+from app.core.security.url_validation import resolve_safe_url
 
 # ── Scheme checks ────────────────────────────────────────────────────────────
 
@@ -16,22 +16,22 @@ def test_https_public_ip_passes():
         "app.core.security.url_validation.socket.getaddrinfo",
         return_value=[(None, None, None, None, ("93.184.216.34", 0))],
     ):
-        assert is_safe_url("https://example.com/hook") is True
+        assert resolve_safe_url("https://example.com/hook") is not None
 
 
 def test_http_is_blocked():
     """Plain HTTP is never allowed (only HTTPS)."""
-    assert is_safe_url("http://example.com/hook") is False
+    assert resolve_safe_url("http://example.com/hook") is None
 
 
 def test_ftp_is_blocked():
     """Non-HTTP(S) schemes are blocked."""
-    assert is_safe_url("ftp://example.com/hook") is False
+    assert resolve_safe_url("ftp://example.com/hook") is None
 
 
 def test_missing_scheme_is_blocked():
     """A URL with no scheme is blocked."""
-    assert is_safe_url("example.com/hook") is False
+    assert resolve_safe_url("example.com/hook") is None
 
 
 # ── Private IP blocks ────────────────────────────────────────────────────────
@@ -53,7 +53,7 @@ def test_missing_scheme_is_blocked():
 )
 def test_private_ip_direct_is_blocked(ip):
     """Direct private/loopback/link-local IPs are blocked."""
-    assert is_safe_url(f"https://{ip}/hook") is False
+    assert resolve_safe_url(f"https://{ip}/hook") is None
 
 
 @pytest.mark.parametrize(
@@ -71,7 +71,7 @@ def test_hostname_resolving_to_private_ip_is_blocked(ip):
         "app.core.security.url_validation.socket.getaddrinfo",
         return_value=[(None, None, None, None, (ip, 0))],
     ):
-        assert is_safe_url("https://internal.example.com/hook") is False
+        assert resolve_safe_url("https://internal.example.com/hook") is None
 
 
 def test_dns_failure_is_blocked():
@@ -82,12 +82,12 @@ def test_dns_failure_is_blocked():
         "app.core.security.url_validation.socket.getaddrinfo",
         side_effect=socket.gaierror("Name or service not known"),
     ):
-        assert is_safe_url("https://doesnotexist.invalid/hook") is False
+        assert resolve_safe_url("https://doesnotexist.invalid/hook") is None
 
 
 def test_public_ip_direct_passes():
     """A direct HTTPS URL to a public IP is allowed."""
-    assert is_safe_url("https://93.184.216.34/hook") is True
+    assert resolve_safe_url("https://93.184.216.34/hook") is not None
 
 
 def test_resolution_is_returned_for_connection_pinning():
@@ -104,5 +104,5 @@ def test_resolution_is_returned_for_connection_pinning():
 
 def test_malformed_url_is_blocked():
     """Completely malformed URLs are blocked."""
-    assert is_safe_url("not-a-url-at-all") is False
-    assert is_safe_url("") is False
+    assert resolve_safe_url("not-a-url-at-all") is None
+    assert resolve_safe_url("") is None

@@ -10,7 +10,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.common.exceptions import ConflictError
 from app.models.directory import Directory, DirectoryType
 from app.models.pull_request import PullRequest
-from app.services.pr.revert import _exec_undelete_directory
+from app.services.pr.operations import REVERSE_OPERATIONS
 
 
 def test_directory_model_declares_live_root_slug_unique_index() -> None:
@@ -37,7 +37,7 @@ async def test_restore_rejects_reused_root_slug_before_mutation(db_session: Asyn
 
     detached_pr = cast(PullRequest, SimpleNamespace(author_id=None))
     with pytest.raises(ConflictError, match="already in use"):
-        await _exec_undelete_directory(
+        await REVERSE_OPERATIONS["undelete_directory"].execute(
             db_session,
             {"directory_id": str(original.id)},
             detached_pr,

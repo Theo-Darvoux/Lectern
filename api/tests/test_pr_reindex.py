@@ -7,7 +7,7 @@ Covers:
 - Material move → single reindex (no subtree)
 - create_material / create_directory → correct single enqueue
 - Deduplication — same ID enqueued only once per PR
-- _enqueue_reindex_directory_recursive includes materials within descendants
+- enqueue_reindex_directory_recursive includes materials within descendants
 """
 
 import uuid
@@ -21,7 +21,7 @@ from app.models.material import Material
 from app.models.pull_request import PRStatus, PullRequest
 from app.models.user import User, UserRole
 from app.services.pr import apply_pr
-from app.services.pr.hierarchy import _enqueue_reindex_directory_recursive
+from app.services.pr.hierarchy import enqueue_reindex_directory_recursive
 
 # ---------------------------------------------------------------------------
 # Fixtures / helpers
@@ -107,7 +107,7 @@ def _deindex_jobs(db: AsyncSession) -> list[tuple]:
 
 
 # ---------------------------------------------------------------------------
-# _enqueue_reindex_directory_recursive (unit)
+# enqueue_reindex_directory_recursive (unit)
 # ---------------------------------------------------------------------------
 
 
@@ -118,7 +118,7 @@ async def test_enqueue_reindex_includes_self(db_session: AsyncSession):
     root = await _directory(db_session, "Root", user_id=u.id)
     db_session.info.setdefault("post_commit_jobs", [])
 
-    await _enqueue_reindex_directory_recursive(db_session, root.id)
+    await enqueue_reindex_directory_recursive(db_session, root.id)
 
     jobs = _index_jobs(db_session)
     dir_ids = {j[1] for j in jobs if j[0] == "index_directory"}
@@ -136,7 +136,7 @@ async def test_enqueue_reindex_includes_descendants(db_session: AsyncSession):
     mat_child = await _material(db_session, "MatChild", directory_id=child.id, author_id=u.id)
     db_session.info.setdefault("post_commit_jobs", [])
 
-    await _enqueue_reindex_directory_recursive(db_session, root.id)
+    await enqueue_reindex_directory_recursive(db_session, root.id)
 
     jobs = _index_jobs(db_session)
     dir_ids = {j[1] for j in jobs if j[0] == "index_directory"}
@@ -156,8 +156,8 @@ async def test_enqueue_reindex_deduplication(db_session: AsyncSession):
     root = await _directory(db_session, "Root", user_id=u.id)
     db_session.info.setdefault("post_commit_jobs", [])
 
-    await _enqueue_reindex_directory_recursive(db_session, root.id)
-    await _enqueue_reindex_directory_recursive(db_session, root.id)  # second call
+    await enqueue_reindex_directory_recursive(db_session, root.id)
+    await enqueue_reindex_directory_recursive(db_session, root.id)  # second call
 
     dir_jobs = [
         j
@@ -184,8 +184,8 @@ async def test_edit_directory_name_change_subtree_reindexed(db_session: AsyncSes
     )
 
     with patch(
-        "app.services.pr.executors._enqueue_reindex_directory_recursive",
-        wraps=_enqueue_reindex_directory_recursive,
+        "app.services.pr.operations.directories.enqueue_reindex_directory_recursive",
+        wraps=enqueue_reindex_directory_recursive,
     ) as spy:
         await apply_pr(db_session, pr)
 
@@ -264,8 +264,8 @@ async def test_move_directory_subtree_reindexed(db_session: AsyncSession):
     )
 
     with patch(
-        "app.services.pr.executors._enqueue_reindex_directory_recursive",
-        wraps=_enqueue_reindex_directory_recursive,
+        "app.services.pr.operations.move.enqueue_reindex_directory_recursive",
+        wraps=enqueue_reindex_directory_recursive,
     ) as spy:
         await apply_pr(db_session, pr)
 

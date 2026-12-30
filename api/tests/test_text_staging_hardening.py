@@ -7,10 +7,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.common.upload_errors import UploadErrorCode
 from app.core.database.post_commit import PostCommitKey, rollback_transaction_callbacks
 from app.models.material import Material, MaterialVersion
-from app.routers.materials import (
-    _TEXT_EDIT_MAX_BYTES,
-    save_material_text_content,
-)
+from app.routers.materials import save_material_text_content
+from app.services.material_text import TEXT_EDIT_MAX_BYTES
 from tests.test_materials import _auth_headers, _create_directory, _create_user
 
 
@@ -77,7 +75,7 @@ async def test_text_edit_transport_limit_plus_one_is_rejected(
     db_session.add(version)
     await db_session.commit()
 
-    body = b"a" * (_TEXT_EDIT_MAX_BYTES + 1)
+    body = b"a" * (TEXT_EDIT_MAX_BYTES + 1)
 
     response = await client.post(
         f"/api/materials/{material.id}/text-content",
@@ -123,10 +121,10 @@ async def test_text_edit_respects_configured_text_policy(
     body = b"a" * (2 * 1024 * 1024)
 
     with (
-        patch("app.routers.materials.read_full_object", new=AsyncMock(return_value=b"old")),
-        patch("app.routers.materials.storage_upload_file", new_callable=AsyncMock),
-        patch("app.routers.materials._check_pending_cap", new_callable=AsyncMock),
-        patch("app.routers.materials._reserve_storage_limit", new_callable=AsyncMock),
+        patch("app.services.material_text.read_full_object", new=AsyncMock(return_value=b"old")),
+        patch("app.services.material_text.upload_file", new_callable=AsyncMock),
+        patch("app.services.material_text.check_pending_cap", new_callable=AsyncMock),
+        patch("app.services.material_text.reserve_storage_limit", new_callable=AsyncMock),
     ):
         response = await client.post(
             f"/api/materials/{material.id}/text-content",
@@ -170,10 +168,10 @@ async def test_text_staging_reserves_pending_quota(
     mock_redis = MagicMock()
 
     with (
-        patch("app.routers.materials.read_full_object", new=AsyncMock(return_value=b"old")),
-        patch("app.routers.materials.storage_upload_file", new_callable=AsyncMock),
-        patch("app.routers.materials._check_pending_cap", check_pending),
-        patch("app.routers.materials._reserve_storage_limit", reserve_storage),
+        patch("app.services.material_text.read_full_object", new=AsyncMock(return_value=b"old")),
+        patch("app.services.material_text.upload_file", new_callable=AsyncMock),
+        patch("app.services.material_text.check_pending_cap", check_pending),
+        patch("app.services.material_text.reserve_storage_limit", reserve_storage),
     ):
         await save_material_text_content(str(material.id), user, db_session, "new text", mock_redis)
 
@@ -217,10 +215,10 @@ async def test_text_staging_reserves_global_capacity(
     expected_size = len(text.encode("utf-8"))
 
     with (
-        patch("app.routers.materials.read_full_object", new=AsyncMock(return_value=b"old")),
-        patch("app.routers.materials.storage_upload_file", new_callable=AsyncMock),
-        patch("app.routers.materials._check_pending_cap", check_pending),
-        patch("app.routers.materials._reserve_storage_limit", reserve_storage),
+        patch("app.services.material_text.read_full_object", new=AsyncMock(return_value=b"old")),
+        patch("app.services.material_text.upload_file", new_callable=AsyncMock),
+        patch("app.services.material_text.check_pending_cap", check_pending),
+        patch("app.services.material_text.reserve_storage_limit", reserve_storage),
     ):
         await save_material_text_content(str(material.id), user, db_session, text, mock_redis)
 
@@ -263,12 +261,12 @@ async def test_text_staging_failure_releases_all_external_state(
     release_reservation = AsyncMock()
 
     with (
-        patch("app.routers.materials.read_full_object", new=AsyncMock(return_value=b"old")),
-        patch("app.routers.materials.storage_upload_file", new_callable=AsyncMock),
-        patch("app.routers.materials._check_pending_cap", new_callable=AsyncMock),
-        patch("app.routers.materials._reserve_storage_limit", new_callable=AsyncMock),
-        patch("app.core.storage.facade.delete_object", delete_object),
-        patch("app.routers.materials._release_storage_reservation", release_reservation),
+        patch("app.services.material_text.read_full_object", new=AsyncMock(return_value=b"old")),
+        patch("app.services.material_text.upload_file", new_callable=AsyncMock),
+        patch("app.services.material_text.check_pending_cap", new_callable=AsyncMock),
+        patch("app.services.material_text.reserve_storage_limit", new_callable=AsyncMock),
+        patch("app.services.material_text.delete_object", delete_object),
+        patch("app.services.material_text.release_storage_reservation", release_reservation),
     ):
         result = await save_material_text_content(
             str(material.id), user, db_session, "new text", mock_redis
@@ -369,11 +367,12 @@ async def test_text_diff_is_truncated_at_bound(
 
     with (
         patch(
-            "app.routers.materials.read_full_object", new=AsyncMock(return_value=old_text.encode())
+            "app.services.material_text.read_full_object",
+            new=AsyncMock(return_value=old_text.encode()),
         ),
-        patch("app.routers.materials.storage_upload_file", new_callable=AsyncMock),
-        patch("app.routers.materials._check_pending_cap", new_callable=AsyncMock),
-        patch("app.routers.materials._reserve_storage_limit", new_callable=AsyncMock),
+        patch("app.services.material_text.upload_file", new_callable=AsyncMock),
+        patch("app.services.material_text.check_pending_cap", new_callable=AsyncMock),
+        patch("app.services.material_text.reserve_storage_limit", new_callable=AsyncMock),
     ):
         result = await save_material_text_content(
             str(material.id), user, db_session, new_text, mock_redis
@@ -453,11 +452,13 @@ async def test_text_staging_lost_success_deletes_object_on_rollback(
         return b"old"
 
     with (
-        patch("app.routers.materials.read_full_object", _fake_read_full_object),
-        patch("app.routers.materials.storage_upload_file", side_effect=_lost_success_upload),
-        patch("app.routers.materials._check_pending_cap", AsyncMock()),
-        patch("app.routers.materials._reserve_storage_limit", AsyncMock()),
-        patch("app.core.storage.facade.delete_object", side_effect=_delete_object) as delete_mock,
+        patch("app.services.material_text.read_full_object", _fake_read_full_object),
+        patch("app.services.material_text.upload_file", side_effect=_lost_success_upload),
+        patch("app.services.material_text.check_pending_cap", AsyncMock()),
+        patch("app.services.material_text.reserve_storage_limit", AsyncMock()),
+        patch(
+            "app.services.material_text.delete_object", side_effect=_delete_object
+        ) as delete_mock,
     ):
         with pytest.raises(OSError, match="upload acknowledgement lost"):
             await save_material_text_content(
@@ -482,9 +483,9 @@ async def test_pr_cleanup_releases_storage_reservations_loop(
     import uuid
 
     from app.config import settings
+    from app.core.storage.capacity import reserve_storage_limit
     from app.models.pull_request import PRStatus, PullRequest
     from app.models.upload import Upload
-    from app.routers.upload.helpers import _reserve_storage_limit
     from app.services.pr.resources import _cleanup_pr_resources
     from app.workers.storage_ops import delete_storage_objects
     from tests.test_materials import _create_user
@@ -513,7 +514,7 @@ async def test_pr_cleanup_releases_storage_reservations_loop(
         db_session.add(pr)
         await db_session.flush()
 
-        await _reserve_storage_limit(100, upload_id, fake_redis_setup, db_session)
+        await reserve_storage_limit(100, upload_id, fake_redis_setup, db_session)
         await _cleanup_pr_resources(
             db_session,
             pr,
@@ -549,9 +550,9 @@ async def test_pr_cancellation_rollback_keeps_storage_reserved(
 
     import app.core.database.redis as redis_core
     from app.config import settings
+    from app.core.storage.capacity import reserve_storage_limit
     from app.models.pull_request import PRStatus, PullRequest
     from app.models.upload import Upload
-    from app.routers.upload.helpers import _reserve_storage_limit
     from app.services.pr import cancel_pr_service
     from tests.test_materials import _create_user
 
@@ -581,7 +582,7 @@ async def test_pr_cancellation_rollback_keeps_storage_reserved(
     db_session.add(pr)
     await db_session.commit()
 
-    await _reserve_storage_limit(100, upload_id, fake_redis_setup, db_session)
+    await reserve_storage_limit(100, upload_id, fake_redis_setup, db_session)
     quota_key = f"quota:uploads:{user.id}"
     staging_quota_key = f"staging:{user.id}:{upload_id}"
     await fake_redis_setup.zadd(quota_key, {staging_quota_key: 1})
