@@ -21,12 +21,8 @@ from unittest.mock import AsyncMock, patch
 import pytest
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.services.backup import (
-    _TABLE_INSERT_ORDER,
-    BACKUP_PREFIXES,
-    BACKUP_VERSION,
-    create_backup_zip,
-)
+from app.services.backup import BACKUP_PREFIXES, BACKUP_VERSION, create_backup_zip
+from app.services.backup.table_io import TABLE_INSERT_ORDER
 
 
 async def _empty_gen(*_a, **_kw):
@@ -49,9 +45,11 @@ async def test_s3_metadata_sidecar_present_in_zip(db_session: AsyncSession, tmp_
     """ZIP must contain s3_metadata.json."""
     dest = tmp_path / "b.zip"
     with (
-        patch("app.services.backup.list_objects", side_effect=lambda p: _empty_gen()),
-        patch("app.services.backup.download_file_raw", new_callable=AsyncMock),
-        patch("app.services.backup.get_object_headers", new_callable=AsyncMock, return_value={}),
+        patch("app.services.backup.create.list_objects", side_effect=lambda p: _empty_gen()),
+        patch("app.services.backup.create.download_file_raw", new_callable=AsyncMock),
+        patch(
+            "app.services.backup.create.get_object_headers", new_callable=AsyncMock, return_value={}
+        ),
     ):
         await create_backup_zip(db_session, dest)
 
@@ -80,10 +78,12 @@ async def test_s3_metadata_sidecar_contains_per_object_headers(
         Path(dest_path).write_bytes(b"data")
 
     with (
-        patch("app.services.backup.list_objects", side_effect=_fake_list),
-        patch("app.services.backup.download_file_raw", side_effect=_fake_download),
+        patch("app.services.backup.create.list_objects", side_effect=_fake_list),
+        patch("app.services.backup.create.download_file_raw", side_effect=_fake_download),
         patch(
-            "app.services.backup.get_object_headers", new_callable=AsyncMock, return_value=fake_meta
+            "app.services.backup.create.get_object_headers",
+            new_callable=AsyncMock,
+            return_value=fake_meta,
         ),
     ):
         await create_backup_zip(db_session, dest)
@@ -114,9 +114,9 @@ async def test_get_object_headers_called_once_per_key(
 
     mock_headers = AsyncMock(return_value={})
     with (
-        patch("app.services.backup.list_objects", side_effect=_fake_list),
-        patch("app.services.backup.download_file_raw", side_effect=_fake_download),
-        patch("app.services.backup.get_object_headers", mock_headers),
+        patch("app.services.backup.create.list_objects", side_effect=_fake_list),
+        patch("app.services.backup.create.download_file_raw", side_effect=_fake_download),
+        patch("app.services.backup.create.get_object_headers", mock_headers),
     ):
         await create_backup_zip(db_session, dest)
 
@@ -142,9 +142,11 @@ async def test_download_file_raw_called_for_each_key(
     mock_raw = AsyncMock(side_effect=_fake_raw)
 
     with (
-        patch("app.services.backup.list_objects", side_effect=_fake_list),
-        patch("app.services.backup.download_file_raw", mock_raw),
-        patch("app.services.backup.get_object_headers", new_callable=AsyncMock, return_value={}),
+        patch("app.services.backup.create.list_objects", side_effect=_fake_list),
+        patch("app.services.backup.create.download_file_raw", mock_raw),
+        patch(
+            "app.services.backup.create.get_object_headers", new_callable=AsyncMock, return_value={}
+        ),
     ):
         await create_backup_zip(db_session, dest)
 
@@ -169,9 +171,11 @@ async def test_branding_prefix_included_in_backup(db_session: AsyncSession, tmp_
         Path(dest_path).write_bytes(branding_content)
 
     with (
-        patch("app.services.backup.list_objects", side_effect=_fake_list),
-        patch("app.services.backup.download_file_raw", side_effect=_fake_download),
-        patch("app.services.backup.get_object_headers", new_callable=AsyncMock, return_value={}),
+        patch("app.services.backup.create.list_objects", side_effect=_fake_list),
+        patch("app.services.backup.create.download_file_raw", side_effect=_fake_download),
+        patch(
+            "app.services.backup.create.get_object_headers", new_callable=AsyncMock, return_value={}
+        ),
     ):
         manifest = await create_backup_zip(db_session, dest)
 
@@ -203,9 +207,11 @@ async def test_all_four_prefixes_are_listed(db_session: AsyncSession, tmp_path: 
             yield
 
     with (
-        patch("app.services.backup.list_objects", side_effect=_fake_list),
-        patch("app.services.backup.download_file_raw", new_callable=AsyncMock),
-        patch("app.services.backup.get_object_headers", new_callable=AsyncMock, return_value={}),
+        patch("app.services.backup.create.list_objects", side_effect=_fake_list),
+        patch("app.services.backup.create.download_file_raw", new_callable=AsyncMock),
+        patch(
+            "app.services.backup.create.get_object_headers", new_callable=AsyncMock, return_value={}
+        ),
     ):
         await create_backup_zip(db_session, dest)
 
@@ -217,19 +223,21 @@ async def test_all_four_prefixes_are_listed(db_session: AsyncSession, tmp_path: 
 
 @pytest.mark.asyncio
 async def test_all_application_tables_in_zip(db_session: AsyncSession, tmp_path: Path) -> None:
-    """ZIP must contain a db/{table}.json entry for every table in _TABLE_INSERT_ORDER."""
+    """ZIP must contain a db/{table}.json entry for every table in TABLE_INSERT_ORDER."""
     dest = tmp_path / "b.zip"
     with (
-        patch("app.services.backup.list_objects", side_effect=lambda p: _empty_gen()),
-        patch("app.services.backup.download_file_raw", new_callable=AsyncMock),
-        patch("app.services.backup.get_object_headers", new_callable=AsyncMock, return_value={}),
+        patch("app.services.backup.create.list_objects", side_effect=lambda p: _empty_gen()),
+        patch("app.services.backup.create.download_file_raw", new_callable=AsyncMock),
+        patch(
+            "app.services.backup.create.get_object_headers", new_callable=AsyncMock, return_value={}
+        ),
     ):
         await create_backup_zip(db_session, dest)
 
     with zipfile.ZipFile(dest) as zf:
         names = zf.namelist()
 
-    for tbl in _TABLE_INSERT_ORDER:
+    for tbl in TABLE_INSERT_ORDER:
         assert f"db/{tbl}.json" in names, f"Missing table dump: {tbl}"
 
 
@@ -269,18 +277,18 @@ def test_table_order_covers_every_application_table() -> None:
         "pr_file_claims",
         "pr_comments",
     }
-    assert set(_TABLE_INSERT_ORDER) == expected
-    assert set(_TABLE_INSERT_ORDER) == set(Base.metadata.tables)
-    assert len(_TABLE_INSERT_ORDER) == 30  # no duplicates
+    assert set(TABLE_INSERT_ORDER) == expected
+    assert set(TABLE_INSERT_ORDER) == set(Base.metadata.tables)
+    assert len(TABLE_INSERT_ORDER) == 30  # no duplicates
 
 
 def test_table_order_no_duplicates() -> None:
-    assert len(_TABLE_INSERT_ORDER) == len(set(_TABLE_INSERT_ORDER))
+    assert len(TABLE_INSERT_ORDER) == len(set(TABLE_INSERT_ORDER))
 
 
 def test_parent_tables_precede_children() -> None:
     """FK-critical ordering: users before everything, materials after directories."""
-    order = {t: i for i, t in enumerate(_TABLE_INSERT_ORDER)}
+    order = {t: i for i, t in enumerate(TABLE_INSERT_ORDER)}
     assert order["users"] < order["materials"]
     assert order["users"] < order["notifications"]
     assert order["users"] < order["cas_staging_claims"]
@@ -307,20 +315,22 @@ async def test_table_dump_failure_aborts_incomplete_backup(
     dest = tmp_path / "b.zip"
 
     original_dump = None
-    import app.services.backup as svc
+    import app.services.backup.create as svc
 
     async def _flaky_dump(db, table_name, destination):
         if table_name == "dead_letter_jobs":
             raise Exception("table missing")
         return await original_dump(db, table_name, destination)  # type: ignore[misc]
 
-    original_dump = svc._dump_table_to_path
+    original_dump = svc.dump_table_to_path
 
     with (
-        patch("app.services.backup.list_objects", side_effect=lambda p: _empty_gen()),
-        patch("app.services.backup.download_file_raw", new_callable=AsyncMock),
-        patch("app.services.backup.get_object_headers", new_callable=AsyncMock, return_value={}),
-        patch("app.services.backup._dump_table_to_path", side_effect=_flaky_dump),
+        patch("app.services.backup.create.list_objects", side_effect=lambda p: _empty_gen()),
+        patch("app.services.backup.create.download_file_raw", new_callable=AsyncMock),
+        patch(
+            "app.services.backup.create.get_object_headers", new_callable=AsyncMock, return_value={}
+        ),
+        patch("app.services.backup.create.dump_table_to_path", side_effect=_flaky_dump),
     ):
         with pytest.raises(Exception, match="table missing"):
             await create_backup_zip(db_session, dest)
@@ -335,9 +345,11 @@ async def test_table_dump_failure_aborts_incomplete_backup(
 async def test_zip_is_valid(db_session: AsyncSession, tmp_path: Path) -> None:
     dest = tmp_path / "b.zip"
     with (
-        patch("app.services.backup.list_objects", side_effect=lambda p: _empty_gen()),
-        patch("app.services.backup.download_file_raw", new_callable=AsyncMock),
-        patch("app.services.backup.get_object_headers", new_callable=AsyncMock, return_value={}),
+        patch("app.services.backup.create.list_objects", side_effect=lambda p: _empty_gen()),
+        patch("app.services.backup.create.download_file_raw", new_callable=AsyncMock),
+        patch(
+            "app.services.backup.create.get_object_headers", new_callable=AsyncMock, return_value={}
+        ),
     ):
         await create_backup_zip(db_session, dest)
 
@@ -348,9 +360,11 @@ async def test_zip_is_valid(db_session: AsyncSession, tmp_path: Path) -> None:
 async def test_manifest_version_is_2(db_session: AsyncSession, tmp_path: Path) -> None:
     dest = tmp_path / "b.zip"
     with (
-        patch("app.services.backup.list_objects", side_effect=lambda p: _empty_gen()),
-        patch("app.services.backup.download_file_raw", new_callable=AsyncMock),
-        patch("app.services.backup.get_object_headers", new_callable=AsyncMock, return_value={}),
+        patch("app.services.backup.create.list_objects", side_effect=lambda p: _empty_gen()),
+        patch("app.services.backup.create.download_file_raw", new_callable=AsyncMock),
+        patch(
+            "app.services.backup.create.get_object_headers", new_callable=AsyncMock, return_value={}
+        ),
     ):
         manifest = await create_backup_zip(db_session, dest)
 

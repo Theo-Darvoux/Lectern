@@ -1,5 +1,4 @@
 import uuid
-from contextlib import asynccontextmanager
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -9,7 +8,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.models.dead_letter import DeadLetterJob
 from app.models.upload import Upload
 from app.models.user import User, UserRole
-from app.workers.upload.repository import UploadWorkerRepository
+from tests.worker_sessions import idle_sessionmaker
 
 
 def _auth_headers(user: User) -> dict[str, str]:
@@ -31,40 +30,6 @@ async def _create_user(db: AsyncSession, role: UserRole = UserRole.STUDENT) -> U
     db.add(user)
     await db.flush()
     return user
-
-
-@pytest.mark.asyncio
-async def test_checkpoint_stage_and_get(db_session: AsyncSession):
-    """Test that _checkpoint_stage and _get_pipeline_stage work with the DB."""
-    upload_id = str(uuid.uuid4())
-    user = await _create_user(db_session)
-    upload_row = Upload(
-        upload_id=upload_id,
-        user_id=user.id,
-        quarantine_key=f"quarantine/{user.id}/{upload_id}/test.pdf",
-        filename="test.pdf",
-        mime_type="application/pdf",
-        size_bytes=100,
-        status="pending",
-    )
-    db_session.add(upload_row)
-    await db_session.commit()
-
-    from app.workers.upload.context import WorkerContext
-
-    @asynccontextmanager
-    async def mock_sessionmaker():
-        yield db_session
-
-    ctx = WorkerContext(redis=AsyncMock(), db_sessionmaker=mock_sessionmaker)
-    repo = UploadWorkerRepository(ctx)
-
-    stage = await repo.get_pipeline_stage(upload_id)
-    assert stage == 0
-
-    await repo.checkpoint_pipeline_stage(upload_id, 2)
-    stage = await repo.get_pipeline_stage(upload_id)
-    assert stage == 2
 
 
 @pytest.mark.asyncio
@@ -159,7 +124,10 @@ async def test_dead_letter_queue_retry(client: AsyncClient, db_session: AsyncSes
     mock_pool = AsyncMock()
     mock_pool.enqueue_job = AsyncMock(return_value=None)
 
-    with patch("app.core.database.redis.arq_pool", mock_pool):
+    with (
+        patch("app.core.database.redis.arq_pool", mock_pool),
+        patch("app.core.storage.facade.object_exists", AsyncMock(return_value=True)),
+    ):
         response = await client.post(
             f"/api/admin/dlq/{job_id}/retry",
             headers=_auth_headers(admin_user),
@@ -189,7 +157,7 @@ async def test_unexpected_pipeline_failure_requests_arq_retry_without_terminal_e
     from app.workers.upload.context import WorkerContext
     from app.workers.upload.pipeline import UploadPipeline
 
-    ctx = WorkerContext(redis=AsyncMock(), db_sessionmaker=None, job_try=1)
+    ctx = WorkerContext(redis=AsyncMock(), db_sessionmaker=idle_sessionmaker(), job_try=1)
     pipeline = UploadPipeline(
         ctx,
         user_id="user-1",
@@ -203,7 +171,8 @@ async def test_unexpected_pipeline_failure_requests_arq_retry_without_terminal_e
     pipeline.cache.emit_event = AsyncMock()
     pipeline.cache.is_cancelled = AsyncMock(return_value=False)
     pipeline.repo = MagicMock()
-    pipeline.repo.get_pipeline_stage = AsyncMock(return_value=0)
+    pipeline.repo.is_published = AsyncMock(return_value=False)
+    pipeline.repo.is_upload_cancelled = AsyncMock(return_value=False)
     pipeline.repo.update_upload_status = AsyncMock()
     pipeline.repo.insert_dead_letter = AsyncMock()
 

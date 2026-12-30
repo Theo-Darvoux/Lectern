@@ -11,6 +11,7 @@ from PIL import Image
 
 from app.config import settings
 from app.core.common.exceptions import BadRequestError
+from app.core.security import zip_extraction
 from app.core.security.isolated_parser import (
     extract_office_thumbnail_isolated,
     inspect_upload,
@@ -178,8 +179,8 @@ async def test_batch_zip_extraction_does_not_invoke_parent_process_parser(
     monkeypatch.setattr(settings, "processing_root", str(processing_root))
 
     with patch.object(
-        batch_zip,
-        "_extract_zip_sync",
+        zip_extraction,
+        "extract_zip_sync",
         side_effect=AssertionError("hostile ZIP reached the API process parser"),
     ):
         entries, skipped = await batch_zip._extract_zip_bounded(

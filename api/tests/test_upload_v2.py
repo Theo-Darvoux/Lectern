@@ -21,17 +21,17 @@ import pytest
 from httpx import AsyncClient
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.common.upload_queues import (
+    FAST_QUEUE_THRESHOLD,
+    UPLOAD_FAST_QUEUE,
+    UPLOAD_SLOW_QUEUE,
+)
 from app.core.security.file_security import SvgSecurityError, check_pdf_safety, check_svg_safety
 from app.core.security.scanner import MalwareScanner
 from app.models.upload import Upload
 from app.models.user import User, UserRole
-from app.routers.upload.helpers import (
-    _FAST_QUEUE_NAME,
-    _FAST_QUEUE_THRESHOLD,
-    _SLOW_QUEUE_NAME,
-)
 from app.schemas.material import UploadStatus, UploadStatusOut
-from app.workers.process_upload import _STAGES, _overall
+from app.workers.upload.constants import _STAGES, _overall
 
 # ── Shared helpers ────────────────────────────────────────────────────────────
 
@@ -115,11 +115,11 @@ def test_upload_status_out_backward_compatible() -> None:
 
 
 def test_fallback_scanner_created_when_ctx_empty() -> None:
-    """_get_fallback_scanner returns an initialised MalwareScanner."""
-    from app.workers.process_upload import _get_fallback_scanner
+    """get_fallback_scanner returns an initialised MalwareScanner."""
+    from app.workers.upload.scanner import get_fallback_scanner
 
     with patch.object(MalwareScanner, "initialize") as mock_init:
-        scanner = _get_fallback_scanner()
+        scanner = get_fallback_scanner()
         mock_init.assert_called_once()
     assert isinstance(scanner, MalwareScanner)
 
@@ -238,7 +238,7 @@ async def test_small_file_routed_to_fast_queue(
     assert response.status_code == 202
 
     call_kwargs = mock_arq_pool.enqueue_job.call_args.kwargs
-    assert call_kwargs.get("_queue_name") == _FAST_QUEUE_NAME
+    assert call_kwargs.get("_queue_name") == UPLOAD_FAST_QUEUE
 
 
 @patch("app.routers.upload.direct.get_s3_client")
@@ -256,7 +256,7 @@ async def test_large_file_routed_to_slow_queue(
     await db_session.commit()
 
     # Exactly at the threshold — goes to slow queue
-    large_content = b"%PDF-1.4 " + b"x" * _FAST_QUEUE_THRESHOLD
+    large_content = b"%PDF-1.4 " + b"x" * FAST_QUEUE_THRESHOLD
     response = await client.post(
         "/api/upload",
         files=_make_pdf_file(large_content),
@@ -265,12 +265,12 @@ async def test_large_file_routed_to_slow_queue(
     assert response.status_code == 202
 
     call_kwargs = mock_arq_pool.enqueue_job.call_args.kwargs
-    assert call_kwargs.get("_queue_name") == _SLOW_QUEUE_NAME
+    assert call_kwargs.get("_queue_name") == UPLOAD_SLOW_QUEUE
 
 
 def test_fast_slow_queue_names_distinct() -> None:
     """The two queue name constants must be different strings."""
-    assert _FAST_QUEUE_NAME != _SLOW_QUEUE_NAME
+    assert UPLOAD_FAST_QUEUE != UPLOAD_SLOW_QUEUE
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -334,8 +334,7 @@ async def test_cancel_upload_removes_quarantine_key(
     mock_redis.zrem.assert_awaited_once()
 
 
-async def test_concurrent_cancel_upload_releases_staging_cas_reference_once() -> None:
-    """Concurrent retries share one CAS operation and cannot double-decrement."""
+async def test_concurrent_cancel_upload_ends_cas_ownership() -> None:
     from app.routers.upload.status import cancel_upload
 
     user_id = uuid.uuid4()
@@ -346,20 +345,6 @@ async def test_concurrent_cancel_upload_releases_staging_cas_reference_once() ->
     redis = AsyncMock()
     redis.zrange = AsyncMock(return_value=[staging_key.encode()])
     redis.zrem = AsyncMock(return_value=1)
-
-    ref_count = 2
-    completed_operations: set[str] = set()
-
-    async def eval_cas_decrement(_script: str, numkeys: int, *keys: object) -> int:
-        nonlocal ref_count
-        operation_key = str(keys[1]) if numkeys == 2 else str(uuid.uuid4())
-        if operation_key in completed_operations:
-            return ref_count
-        completed_operations.add(operation_key)
-        ref_count -= 1
-        return ref_count
-
-    redis.eval = AsyncMock(side_effect=eval_cas_decrement)
 
     row = MagicMock(
         sha256=sha256,
@@ -389,7 +374,7 @@ async def test_concurrent_cancel_upload_releases_staging_cas_reference_once() ->
     with (
         patch("app.routers.upload.status.redis_lock", serialized_lock),
         patch(
-            "app.routers.upload.status._release_storage_reservation",
+            "app.routers.upload.status.release_storage_reservation",
             new_callable=AsyncMock,
         ),
         patch(
@@ -402,8 +387,7 @@ async def test_concurrent_cancel_upload_releases_staging_cas_reference_once() ->
             cancel_upload(upload_id, MagicMock(id=user_id), redis, session),
         )
 
-    assert ref_count == 1
-    assert len(completed_operations) == 1
+    assert (row.status, row.cas_ref_count) == ("cancelled", 0)
     delete_object.assert_not_awaited()
 
 
@@ -609,8 +593,8 @@ def test_worker_settings_classes_exist() -> None:
     )
 
     assert WorkerSettings.functions
-    assert UploadFastWorkerSettings.queue_name == _FAST_QUEUE_NAME
-    assert UploadSlowWorkerSettings.queue_name == _SLOW_QUEUE_NAME
+    assert UploadFastWorkerSettings.queue_name == UPLOAD_FAST_QUEUE
+    assert UploadSlowWorkerSettings.queue_name == UPLOAD_SLOW_QUEUE
 
 
 def test_upload_fast_worker_has_process_upload() -> None:

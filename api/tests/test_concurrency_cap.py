@@ -4,7 +4,7 @@ import pytest
 from fastapi import Request
 
 from app.core.common.upload_errors import UploadErrorCode
-from app.core.database.redis import RedisSemaphoreTimeoutError
+from app.core.database.redis_locks import RedisSemaphoreTimeoutError
 from app.routers.tus import tus_patch
 
 
@@ -24,7 +24,7 @@ async def test_tus_concurrency_cap_enforced():
 
     with (
         patch(
-            "app.routers.tus._load_state",
+            "app.routers.tus.load_tus_session",
             new_callable=AsyncMock,
             return_value={"user_id": "user-123", "upload_id": "upload-123", "offset": "0"},
         ),

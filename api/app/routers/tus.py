@@ -41,23 +41,21 @@ from app.core.common.exceptions import (
     AppError,
     BadRequestError,
     ConflictError,
-    ForbiddenError,
-    NotFoundError,
     ServiceUnavailableError,
 )
 from app.core.common.upload_errors import UploadErrorCode
 from app.core.common.upload_keys import UPLOAD_QUOTA_PREFIX
 from app.core.common.upload_limits import configured_allowed_extensions, configured_allowed_mimes
 from app.core.database.database import get_db
-from app.core.database.redis import (
-    RedisClient,
+from app.core.database.redis import RedisClient, get_redis
+from app.core.database.redis_locks import (
     RedisConcurrencyError,
     RedisSemaphoreTimeoutError,
-    get_redis,
     redis_lock,
     redis_semaphore,
 )
 from app.core.media.mimetypes import MimeRegistry, guess_mime_from_bytes
+from app.core.storage.capacity import release_storage_reservation, reserve_storage_limit
 from app.core.storage.facade import (
     abort_multipart_upload,
     create_multipart_upload,
@@ -72,28 +70,28 @@ from app.dependencies.auth import CurrentUser
 from app.dependencies.rate_limit import rate_limit_uploads
 from app.models.upload import Upload
 from app.models.user import MODERATOR_ROLES
-from app.routers.upload.cancellation import (
+from app.routers.upload.validators import _check_per_type_size, _validate_filename
+from app.services.upload import (
+    TUS_ACTIVE_SESSIONS,
+    TUS_STATE_TTL,
     cancel_upload_lifecycle,
+    check_pending_cap,
+    create_tus_session,
+    create_upload_row,
+    delete_tus_session,
+    enqueue_processing,
+    load_tus_session,
+    tus_lock_name,
+    tus_state_key,
     upload_cancel_key,
     upload_lifecycle_lock_name,
 )
-from app.routers.upload.helpers import (
-    _check_pending_cap,
-    _create_upload_row,
-    _enqueue_processing,
-    _release_storage_reservation,
-    _reserve_storage_limit,
-)
-from app.routers.upload.validators import _check_per_type_size, _validate_filename
 
 logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/api/upload/tus", tags=["upload"])
 
 TUS_VERSION = "1.0.0"
-_TUS_STATE_PREFIX = "tus:state:"
-_TUS_STATE_TTL = 24 * 3600
-_TUS_ACTIVE_SESSIONS = "tus:active_sessions"
 _TUS_SEMAPHORE_ACQUIRE_TIMEOUT = 0.05
 _TUS_SEMAPHORE_LEASE_SECONDS = 300.0
 _S3_MIN_PART_BYTES = 5 * 1024 * 1024
@@ -105,10 +103,6 @@ _TUS_HEADERS = {
 
 def _tus_headers(**extra: str) -> dict[str, str]:
     return {**_TUS_HEADERS, **extra}
-
-
-def _tus_lock_name(tus_id: str) -> str:
-    return f"tus:{tus_id}"
 
 
 async def _upload_is_cancelled(
@@ -146,18 +140,16 @@ async def _cleanup_failed_completion(
     db: AsyncSession,
 ) -> None:
     """Make a failed final S3 completion terminal and release its resources."""
-    state_key = f"{_TUS_STATE_PREFIX}{tus_id}"
     quarantine_key = state["quarantine_key"]
     upload_id = state["upload_id"]
     user_id = state["user_id"]
 
     with contextlib.suppress(Exception):
         await abort_multipart_upload(quarantine_key, state["s3_upload_id"])
-    await redis.delete(state_key)
-    await redis.srem(_TUS_ACTIVE_SESSIONS, tus_id)  # type: ignore[misc]
+    await delete_tus_session(tus_id, redis)
     await redis.zrem(f"{UPLOAD_QUOTA_PREFIX}{user_id}", quarantine_key)
     await redis.zrem(f"{UPLOAD_QUOTA_PREFIX}{user_id}", f"staging:{user_id}:{upload_id}")
-    await _release_storage_reservation(upload_id, redis)
+    await release_storage_reservation(upload_id, redis)
     await db.execute(
         sql_update(Upload)
         .where(Upload.upload_id == upload_id, Upload.status != "cancelled")
@@ -174,7 +166,7 @@ async def _finalize_tus_upload(
     db: AsyncSession,
 ) -> Response:
     """Verify multipart completion, persist it, and enqueue exactly once."""
-    state_key = f"{_TUS_STATE_PREFIX}{tus_id}"
+    state_key = tus_state_key(tus_id)
     quarantine_key = state["quarantine_key"]
     total_length = int(state["length"])
 
@@ -245,7 +237,7 @@ async def _finalize_tus_upload(
 
     await _ensure_upload_active(state, redis, db)
     await redis.zadd(f"{UPLOAD_QUOTA_PREFIX}{state['user_id']}", {quarantine_key: time.time()})
-    await _enqueue_processing(
+    await enqueue_processing(
         user_id=state["user_id"],
         upload_id=state["upload_id"],
         quarantine_key=quarantine_key,
@@ -263,9 +255,9 @@ async def _finalize_tus_upload(
             "finalizing": "0",
         },
     )
-    await redis.expire(state_key, _TUS_STATE_TTL)
+    await redis.expire(state_key, TUS_STATE_TTL)
     state["enqueued"] = "1"
-    await redis.srem(_TUS_ACTIVE_SESSIONS, tus_id)  # type: ignore[misc]
+    await redis.srem(TUS_ACTIVE_SESSIONS, tus_id)  # type: ignore[misc]
     return Response(
         status_code=204,
         headers=_tus_headers(
@@ -383,12 +375,11 @@ async def tus_create(
 
     tus_id = str(uuid.uuid4())
     upload_id = str(uuid.uuid4())
-    await _reserve_storage_limit(upload_length, upload_id, redis, db)
+    await reserve_storage_limit(upload_length, upload_id, redis, db)
     quarantine_key = f"quarantine/{user_id}/{upload_id}/{safe_name}"
     s3_upload_id: str | None = None
-    state_key = f"{_TUS_STATE_PREFIX}{tus_id}"
     try:
-        await _check_pending_cap(
+        await check_pending_cap(
             user_id,
             redis,
             db,
@@ -398,7 +389,7 @@ async def tus_create(
 
         # Flush the DB row before opening the S3 multipart upload so that any DB
         # failure aborts early without leaving an orphaned multipart on S3.
-        await _create_upload_row(
+        await create_upload_row(
             upload_id=upload_id,
             user_id=user_id,
             quarantine_key=quarantine_key,
@@ -425,19 +416,16 @@ async def tus_create(
             "length": str(upload_length),
             "parts": "[]",
         }
-        await redis.hset(state_key, mapping=state)  # type: ignore[arg-type, misc]
-        await redis.expire(state_key, _TUS_STATE_TTL)
-        await redis.sadd(_TUS_ACTIVE_SESSIONS, tus_id)  # type: ignore[misc]
+        await create_tus_session(tus_id, state, redis)
     except BaseException:
         if s3_upload_id is not None:
             with contextlib.suppress(Exception):
                 await abort_multipart_upload(quarantine_key, s3_upload_id)
         with contextlib.suppress(Exception):
-            await redis.delete(state_key)
-            await redis.srem(_TUS_ACTIVE_SESSIONS, tus_id)  # type: ignore[misc]
+            await delete_tus_session(tus_id, redis)
             await redis.zrem(f"{UPLOAD_QUOTA_PREFIX}{user_id}", quarantine_key)
         with contextlib.suppress(Exception):
-            await _release_storage_reservation(upload_id, redis)
+            await release_storage_reservation(upload_id, redis)
         raise
 
     location = f"{request.base_url}api/upload/tus/{tus_id}"
@@ -456,8 +444,8 @@ async def tus_head(
 ) -> Response:
     """Return current offset and reconcile a finalizing upload when needed."""
     tus_id_str = str(tus_id)
-    async with redis_lock(redis, _tus_lock_name(tus_id_str), timeout=120.0):
-        state = await _load_state(tus_id_str, user, redis)
+    async with redis_lock(redis, tus_lock_name(tus_id_str), timeout=120.0):
+        state = await load_tus_session(tus_id_str, str(user.id), redis)
         extra: dict[str, str] = {}
         if int(state["offset"]) == int(state["length"]) and (
             state.get("finalizing") == "1" or state.get("multipart_completed") == "1"
@@ -538,10 +526,10 @@ async def _tus_patch_admitted(
                             code=UploadErrorCode.TUS_CHECKSUM_MISMATCH,
                         )
 
-        async with redis_lock(redis, _tus_lock_name(tus_id_str), timeout=120.0):
+        async with redis_lock(redis, tus_lock_name(tus_id_str), timeout=120.0):
             # The preflight ownership check happened before reading the body. Reload
             # under the mutation lock so DELETE/HEAD/PATCH cannot act on stale state.
-            state = await _load_state(tus_id_str, user, redis)
+            state = await load_tus_session(tus_id_str, str(user.id), redis)
             async with redis_lock(
                 redis,
                 upload_lifecycle_lock_name(state["upload_id"]),
@@ -593,7 +581,7 @@ async def _tus_patch_admitted(
                                     f"File content ({detected_mime}) does not match declared type ({state['mime_type']}).",
                                     code=UploadErrorCode.TUS_CONTENT_TYPE,
                                 )
-                            await redis.hset(f"{_TUS_STATE_PREFIX}{tus_id_str}", "sniffed", "1")  # type: ignore[misc]
+                            await redis.hset(tus_state_key(tus_id_str), "sniffed", "1")  # type: ignore[misc]
 
                 await _ensure_upload_active(state, redis, db)
 
@@ -635,7 +623,7 @@ async def _tus_patch_admitted(
 
                 parts.append({"PartNumber": part_number, "ETag": etag})
                 new_offset = current_offset + chunk_size
-                state_key = f"{_TUS_STATE_PREFIX}{tus_id_str}"
+                state_key = tus_state_key(tus_id_str)
                 state_update: dict[str, str] = {
                     "offset": str(new_offset),
                     "parts": json.dumps(parts),
@@ -643,7 +631,7 @@ async def _tus_patch_admitted(
                 if is_final:
                     state_update["finalizing"] = "1"
                 await redis.hset(state_key, mapping=state_update)  # type: ignore[arg-type]
-                await redis.expire(state_key, _TUS_STATE_TTL)  # type: ignore[misc]
+                await redis.expire(state_key, TUS_STATE_TTL)  # type: ignore[misc]
                 state.update(state_update)
 
                 if is_final:
@@ -699,7 +687,7 @@ async def tus_patch(
         )
 
     # Reject unknown, foreign, and terminal resources before consuming a potentially large body.
-    preflight_state = await _load_state(tus_id_str, user, redis)
+    preflight_state = await load_tus_session(tus_id_str, str(user.id), redis)
     await _ensure_upload_active(preflight_state, redis, db)
     preflight_offset = int(preflight_state["offset"])
     if client_offset != preflight_offset:
@@ -753,10 +741,10 @@ async def tus_delete(
 ) -> Response:
     """Cancel through the shared CAS-aware lifecycle operation."""
     tus_id_str = str(tus_id)
-    state_key = f"{_TUS_STATE_PREFIX}{tus_id_str}"
+    state_key = tus_state_key(tus_id_str)
 
-    async with redis_lock(redis, _tus_lock_name(tus_id_str), timeout=120.0):
-        state = await _load_state(tus_id_str, user, redis, allow_cancelled=True)
+    async with redis_lock(redis, tus_lock_name(tus_id_str), timeout=120.0):
+        state = await load_tus_session(tus_id_str, str(user.id), redis, allow_cancelled=True)
         upload_id = state["upload_id"]
         user_id = state["user_id"]
         quarantine_key = state["quarantine_key"]
@@ -764,7 +752,7 @@ async def tus_delete(
         # Preserve protocol retry state before cancellation starts. The state is
         # removed only after multipart, object, CAS, quota, and reservation cleanup succeed.
         await redis.hset(state_key, mapping={"cancelled": "1"})  # type: ignore[arg-type]
-        await redis.expire(state_key, _TUS_STATE_TTL)
+        await redis.expire(state_key, TUS_STATE_TTL)
 
         async with redis_lock(
             redis,
@@ -779,7 +767,7 @@ async def tus_delete(
                 db=db,
                 reason="Aborted by user",
                 delete_object_fn=delete_object,
-                release_reservation_fn=_release_storage_reservation,
+                release_reservation_fn=release_storage_reservation,
                 cleanup_operations=(
                     lambda: abort_multipart_upload(
                         quarantine_key,
@@ -790,35 +778,6 @@ async def tus_delete(
                 known_owned=True,
             )
 
-        await redis.delete(state_key)
-        await redis.srem(_TUS_ACTIVE_SESSIONS, tus_id_str)  # type: ignore[misc]
+        await delete_tus_session(tus_id_str, redis)
 
     return Response(status_code=204, headers=_TUS_HEADERS)
-
-
-async def _load_state(
-    tus_id: str,
-    user: CurrentUser,
-    redis: RedisClient,
-    *,
-    allow_cancelled: bool = False,
-) -> dict[str, str]:
-    """Load TUS state, enforcing ownership and terminal cancellation."""
-    state_key = f"{_TUS_STATE_PREFIX}{tus_id}"
-    state = await redis.hgetall(state_key)  # type: ignore[misc]
-    if not state:
-        raise NotFoundError(
-            "Upload not found or expired.", code=UploadErrorCode.TUS_UPLOAD_NOT_FOUND
-        )
-
-    decoded: dict[str, str] = {
-        (k.decode() if isinstance(k, bytes) else k): (v.decode() if isinstance(v, bytes) else v)
-        for k, v in state.items()
-    }
-
-    if decoded.get("user_id") != str(user.id):
-        raise ForbiddenError("Upload does not belong to you")
-    if decoded.get("cancelled") == "1" and not allow_cancelled:
-        raise ConflictError("Upload was cancelled")
-
-    return decoded

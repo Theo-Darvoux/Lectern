@@ -9,11 +9,8 @@ from pathlib import Path
 from typing import Any
 
 from app.config import settings
-from app.core.database.redis import (
-    RedisSemaphoreUnavailableError,
-    redis_client,
-    redis_semaphore,
-)
+from app.core.database.redis import redis_client
+from app.core.database.redis_locks import RedisSemaphoreUnavailableError, redis_semaphore
 from app.core.security.sandbox import async_sandboxed_run
 
 logger = logging.getLogger(__name__)

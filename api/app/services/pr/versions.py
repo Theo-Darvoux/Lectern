@@ -8,7 +8,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.common.exceptions import ConflictError
 from app.core.common.upload_limits import enforce_upload_size_limit
-from app.core.database.post_commit import PostCommitKey, register_transaction_callbacks
+from app.core.database.post_commit import register_transaction_callbacks
 from app.core.security.async_utils import shielded_await
 from app.core.storage.facade import copy_object, delete_object, get_object_info
 from app.models.cas_staging_claim import CasStagingClaim
@@ -230,7 +230,7 @@ async def _make_version_for_file(
 
     Handles CAS V2 (cas/ prefix) and legacy V1 (uploads/ prefix) keys.
     V1 keys are copied to the materials/ prefix and scheduled for deletion.
-    CAS keys get their content-addressed ref incremented.
+    The new row is what keeps a CAS object alive from then on.
     """
     prepared_files = typing.cast(
         dict[int, _PreparedVersionFile],
@@ -275,24 +275,5 @@ async def _make_version_for_file(
     )
     db.add(mv)
     await db.flush()
-
-    if mv.file_key and mv.file_key.startswith("cas/") and mv.cas_sha256:
-        db.info.setdefault(PostCommitKey.JOBS, []).append(
-            (
-                "add_cas_references",
-                [
-                    {
-                        "sha256": mv.cas_sha256,
-                        "operation_id": f"pr:{pr_id}:version:{mv.id}:add",
-                        "initial_data": {
-                            "final_key": mv.file_key,
-                            "size": mv.file_size,
-                            "mime_type": mv.file_mime_type,
-                            "file_name": mv.file_name,
-                        },
-                    }
-                ],
-            )
-        )
 
     return mv

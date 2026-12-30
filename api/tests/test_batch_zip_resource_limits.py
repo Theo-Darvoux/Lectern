@@ -9,6 +9,7 @@ import pytest
 
 from app.config import settings
 from app.core.common.exceptions import BadRequestError
+from app.core.security import zip_extraction
 from app.routers.upload import batch_zip
 
 
@@ -21,10 +22,10 @@ def test_extract_zip_rejects_insufficient_disk_before_writing(tmp_path) -> None:
 
     no_free_space = SimpleNamespace(total=1, used=1, free=0)
     with (
-        patch("app.routers.upload.batch_zip.shutil.disk_usage", return_value=no_free_space),
+        patch("app.core.security.zip_extraction.shutil.disk_usage", return_value=no_free_space),
         pytest.raises(BadRequestError, match="Insufficient temporary disk space"),
     ):
-        batch_zip._extract_zip_sync(str(archive_path), str(extraction_path), max_members=10)
+        zip_extraction.extract_zip_sync(str(archive_path), str(extraction_path), max_members=10)
 
     assert list(extraction_path.iterdir()) == []
 
@@ -76,7 +77,7 @@ def test_extract_zip_rejects_unicode_normalized_traversal(tmp_path) -> None:
         archive.writestr("．．／escape.txt", b"payload")
 
     with pytest.raises(BadRequestError, match="unsafe path"):
-        batch_zip._extract_zip_sync(str(archive_path), str(extraction_path), max_members=10)
+        zip_extraction.extract_zip_sync(str(archive_path), str(extraction_path), max_members=10)
 
 
 def test_extract_zip_rejects_casefold_and_hierarchy_collisions(tmp_path) -> None:
@@ -88,14 +89,16 @@ def test_extract_zip_rejects_casefold_and_hierarchy_collisions(tmp_path) -> None
         archive.writestr("File.txt", b"one")
         archive.writestr("file.txt", b"two")
     with pytest.raises(BadRequestError, match="colliding file paths"):
-        batch_zip._extract_zip_sync(str(casefold_archive), str(extraction_path), max_members=10)
+        zip_extraction.extract_zip_sync(str(casefold_archive), str(extraction_path), max_members=10)
 
     hierarchy_archive = tmp_path / "hierarchy.zip"
     with zipfile.ZipFile(hierarchy_archive, "w") as archive:
         archive.writestr("folder", b"file")
         archive.writestr("folder/child.txt", b"child")
     with pytest.raises(BadRequestError, match="colliding file paths"):
-        batch_zip._extract_zip_sync(str(hierarchy_archive), str(extraction_path), max_members=10)
+        zip_extraction.extract_zip_sync(
+            str(hierarchy_archive), str(extraction_path), max_members=10
+        )
 
 
 def test_extract_zip_persists_canonical_relative_path(tmp_path) -> None:
@@ -105,7 +108,7 @@ def test_extract_zip_persists_canonical_relative_path(tmp_path) -> None:
     with zipfile.ZipFile(archive_path, "w") as archive:
         archive.writestr("Ｆｏｌｄｅｒ／file.txt", b"payload")
 
-    entries, skipped = batch_zip._extract_zip_sync(
+    entries, skipped = zip_extraction.extract_zip_sync(
         str(archive_path), str(extraction_path), max_members=10
     )
     assert skipped == []

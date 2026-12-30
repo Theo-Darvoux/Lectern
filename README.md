@@ -51,6 +51,7 @@ For a full local dev setup (running components individually, seeding the databas
 | [docs/environment-variables.md](docs/environment-variables.md) | Complete `.env` reference with defaults |
 | [docs/upload-pipeline.md](docs/upload-pipeline.md) | File upload flow: tus → CAS → scanner → ARQ |
 | [docs/pull-requests.md](docs/pull-requests.md) | Collaborative PR workflow for material changes |
+| [docs/CONTRIBUTING.md](docs/CONTRIBUTING.md) | Where code goes, coding rules, checks to run |
 | [docs/adr/](docs/adr/) | Architecture Decision Records |
 
 ## Project layout
@@ -66,5 +67,7 @@ compose.prod.yaml     Prod overlay, explicit (prebuilt images, gunicorn, resourc
 ```
 
 ## Contributing
+
+To change the code, read [docs/CONTRIBUTING.md](docs/CONTRIBUTING.md): where each file goes, the rules, and the checks to run.
 
 All changes to materials and directories go through the pull-request workflow, see [docs/pull-requests.md](docs/pull-requests.md).

@@ -214,7 +214,7 @@ async def test_quota_exceeded_rejected(
     mock_s3_cm, client: AsyncClient, db_session: AsyncSession, mock_redis: AsyncMock
 ) -> None:
     """Upload is rejected when the user's pending upload count hits the cap."""
-    from app.routers.upload.helpers import MAX_PENDING_UPLOADS
+    from app.services.upload import MAX_PENDING_UPLOADS
 
     user = await _create_user(db_session)
     await db_session.commit()
@@ -238,7 +238,7 @@ async def test_privileged_user_no_quota_cap(
     client: AsyncClient, db_session: AsyncSession, mock_redis: AsyncMock
 ) -> None:
     """Privileged users are never blocked by the pending-upload count cap."""
-    from app.routers.upload.helpers import MAX_PENDING_UPLOADS
+    from app.services.upload import MAX_PENDING_UPLOADS
 
     user = await _create_user(db_session, UserRole.BUREAU)
     await db_session.commit()
@@ -349,11 +349,11 @@ async def test_processing_job_enqueued_after_upload(
     assert resp.status_code == 202
 
     # A short PDF is routed by size, so it goes to the fast queue.
-    from app.routers.upload.helpers import _FAST_QUEUE_NAME
+    from app.core.common.upload_queues import UPLOAD_FAST_QUEUE
 
     mock_arq_pool.enqueue_job.assert_called_once_with(
         "process_upload",
-        _queue_name=_FAST_QUEUE_NAME,
+        _queue_name=UPLOAD_FAST_QUEUE,
         user_id=str(user.id),
         upload_id=ANY,
         quarantine_key=resp.json()["file_key"],

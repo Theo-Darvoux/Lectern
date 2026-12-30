@@ -35,7 +35,7 @@ async def test_read_full_object_rejects_large_object():
     mock_client.__aenter__ = AsyncMock(return_value=mock_client)
     mock_client.__aexit__ = AsyncMock(return_value=False)
 
-    with patch("app.core.storage.s3.S3Backend.get_s3_client", return_value=mock_client):
+    with patch("app.core.storage.backends.s3.S3Backend.get_s3_client", return_value=mock_client):
         with pytest.raises(ValueError, match="50 MiB"):
             await read_full_object("uploads/user/id/file.pdf")
 
@@ -58,7 +58,7 @@ async def test_read_full_object_allows_small_object():
     mock_client.__aenter__ = AsyncMock(return_value=mock_client)
     mock_client.__aexit__ = AsyncMock(return_value=False)
 
-    with patch("app.core.storage.s3.S3Backend.get_s3_client", return_value=mock_client):
+    with patch("app.core.storage.backends.s3.S3Backend.get_s3_client", return_value=mock_client):
         result = await read_full_object("uploads/user/id/small.txt")
 
     assert result == payload
@@ -69,7 +69,7 @@ async def test_read_full_object_allows_small_object():
 
 def test_dynamic_part_size_small_file():
     """Files ≤ 100 MiB get 8 MiB parts."""
-    from app.core.storage.facade import dynamic_part_size
+    from app.core.storage.backends.s3 import dynamic_part_size
 
     assert dynamic_part_size(50 * 1024 * 1024) == 8 * 1024 * 1024
     assert dynamic_part_size(100 * 1024 * 1024) == 8 * 1024 * 1024
@@ -77,7 +77,7 @@ def test_dynamic_part_size_small_file():
 
 def test_dynamic_part_size_medium_file():
     """Files 100–500 MiB get 16 MiB parts."""
-    from app.core.storage.facade import dynamic_part_size
+    from app.core.storage.backends.s3 import dynamic_part_size
 
     assert dynamic_part_size(101 * 1024 * 1024) == 16 * 1024 * 1024
     assert dynamic_part_size(500 * 1024 * 1024) == 16 * 1024 * 1024
@@ -85,44 +85,13 @@ def test_dynamic_part_size_medium_file():
 
 def test_dynamic_part_size_large_file():
     """Files > 500 MiB get 32 MiB parts."""
-    from app.core.storage.facade import dynamic_part_size
+    from app.core.storage.backends.s3 import dynamic_part_size
 
     assert dynamic_part_size(501 * 1024 * 1024) == 32 * 1024 * 1024
     assert dynamic_part_size(2 * 1024 * 1024 * 1024) == 32 * 1024 * 1024
 
 
 # ── 4.13: Skip compression for small files ───────────────────────────────────
-
-
-@pytest.mark.asyncio
-async def test_compress_file_path_skips_tiny_files(tmp_path: Path):
-    """compress_file_path returns the original path unchanged for files < 10 KiB."""
-    from app.core.security.file_security import compress_file_path
-
-    small_file = tmp_path / "tiny.pdf"
-    small_file.write_bytes(b"%PDF-1.7\n" + b"x" * 100)  # well under 10 KB
-
-    result = await compress_file_path(small_file, "application/pdf")
-    assert result.path == small_file
-    assert result.content_encoding is None
-
-
-@pytest.mark.asyncio
-async def test_compress_file_path_does_not_skip_larger_files(tmp_path: Path):
-    """compress_file_path does NOT short-circuit for files ≥ 10 KiB."""
-    from app.core.security.file_security import compress_file_path
-    from app.core.security.file_security.compress import _COMPRESSION_SKIP_THRESHOLD
-
-    large_file = tmp_path / "large.txt"
-    large_file.write_bytes(b"a" * (_COMPRESSION_SKIP_THRESHOLD + 1))
-
-    # We only verify it doesn't immediately return the same path (it tries to compress)
-    # The actual compression may or may not reduce size, so we just check it ran.
-    with patch(
-        "app.core.security.file_security.compress._gzip_compress_path", return_value=large_file
-    ):
-        result = await compress_file_path(large_file, "text/plain")
-    assert result is not None  # didn't raise
 
 
 # ── 4.7: Parallel scan + strip ───────────────────────────────────────────────

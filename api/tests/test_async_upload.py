@@ -7,6 +7,7 @@ import pytest
 from httpx import AsyncClient
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.models.upload import Upload
 from app.models.user import User, UserRole
 from app.schemas.material import UploadStatus
 
@@ -93,19 +94,23 @@ async def test_async_upload_flow(
 
 
 @pytest.mark.asyncio
-async def test_worker_process_upload_logic():
+async def test_worker_process_upload_logic(db_session: AsyncSession, mock_redis: AsyncMock):
     """Test the internal logic of the process_upload worker function."""
+    import app.core.database.database as database
     from app.workers.process_upload import process_upload
 
-    mock_redis = AsyncMock()
-    mock_redis.exists = AsyncMock(return_value=0)  # Not cancelled
-    mock_redis.eval = AsyncMock(return_value=1)  # CAS increment returns 1
-    mock_redis.rpush = AsyncMock(return_value=1)  # rpush returns list length as int
-    mock_redis.get = AsyncMock(return_value=None)  # No cached CAS entries
-    ctx = {"redis": mock_redis}
+    ctx = {"redis": mock_redis, "db_sessionmaker": database.async_session_factory}
     user_id = str(uuid.uuid4())
     upload_id = str(uuid.uuid4())
     q_key = f"quarantine/{user_id}/{upload_id}/hash/test.pdf"
+    upload = Upload(
+        upload_id=upload_id,
+        user_id=uuid.UUID(user_id),
+        quarantine_key=q_key,
+        filename="test.pdf",
+    )
+    db_session.add(upload)
+    await db_session.commit()
 
     with (
         patch(
@@ -121,7 +126,7 @@ async def test_worker_process_upload_logic():
             "app.workers.upload.stages.scan_strip.check_pdf_safety_isolated",
             new_callable=AsyncMock,
         ),
-        patch("app.workers.upload.pipeline.MalwareScanner") as mock_scanner_cls,
+        patch("app.workers.upload.scanner.MalwareScanner") as mock_scanner_cls,
         patch(
             "app.workers.upload.stages.scan_strip.sanitize_upload", new_callable=AsyncMock
         ) as mock_sanitize,
@@ -187,3 +192,6 @@ async def test_worker_process_upload_logic():
         if not found_clean:
             print(ctx["redis"].set.call_args_list)
         assert found_clean
+
+    await db_session.refresh(upload)
+    assert (upload.status, upload.cas_ref_count) == ("clean", 1)

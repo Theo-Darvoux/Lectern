@@ -12,7 +12,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
 from app.core.database.database import get_db
-from app.core.database.redis import RedisClient, RedisLockTimeoutError, get_redis, redis_lock
+from app.core.database.redis import RedisClient, get_redis
+from app.core.database.redis_locks import RedisLockTimeoutError, redis_lock
 from app.dependencies.auth import CurrentUser
 from app.models.directory import Directory
 from app.models.featured import FeaturedItem

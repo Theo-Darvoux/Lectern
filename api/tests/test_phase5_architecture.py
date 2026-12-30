@@ -3,7 +3,7 @@
 Covers:
 - 3.4: Redis degradation — quota check falls back to DB count on Redis failure
 - 3.5: CAS dual-write — _update_db_status receives cas_key + cas_ref_count
-- 3.6: Mandatory Upload DB row — _create_upload_row raises on DB failure
+- 3.6: Mandatory Upload DB row — create_upload_row raises on DB failure
 - 3.8: Status-based cleanup — query DB for terminal uploads (no S3 scan)
 - 3.10: Webhook retry — exponential backoff via ARQ re-enqueue, DLQ after 3 attempts
 - 3.11: Optimistic locking — version_lock on MaterialVersion, conflict detection
@@ -44,15 +44,15 @@ async def _create_user(db: AsyncSession, role: UserRole = UserRole.STUDENT) -> U
 
 @pytest.mark.asyncio
 async def test_create_upload_row_raises_on_db_failure():
-    """_create_upload_row must raise (not swallow) DB errors."""
-    from app.routers.upload.helpers import _create_upload_row
+    """create_upload_row must raise (not swallow) DB errors."""
+    from app.services.upload import create_upload_row
 
     mock_db = AsyncMock()
     mock_db.add = MagicMock()
     mock_db.flush = AsyncMock(side_effect=RuntimeError("DB unavailable"))
 
     with pytest.raises(RuntimeError, match="DB unavailable"):
-        await _create_upload_row(
+        await create_upload_row(
             upload_id=str(uuid.uuid4()),
             user_id=str(uuid.uuid4()),
             quarantine_key="quarantine/x/y/z.pdf",
@@ -69,7 +69,7 @@ async def test_create_upload_row_raises_on_db_failure():
 @pytest.mark.asyncio
 async def test_quota_check_falls_back_to_db_on_redis_failure(mock_redis: AsyncMock):
     """On Redis failure, quota check uses DB count and allows upload below cap."""
-    from app.routers.upload.helpers import _check_pending_cap
+    from app.services.upload import check_pending_cap
 
     user_id = str(uuid.uuid4())
     mock_redis.zremrangebyscore.side_effect = ConnectionError("Redis down")
@@ -83,14 +83,14 @@ async def test_quota_check_falls_back_to_db_on_redis_failure(mock_redis: AsyncMo
 
     with patch("app.core.database.database.async_session_factory", return_value=mock_session_ctx):
         # Should not raise
-        await _check_pending_cap(user_id, mock_redis, mock_db)
+        await check_pending_cap(user_id, mock_redis, mock_db)
 
 
 @pytest.mark.asyncio
 async def test_quota_check_db_fallback_enforces_cap(mock_redis: AsyncMock):
     """On Redis failure + DB shows cap exceeded, upload is rejected."""
     from app.core.common.exceptions import BadRequestError
-    from app.routers.upload.helpers import MAX_PENDING_UPLOADS, _check_pending_cap
+    from app.services.upload import MAX_PENDING_UPLOADS, check_pending_cap
 
     user_id = str(uuid.uuid4())
     mock_redis.zremrangebyscore.side_effect = ConnectionError("Redis down")
@@ -104,7 +104,7 @@ async def test_quota_check_db_fallback_enforces_cap(mock_redis: AsyncMock):
 
     with patch("app.core.database.database.async_session_factory", return_value=mock_session_ctx):
         with pytest.raises(BadRequestError):
-            await _check_pending_cap(user_id, mock_redis, mock_db)
+            await check_pending_cap(user_id, mock_redis, mock_db)
 
 
 # ── 3.5: CAS dual-write ───────────────────────────────────────────────────────
@@ -119,195 +119,6 @@ def test_update_db_status_accepts_cas_fields():
     sig = inspect.signature(UploadWorkerRepository.update_upload_status)
     assert "cas_key" in sig.parameters
     assert "cas_ref_count" in sig.parameters
-
-
-@pytest.mark.asyncio
-async def test_increment_cas_ref_returns_count():
-    """_increment_cas_ref returns the new ref count (int)."""
-    from app.core.security.cas import increment_cas_ref as _increment_cas_ref
-
-    mock_redis = AsyncMock()
-    mock_redis.eval = AsyncMock(return_value=1)
-
-    count = await _increment_cas_ref(
-        mock_redis,
-        "a" * 64,
-        operation_id="test-increment-returns-count",
-    )
-    assert count == 1
-
-
-@pytest.mark.asyncio
-async def test_increment_cas_ref_fails_closed_on_error():
-    """Reference tracking failure must not be reported as a valid count."""
-    from app.core.security.cas import CasReferenceError, increment_cas_ref
-
-    mock_redis = AsyncMock()
-    mock_redis.eval = AsyncMock(side_effect=ConnectionError("Redis down"))
-
-    with pytest.raises(CasReferenceError):
-        await increment_cas_ref(
-            mock_redis,
-            "a" * 64,
-            operation_id="test-increment-fails-closed",
-        )
-
-
-# ── 3.10: Webhook retry ───────────────────────────────────────────────────────
-
-
-def test_webhook_backoff_values():
-    """Webhook backoff must be (30, 120, 480) seconds."""
-    from app.workers.webhook_dispatch import _BACKOFF_SECONDS
-
-    assert _BACKOFF_SECONDS == (30, 120, 480)
-
-
-@pytest.mark.asyncio
-async def test_webhook_reenqueues_on_transient_failure():
-    """On 503 response, dispatch_webhook re-enqueues with deferred backoff."""
-
-    from app.workers.webhook_dispatch import dispatch_webhook
-
-    upload_id = str(uuid.uuid4())
-
-    mock_session = AsyncMock()
-    mock_session.__aenter__ = AsyncMock(return_value=mock_session)
-    mock_session.__aexit__ = AsyncMock(return_value=False)
-
-    # Minimal Upload row mock — all fields must be JSON serializable
-    row = MagicMock(
-        spec=[
-            "webhook_url",
-            "upload_id",
-            "status",
-            "final_key",
-            "cas_ref_count",
-            "sha256",
-            "mime_type",
-            "size_bytes",
-        ]
-    )
-    row.webhook_url = "https://example.com/webhook"
-    row.upload_id = upload_id
-    row.status = "clean"
-    row.final_key = "cas/abc"
-    row.cas_ref_count = 1
-    row.sha256 = "a" * 64
-    row.mime_type = "application/pdf"
-    row.size_bytes = 1024
-    mock_session.scalar = AsyncMock(return_value=row)
-
-    mock_arq = AsyncMock()
-
-    ctx = {
-        "db_sessionmaker": lambda: mock_session,
-        "arq": mock_arq,
-    }
-
-    # Simulate 503 transient error
-    mock_response = MagicMock()
-    mock_response.is_success = False
-    mock_response.status_code = 503
-
-    with (
-        patch(
-            "app.workers.webhook_dispatch.resolve_safe_url_async",
-            new_callable=AsyncMock,
-            return_value=MagicMock(),
-        ),
-        patch(
-            "app.workers.webhook_dispatch.post_pinned_https",
-            new_callable=AsyncMock,
-            return_value=mock_response,
-        ),
-    ):
-        await dispatch_webhook(ctx, upload_id=upload_id, attempt=1)
-
-    # Should have re-enqueued with attempt=2
-    mock_arq.enqueue_job.assert_awaited_once()
-    call_kwargs = mock_arq.enqueue_job.await_args.kwargs
-    assert call_kwargs["upload_id"] == upload_id
-    assert call_kwargs["attempt"] == 2
-
-
-@pytest.mark.asyncio
-async def test_webhook_inserts_dlq_after_max_attempts():
-    """After max attempts, dispatch_webhook inserts a dead-letter record."""
-
-    from app.workers.webhook_dispatch import _MAX_ATTEMPTS, dispatch_webhook
-
-    upload_id = str(uuid.uuid4())
-
-    mock_session = AsyncMock()
-    mock_session.__aenter__ = AsyncMock(return_value=mock_session)
-    mock_session.__aexit__ = AsyncMock(return_value=False)
-
-    row = MagicMock(
-        spec=[
-            "webhook_url",
-            "upload_id",
-            "status",
-            "final_key",
-            "cas_ref_count",
-            "sha256",
-            "mime_type",
-            "size_bytes",
-        ]
-    )
-    row.webhook_url = "https://example.com/webhook"
-    row.upload_id = upload_id
-    row.status = "clean"
-    row.final_key = "cas/webhook-dlq"
-    row.cas_ref_count = 1
-    row.sha256 = None
-    row.mime_type = None
-    row.size_bytes = None
-    mock_session.scalar = AsyncMock(return_value=row)
-
-    mock_arq = AsyncMock()
-    mock_insert_dlq = AsyncMock()
-
-    ctx = {
-        "db_sessionmaker": lambda: mock_session,
-        "arq": mock_arq,
-        # WorkerContext.from_arq_ctx requires "redis" to be present in the ctx dict.
-        "redis": AsyncMock(),
-    }
-
-    mock_response = MagicMock()
-    mock_response.is_success = False
-    mock_response.status_code = 503
-
-    with (
-        patch(
-            "app.workers.webhook_dispatch.resolve_safe_url_async",
-            new_callable=AsyncMock,
-            return_value=MagicMock(),
-        ),
-        patch(
-            "app.workers.webhook_dispatch.post_pinned_https",
-            new_callable=AsyncMock,
-            return_value=mock_response,
-        ),
-        patch(
-            "app.workers.upload.repository.UploadWorkerRepository.insert_dead_letter",
-            mock_insert_dlq,
-        ),
-    ):
-        # Final attempt
-        await dispatch_webhook(ctx, upload_id=upload_id, attempt=_MAX_ATTEMPTS)
-
-    # Should NOT re-enqueue (max attempts reached)
-    mock_arq.enqueue_job.assert_not_awaited()
-    # Should insert DLQ
-    mock_insert_dlq.assert_awaited_once()
-    dlq_kwargs = mock_insert_dlq.await_args
-    assert dlq_kwargs is not None
-    assert (
-        dlq_kwargs.kwargs.get("job_name") == "dispatch_webhook"
-        or dlq_kwargs.args[2] == "dispatch_webhook"
-    )
 
 
 # ── 3.11: Optimistic locking ──────────────────────────────────────────────────
@@ -326,12 +137,12 @@ def test_material_version_has_version_lock_column():
 async def test_edit_material_conflict_raises_on_version_lock_mismatch(
     db_session: AsyncSession,
 ):
-    """_exec_edit_material raises ConflictError when version_lock mismatches."""
+    """The edit_material operation raises ConflictError when version_lock mismatches."""
     from app.core.common.exceptions import ConflictError
     from app.models.directory import Directory
     from app.models.material import Material, MaterialVersion
     from app.models.security import VirusScanResult
-    from app.services.pr.executors import _exec_edit_material
+    from app.services.pr.operations import FORWARD_OPERATIONS
 
     # Create minimal fixtures
     dir_ = Directory(
@@ -395,4 +206,4 @@ async def test_edit_material_conflict_raises_on_version_lock_mismatch(
         patch("app.services.pr.versions.copy_object", AsyncMock()),
         pytest.raises(ConflictError),
     ):
-        await _exec_edit_material(db_session, op, pr, {})
+        await FORWARD_OPERATIONS["edit_material"].execute(db_session, op, pr, {})

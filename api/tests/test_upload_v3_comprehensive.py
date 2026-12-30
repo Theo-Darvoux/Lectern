@@ -1,4 +1,3 @@
-import json
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -64,7 +63,7 @@ async def test_presigned_multipart_flow(
             patch("app.core.storage.facade.read_object_bytes", new_callable=AsyncMock) as m_read,
             patch("app.routers.upload.presigned.get_object_info", new_callable=AsyncMock) as m_info,
             patch(
-                "app.routers.upload.presigned._enqueue_processing", new_callable=AsyncMock
+                "app.routers.upload.presigned.enqueue_processing", new_callable=AsyncMock
             ) as m_enqueue,
         ):
             m_read.return_value = b"%PDF-1.4"
@@ -80,47 +79,6 @@ async def test_presigned_multipart_flow(
             # Verify quota was updated
             quota_key = f"{UPLOAD_QUOTA_PREFIX}{user.id}"
             assert await fake_redis_setup.zcard(quota_key) == 1
-
-
-@pytest.mark.asyncio
-async def test_atomic_cas_ref_counts(fake_redis_setup):
-    """Test Phase 1.2: Atomic Lua scripts for ref counting."""
-    from app.core.security.cas import _LUA_CAS_DECR, _LUA_CAS_INCR
-
-    cas_key = "upload:cas:test"
-    # Initial state: ref_count = 1
-    await fake_redis_setup.set(cas_key, json.dumps({"ref_count": 1, "file_key": "k1"}))
-
-    # Increment
-    new_count = await fake_redis_setup.eval(
-        _LUA_CAS_INCR,
-        3,
-        cas_key,
-        "storage:total_usage_bytes",
-        "cas:operation:upload-v3-increment",
-    )
-    assert new_count == 2
-    data = json.loads(await fake_redis_setup.get(cas_key))
-    assert data["ref_count"] == 2
-
-    # Decrement
-    new_count = await fake_redis_setup.eval(
-        _LUA_CAS_DECR,
-        2,
-        cas_key,
-        "cas:operation:upload-v3-decrement-1",
-    )
-    assert new_count == 1
-
-    # Decrement to zero (should delete)
-    new_count = await fake_redis_setup.eval(
-        _LUA_CAS_DECR,
-        2,
-        cas_key,
-        "cas:operation:upload-v3-decrement-2",
-    )
-    assert new_count == 0
-    assert await fake_redis_setup.get(cas_key) is None
 
 
 @pytest.mark.asyncio
@@ -148,7 +106,7 @@ async def test_download_file_with_hash_optimization(fake_redis_setup, tmp_path):
     mock_s3 = AsyncMock()
     mock_s3.get_object.return_value = {"Body": mock_body}
 
-    with patch("app.core.storage.s3.S3Backend.get_s3_client") as m_get_client:
+    with patch("app.core.storage.backends.s3.S3Backend.get_s3_client") as m_get_client:
         m_get_client.return_value.__aenter__.return_value = mock_s3
 
         sha256 = await download_file_with_hash("some-key", dest)

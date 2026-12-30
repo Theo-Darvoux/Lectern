@@ -13,11 +13,7 @@ Security model:
 import asyncio
 import contextlib
 import logging
-import os
 import shutil
-import unicodedata
-import zipfile
-from dataclasses import dataclass
 from pathlib import Path
 from typing import Annotated
 from uuid import UUID, uuid4, uuid5
@@ -26,11 +22,8 @@ from fastapi import APIRouter, Depends, Header, UploadFile
 
 from app.config import settings
 from app.core.common.batch_upload_limits import (
-    BATCH_MAX_COMPRESSION_RATIO,
     BATCH_MAX_FILES,
     BATCH_MAX_FILES_PRIVILEGED,
-    BATCH_MAX_PATH_DEPTH,
-    BATCH_MAX_TOTAL_EXTRACTED_BYTES,
     BATCH_MAX_ZIP_SIZE_BYTES,
 )
 from app.core.common.constants import MAGIC_HEADER_SIZE
@@ -46,37 +39,28 @@ from app.core.security.async_utils import shielded_to_thread
 from app.core.security.file_security import SvgSecurityError, check_svg_safety_stream
 from app.core.security.isolated_parser import extract_zip_isolated
 from app.core.security.processing_paths import make_processing_temp_dir
+from app.core.security.zip_extraction import ExtractedEntry, canonical_zip_path
+from app.core.storage.capacity import release_storage_reservation, reserve_storage_limit
 from app.core.storage.facade import delete_object, get_s3_client
 from app.dependencies.auth import CurrentUser
 from app.dependencies.rate_limit import rate_limit_uploads
 from app.models.user import MODERATOR_ROLES
 from app.routers.upload.direct import _claim_direct_upload_idempotency
-from app.routers.upload.helpers import (
-    _check_pending_cap,
-    _create_upload_row,
-    _queue_processing_after_commit,
-    _release_storage_reservation,
-    _reserve_storage_limit,
-)
 from app.routers.upload.validators import (
     _apply_mime_correction,
     _check_per_type_size,
     _validate_filename,
 )
 from app.schemas.material import BatchZipEntry, BatchZipResponse
+from app.services.upload import (
+    check_pending_cap,
+    create_upload_row,
+    queue_processing_after_commit,
+)
 
 logger = logging.getLogger(__name__)
 
 router = APIRouter()
-
-# ── Security limits ───────────────────────────────────────────────────────────
-
-_EXTRACTION_DISK_HEADROOM_FACTOR = 1.2
-
-# OS-generated junk to skip silently
-_SKIP_PREFIXES = ("__MACOSX/",)
-_SKIP_BASENAMES = frozenset({".DS_Store", "Thumbs.db", "desktop.ini", ".gitkeep"})
-_SKIP_BASENAME_PREFIXES = ("._",)
 
 # Concurrent S3 uploads for extracted files
 _UPLOAD_CONCURRENCY = 4
@@ -86,230 +70,11 @@ _UPLOAD_CONCURRENCY = 4
 _EXTRACTION_SEMAPHORE = asyncio.Semaphore(1)
 
 
-# ── Helpers ───────────────────────────────────────────────────────────────────
-
-
-def _canonical_zip_path(path: str) -> str | None:
-    """Return one stable relative ZIP path or ``None`` when it is unsafe."""
-    normalized = unicodedata.normalize("NFC", unicodedata.normalize("NFKC", path)).replace(
-        "\\", "/"
-    )
-    if not normalized or normalized.startswith(("/", "//")):
-        return None
-    if "\x00" in normalized or any(
-        unicodedata.category(char) in {"Cc", "Cf", "Cs"} for char in normalized
-    ):
-        return None
-    if len(normalized) >= 2 and normalized[0].isalpha() and normalized[1] == ":":
-        return None
-
-    is_directory = normalized.endswith("/")
-    parts = normalized.rstrip("/").split("/")
-    if (
-        not parts
-        or len(normalized) > 1024
-        or any(
-            part in {"", ".", ".."} or len(part) > 255 or part.endswith((" ", "."))
-            for part in parts
-        )
-    ):
-        return None
-    canonical = "/".join(parts)
-    return canonical + "/" if is_directory else canonical
-
-
-def _is_symlink_entry(info: zipfile.ZipInfo) -> bool:
-    """Return True if the entry represents a Unix symlink (external_attr check)."""
-    return (info.external_attr >> 16) & 0o170000 == 0o120000
-
-
-def _should_skip_metadata(info: zipfile.ZipInfo, canonical_path: str | None = None) -> bool:
-    """Return True for directories, symlinks, and OS-generated junk files."""
-    fname = canonical_path or info.filename
-    if fname.endswith("/") or info.file_size == 0 and fname.endswith("/"):
-        return True
-    if _is_symlink_entry(info):
-        return True
-    basename = os.path.basename(fname)
-    if basename in _SKIP_BASENAMES:
-        return True
-    for pfx in _SKIP_BASENAME_PREFIXES:
-        if basename.startswith(pfx):
-            return True
-    return any(fname.startswith(pfx) for pfx in _SKIP_PREFIXES)
-
-
-@dataclass
-class _ExtractedEntry:
-    tmp_path: Path
-    filename: str  # sanitized basename
-    relative_path: str  # path within the zip (slash-separated)
-    size: int
-
-
-def _extract_zip_sync(
-    zip_path: str,
-    tmp_dir: str,
-    max_members: int,
-) -> tuple[list[_ExtractedEntry], list[str]]:
-    """
-    Extract zip to individual temp files.  Runs synchronously — call via to_thread.
-
-    Returns (entries, skipped_paths).
-    Raises BadRequestError on security violations (fail-fast for zip slip / zip bomb).
-    """
-    try:
-        zf_obj = zipfile.ZipFile(zip_path, "r")
-    except zipfile.BadZipFile:
-        raise BadRequestError("Not a valid zip archive.", code=UploadErrorCode.INVALID_ZIP)
-
-    with zf_obj as zf:
-        all_members = zf.infolist()
-
-        # Phase 1 — canonical path and hierarchy scan. Validation happens after
-        # Unicode compatibility normalization so full-width traversal characters
-        # cannot become dangerous only when a downstream consumer normalizes them.
-        file_members: list[tuple[zipfile.ZipInfo, str]] = []
-        canonical_files: set[str] = set()
-        canonical_parents: set[str] = set()
-        for info in all_members:
-            canonical = _canonical_zip_path(info.filename)
-            if canonical is None:
-                raise BadRequestError(
-                    f"Zip contains an unsafe path and was rejected: {info.filename!r}",
-                    code=UploadErrorCode.INVALID_ZIP,
-                )
-            if _should_skip_metadata(info, canonical):
-                continue
-            if info.flag_bits & 0x1:
-                raise BadRequestError(
-                    f"Encrypted zip entries are not supported: {info.filename!r}",
-                    code=UploadErrorCode.INVALID_ZIP,
-                )
-
-            key = canonical.casefold()
-            parents = {
-                "/".join(canonical.split("/")[:index]).casefold()
-                for index in range(1, len(canonical.split("/")))
-            }
-            if key in canonical_files or key in canonical_parents or parents & canonical_files:
-                raise BadRequestError(
-                    f"Zip contains colliding file paths: {info.filename!r}",
-                    code=UploadErrorCode.INVALID_ZIP,
-                )
-            canonical_files.add(key)
-            canonical_parents.update(parents)
-            file_members.append((info, canonical))
-
-        # Member count limit
-        if len(file_members) > max_members:
-            raise BadRequestError(
-                f"Zip contains {len(file_members)} files; maximum allowed is {max_members}.",
-                code=UploadErrorCode.BATCH_TOO_LARGE,
-            )
-
-        # Total uncompressed size declared in headers
-        total_declared = sum(info.file_size for info, _ in file_members)
-        if total_declared > BATCH_MAX_TOTAL_EXTRACTED_BYTES:
-            raise BadRequestError(
-                f"Zip would extract to {total_declared // (1024**3):.1f} GiB; "
-                f"limit is {BATCH_MAX_TOTAL_EXTRACTED_BYTES // (1024**3):.0f} GiB.",
-                code=UploadErrorCode.ZIP_BOMB,
-            )
-
-        required_free = int(total_declared * _EXTRACTION_DISK_HEADROOM_FACTOR)
-        if shutil.disk_usage(tmp_dir).free < required_free:
-            raise BadRequestError(
-                "Insufficient temporary disk space to safely extract this zip archive.",
-                code=UploadErrorCode.BATCH_TOO_LARGE,
-            )
-
-        # Compression ratio check (zip bomb via header vs payload divergence)
-        total_compressed = sum(info.compress_size for info, _ in file_members)
-        if total_compressed > 0:
-            ratio = total_declared / total_compressed
-            if ratio > BATCH_MAX_COMPRESSION_RATIO:
-                raise BadRequestError(
-                    f"Zip compression ratio ({ratio:.0f}x) exceeds safety limit.",
-                    code=UploadErrorCode.ZIP_BOMB,
-                )
-        for info, _ in file_members:
-            if info.compress_size == 0 and info.file_size > 0:
-                raise BadRequestError(
-                    f"Zip entry has an invalid compressed size: {info.filename!r}",
-                    code=UploadErrorCode.ZIP_BOMB,
-                )
-            if (
-                info.compress_size
-                and info.file_size / info.compress_size > BATCH_MAX_COMPRESSION_RATIO
-            ):
-                raise BadRequestError(
-                    f"Zip entry compression ratio exceeds safety limit: {info.filename!r}",
-                    code=UploadErrorCode.ZIP_BOMB,
-                )
-
-        # Path depth check
-        for info, canonical in file_members:
-            depth = len(canonical.rstrip("/").split("/"))
-            if depth > BATCH_MAX_PATH_DEPTH:
-                raise BadRequestError(
-                    f"Zip entry is nested too deeply ({depth} levels): {info.filename!r}",
-                    code=UploadErrorCode.INVALID_ZIP,
-                )
-
-        # Phase 2 — extraction with hard per-entry byte limit
-        entries: list[_ExtractedEntry] = []
-        skipped: list[str] = []
-        total_bytes_read = 0
-        chunk = 64 * 1024
-
-        for idx, (info, canonical) in enumerate(file_members):
-            tmp_path = Path(tmp_dir) / f"entry_{idx}"
-            bytes_written = 0
-
-            try:
-                with zf.open(info) as src, open(tmp_path, "wb") as dst:
-                    while True:
-                        data = src.read(chunk)
-                        if not data:
-                            break
-                        bytes_written += len(data)
-                        # Hard extraction limit (catches decompression bombs)
-                        if (
-                            bytes_written > info.file_size + 1024
-                            or total_bytes_read + bytes_written > BATCH_MAX_TOTAL_EXTRACTED_BYTES
-                        ):
-                            dst.close()
-                            tmp_path.unlink(missing_ok=True)
-                            raise BadRequestError(
-                                "Zip entry decompresses larger than declared; possible zip bomb.",
-                                code=UploadErrorCode.ZIP_BOMB,
-                            )
-                        dst.write(data)
-            except zipfile.BadZipFile:
-                skipped.append(f"{info.filename}: corrupt entry, skipped")
-                tmp_path.unlink(missing_ok=True)
-                continue
-
-            total_bytes_read += bytes_written
-            sanitized = canonical.rsplit("/", 1)[-1]
-            entries.append(
-                _ExtractedEntry(
-                    tmp_path=tmp_path,
-                    filename=sanitized,
-                    relative_path=canonical.rstrip("/"),
-                    size=bytes_written,
-                )
-            )
-
-        return entries, skipped
-
-
 async def _extract_zip_bounded(
     zip_path: str,
     tmp_dir: str,
     max_members: int,
-) -> tuple[list[_ExtractedEntry], list[str]]:
+) -> tuple[list[ExtractedEntry], list[str]]:
     """Run isolated extraction under a process-wide resource-admission slot."""
     async with _EXTRACTION_SEMAPHORE:
         isolated_entries, skipped = await extract_zip_isolated(
@@ -317,15 +82,15 @@ async def _extract_zip_bounded(
             extraction_root=Path(tmp_dir),
             max_members=max_members,
         )
-        entries: list[_ExtractedEntry] = []
+        entries: list[ExtractedEntry] = []
         for entry in isolated_entries:
-            canonical = _canonical_zip_path(entry.relative_path)
+            canonical = canonical_zip_path(entry.relative_path)
             if canonical is None or canonical.rstrip("/") != entry.relative_path:
                 raise RuntimeError("Isolated ZIP extractor returned an unsafe relative path")
             if entry.filename != canonical.rsplit("/", 1)[-1]:
                 raise RuntimeError("Isolated ZIP extractor returned inconsistent metadata")
             entries.append(
-                _ExtractedEntry(
+                ExtractedEntry(
                     tmp_path=entry.tmp_path,
                     filename=entry.filename,
                     relative_path=entry.relative_path,
@@ -435,7 +200,7 @@ async def upload_batch_zip(
 
         semaphore = asyncio.Semaphore(_UPLOAD_CONCURRENCY)
 
-        async def _process_one(entry: _ExtractedEntry) -> BatchZipEntry | None:
+        async def _process_one(entry: ExtractedEntry) -> BatchZipEntry | None:
             nonlocal skipped_count
             async with semaphore:
                 upload_id = ""
@@ -521,7 +286,7 @@ async def upload_batch_zip(
                                 mime_type=existing.mime_type,
                             )
                         try:
-                            await _reserve_storage_limit(pf.size, upload_id, redis, entry_db)
+                            await reserve_storage_limit(pf.size, upload_id, redis, entry_db)
                             storage_reserved = True
                         except BadRequestError as exc:
                             per_file_errors.append(f"{entry.filename}: {exc.detail}")
@@ -529,7 +294,7 @@ async def upload_batch_zip(
                             return None
 
                         try:
-                            await _check_pending_cap(
+                            await check_pending_cap(
                                 user_id,
                                 redis,
                                 entry_db,
@@ -538,7 +303,7 @@ async def upload_batch_zip(
                             )
                             quota_reserved = True
                         except BadRequestError:
-                            await _release_storage_reservation(upload_id, redis)
+                            await release_storage_reservation(upload_id, redis)
                             storage_reserved = False
                             per_file_errors.append(
                                 f"{entry.filename}: upload quota exceeded, file skipped."
@@ -555,7 +320,7 @@ async def upload_batch_zip(
                             )
                         object_uploaded = True
 
-                        await _create_upload_row(
+                        await create_upload_row(
                             upload_id=upload_id,
                             user_id=user_id,
                             quarantine_key=quarantine_key,
@@ -564,7 +329,7 @@ async def upload_batch_zip(
                             size_bytes=pf.size,
                             db=entry_db,
                         )
-                        _queue_processing_after_commit(
+                        queue_processing_after_commit(
                             entry_db,
                             user_id,
                             upload_id,
@@ -600,7 +365,7 @@ async def upload_batch_zip(
                                 await redis.zrem(f"{UPLOAD_QUOTA_PREFIX}{user_id}", quarantine_key)
                         if storage_reserved:
                             with contextlib.suppress(Exception):
-                                await _release_storage_reservation(upload_id, redis)
+                                await release_storage_reservation(upload_id, redis)
                     per_file_errors.append(f"{entry.filename}: internal error, skipped.")
                     skipped_count += 1
                     return None

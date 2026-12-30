@@ -62,7 +62,6 @@ async def test_get_full_auth_config_fields(client: AsyncClient, db_session: Asyn
     assert data["max_file_size_mb"] == 42
     assert data["allowed_extensions"] == ".pdf,.png"
     assert "max_image_size_mb" in data
-    assert "pdf_quality" in data
 
 
 @pytest.mark.asyncio

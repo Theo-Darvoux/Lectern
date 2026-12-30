@@ -9,7 +9,8 @@ from unittest.mock import AsyncMock, patch
 import pytest
 
 from app.core.storage import facade
-from app.services.backup import _TABLE_INSERT_ORDER, BACKUP_VERSION, restore_from_zip_path
+from app.services.backup import BACKUP_VERSION, restore_from_zip_path
+from app.services.backup.table_io import TABLE_INSERT_ORDER
 
 pytestmark = pytest.mark.integration
 
@@ -44,7 +45,7 @@ async def test_failed_restore_recovers_overwritten_seaweedfs_object(tmp_path: Pa
             ),
         )
         archive.writestr("s3_metadata.json", "{}")
-        for table in _TABLE_INSERT_ORDER:
+        for table in TABLE_INSERT_ORDER:
             archive.writestr(f"db/{table}.json", "[]")
         archive.writestr(f"s3/{existing_key}", replacement)
         archive.writestr(f"s3/{failing_key}", failing_payload)
@@ -56,7 +57,7 @@ async def test_failed_restore_recovers_overwritten_seaweedfs_object(tmp_path: Pa
             raise OSError("injected storage failure")
         await real_upload(data, key, **kwargs)  # type: ignore[arg-type]
 
-    with patch("app.services.backup.upload_file", side_effect=fail_second_upload):
+    with patch("app.services.backup.restore.upload_file", side_effect=fail_second_upload):
         with pytest.raises(OSError, match="injected storage failure"):
             await restore_from_zip_path(AsyncMock(), backup)
 

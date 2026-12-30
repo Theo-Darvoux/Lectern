@@ -9,9 +9,9 @@ import pytest
 from httpx import AsyncClient
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.database.redis import RedisSemaphoreTimeoutError
+from app.core.database.redis_locks import RedisSemaphoreTimeoutError
 from app.core.storage.multipart_completion import MultipartCompletionError
-from app.routers.upload.helpers import _UPLOAD_INTENT_PREFIX
+from app.services.upload import UPLOAD_INTENT_PREFIX
 from tests.test_tus import _auth_headers, _create_user
 
 
@@ -70,7 +70,7 @@ async def test_presigned_ambiguous_completion_retains_retry_manifest(
     user = await _create_user(db_session)
     await db_session.commit()
     upload_id = str(uuid.uuid4())
-    intent_key = f"{_UPLOAD_INTENT_PREFIX}{upload_id}"
+    intent_key = f"{UPLOAD_INTENT_PREFIX}{upload_id}"
     intent = {
         "user_id": str(user.id),
         "upload_id": upload_id,
@@ -178,7 +178,7 @@ async def test_tus_upload_part_receives_seekable_file_not_bytes(
     with (
         patch("app.routers.tus.upload_part", side_effect=capture_part),
         patch("app.routers.tus.complete_multipart_verified", new_callable=AsyncMock),
-        patch("app.routers.tus._enqueue_processing", new_callable=AsyncMock),
+        patch("app.routers.tus.enqueue_processing", new_callable=AsyncMock),
     ):
         response = await client.patch(
             f"/api/upload/tus/{tus_id}",
@@ -230,7 +230,7 @@ async def test_tus_zero_byte_patch_recovers_persisted_final_manifest(
             "app.routers.tus.complete_multipart_verified",
             new_callable=AsyncMock,
         ) as complete,
-        patch("app.routers.tus._enqueue_processing", new_callable=AsyncMock) as enqueue,
+        patch("app.routers.tus.enqueue_processing", new_callable=AsyncMock) as enqueue,
     ):
         response = await client.patch(
             f"/api/upload/tus/{tus_id}",
@@ -283,7 +283,7 @@ async def test_tus_ambiguous_completion_keeps_state_for_retry(
             new_callable=AsyncMock,
             side_effect=MultipartCompletionError("uncertain", retryable=True),
         ),
-        patch("app.routers.tus._enqueue_processing", new_callable=AsyncMock) as enqueue,
+        patch("app.routers.tus.enqueue_processing", new_callable=AsyncMock) as enqueue,
     ):
         response = await client.patch(
             f"/api/upload/tus/{tus_id}",
@@ -313,7 +313,7 @@ async def test_tus_global_concurrency_limit_is_enforced(
 
     with (
         patch(
-            "app.routers.tus._load_state",
+            "app.routers.tus.load_tus_session",
             new_callable=AsyncMock,
             return_value={
                 "user_id": str(user.id),
@@ -351,7 +351,7 @@ async def test_presigned_manifest_cannot_change_during_retry(
     user = await _create_user(db_session)
     await db_session.commit()
     upload_id = str(uuid.uuid4())
-    intent_key = f"{_UPLOAD_INTENT_PREFIX}{upload_id}"
+    intent_key = f"{UPLOAD_INTENT_PREFIX}{upload_id}"
     await fake_redis_setup.set(
         intent_key,
         json.dumps(
@@ -397,7 +397,7 @@ async def test_presigned_enqueue_failure_retains_verified_completion(
     user = await _create_user(db_session)
     await db_session.commit()
     upload_id = str(uuid.uuid4())
-    intent_key = f"{_UPLOAD_INTENT_PREFIX}{upload_id}"
+    intent_key = f"{UPLOAD_INTENT_PREFIX}{upload_id}"
     quarantine_key = f"quarantine/{user.id}/{upload_id}/large.pdf"
     await fake_redis_setup.set(
         intent_key,
@@ -432,7 +432,7 @@ async def test_presigned_enqueue_failure_retains_verified_completion(
             return_value={"size": 8 * 1024 * 1024, "content_type": "application/pdf"},
         ),
         patch(
-            "app.routers.upload.presigned._enqueue_processing",
+            "app.routers.upload.presigned.enqueue_processing",
             new_callable=AsyncMock,
             side_effect=RuntimeError("queue unavailable"),
         ),
@@ -489,7 +489,7 @@ async def test_tus_enqueue_failure_is_retryable_without_recompleting(
     with (
         patch("app.routers.tus.complete_multipart_verified", complete),
         patch(
-            "app.routers.tus._enqueue_processing",
+            "app.routers.tus.enqueue_processing",
             new_callable=AsyncMock,
             side_effect=RuntimeError("queue unavailable"),
         ),
@@ -503,7 +503,7 @@ async def test_tus_enqueue_failure_is_retryable_without_recompleting(
 
     with (
         patch("app.routers.tus.complete_multipart_verified", complete),
-        patch("app.routers.tus._enqueue_processing", new_callable=AsyncMock) as enqueue,
+        patch("app.routers.tus.enqueue_processing", new_callable=AsyncMock) as enqueue,
     ):
         response = await client.patch(
             f"/api/upload/tus/{tus_id}",
@@ -544,7 +544,7 @@ async def test_presigned_definitive_completion_failure_removes_object_and_intent
     user = await _create_user(db_session)
     await db_session.commit()
     upload_id = str(uuid.uuid4())
-    intent_key = f"{_UPLOAD_INTENT_PREFIX}{upload_id}"
+    intent_key = f"{UPLOAD_INTENT_PREFIX}{upload_id}"
     quarantine_key = f"quarantine/{user.id}/{upload_id}/large.pdf"
     await fake_redis_setup.set(
         intent_key,
@@ -601,7 +601,7 @@ async def test_presigned_cleanup_failure_retains_intent_for_retry(
     user = await _create_user(db_session)
     await db_session.commit()
     upload_id = str(uuid.uuid4())
-    intent_key = f"{_UPLOAD_INTENT_PREFIX}{upload_id}"
+    intent_key = f"{UPLOAD_INTENT_PREFIX}{upload_id}"
     await fake_redis_setup.set(
         intent_key,
         json.dumps(
@@ -676,7 +676,7 @@ async def test_tus_head_reconciles_finalizing_upload_for_client_recovery(
 
     with (
         patch("app.routers.tus.complete_multipart_verified", new_callable=AsyncMock),
-        patch("app.routers.tus._enqueue_processing", new_callable=AsyncMock) as enqueue,
+        patch("app.routers.tus.enqueue_processing", new_callable=AsyncMock) as enqueue,
     ):
         response = await client.head(
             f"/api/upload/tus/{tus_id}",
@@ -698,7 +698,7 @@ async def test_presigned_abort_retains_intent_when_object_deletion_is_unavailabl
     user = await _create_user(db_session)
     await db_session.commit()
     upload_id = str(uuid.uuid4())
-    intent_key = f"{_UPLOAD_INTENT_PREFIX}{upload_id}"
+    intent_key = f"{UPLOAD_INTENT_PREFIX}{upload_id}"
     await fake_redis_setup.set(
         intent_key,
         json.dumps(

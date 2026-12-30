@@ -1,11 +1,9 @@
 import logging
 from collections.abc import Awaitable
 from pathlib import Path
-from typing import Annotated, cast
 
 import httpx
 import yara
-from fastapi import Depends, Request
 
 from app.config import settings
 from app.core.common.exceptions import BadRequestError, ServiceUnavailableError
@@ -200,14 +198,3 @@ class MalwareScanner:
             raise ServiceUnavailableError(message)
         logger.warning("%s. Skipping check.", message)
         return None
-
-
-# FastAPI dependency
-
-
-def get_scanner(request: Request) -> MalwareScanner:
-    """Retrieve the scanner instance stored on app state at startup."""
-    return cast(MalwareScanner, request.app.state.scanner)
-
-
-ScannerDep = Annotated[MalwareScanner, Depends(get_scanner)]

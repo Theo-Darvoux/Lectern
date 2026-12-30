@@ -15,7 +15,7 @@ class Settings(BaseSettings):
 
     # CAS (content-addressed storage) key-derivation domain separation. These
     # seed the HKDF (over SECRET_KEY) that produces every CAS digest — i.e. the
-    # `cas/` S3 object keys and the Redis dedup/ref-count keys. Changing either
+    # `cas/` S3 object keys. Changing either
     # re-derives all digests, so a deployment that already has stored files must
     # keep the values it was created with.
     cas_hkdf_salt: str = "lectern-cas-salt-v1"
@@ -98,15 +98,14 @@ class Settings(BaseSettings):
     legal_version: str = "1.0"
 
     database_url: str = "postgresql+asyncpg://lectern:lectern@localhost:5432/lectern"
-    # CAS physical-mutation fencing uses PostgreSQL session advisory locks.
-    # Transaction-pooled proxies cannot preserve that identity across COMMIT.
+    # Transaction-pooled proxies are refused: the application is not tested behind one.
     database_pool_mode: Literal["session", "transaction"] = "session"
 
     redis_url: str = "redis://localhost:6379/0"
 
     # Object-storage backend selector. All backends speak S3, but each carries a
     # few quirks (checksum handling, presigned-PUT host rewriting). Switching is
-    # env-only — see app/core/storage/backends.py.
+    # env-only — see app/core/storage/backends/vendors.py.
     #   r2        — Cloudflare R2 (default; current production)
     #   seaweedfs — self-hosted SeaweedFS
     #   garage    — self-hosted Garage
@@ -151,12 +150,6 @@ class Settings(BaseSettings):
     # Upload pipeline settings
     upload_pipeline_max_seconds: int = 600  # hard deadline for the entire worker pipeline
 
-    # Physical CAS mutations are journaled before S3 I/O. The live operation has
-    # a hard application deadline; an orphaned journal may be recovered only after
-    # that deadline plus an additional ambiguity grace period has elapsed.
-    cas_mutation_io_timeout_seconds: int = Field(default=900, ge=60, le=3600)
-    cas_mutation_recovery_grace_seconds: int = Field(default=900, ge=30, le=3600)
-
     # tus resumable upload settings
     tus_chunk_min_bytes: int = 5 * 1024 * 1024  # 5 MiB (S3 multipart minimum)
     tus_chunk_max_bytes: int = 100 * 1024 * 1024  # 100 MiB
@@ -178,9 +171,6 @@ class Settings(BaseSettings):
     # Deprecated compatibility setting. MalwareBazaar admission checks now always
     # finish before an upload is published as clean; this flag no longer defers them.
     bazaar_async_enabled: bool = True
-    # When True, retroactive quarantine also soft-deletes any approved MaterialVersion
-    # rows that reference the flagged cas/ S3 key.
-    bazaar_retroactive_check_materials: bool = True
 
     smtp_host: str = "smtp.example.com"
     smtp_ip: str | None = None
@@ -209,12 +199,6 @@ class Settings(BaseSettings):
     enable_presigned_multipart: bool = True
     direct_upload_threshold_mb: int = 10  # files smaller than this use direct upload
 
-    # CAS deduplication: maximum age (seconds) of a CAS entry before it requires
-    # re-scanning.  Set to 0 to disable staleness checks (always trust cache).
-    # Default: 7 days.  Entries older than this or older than the YARA rules
-    # compilation timestamp will be re-processed through the full pipeline.
-    cas_max_age_seconds: int = 7 * 24 * 3600
-
     # Sandboxed file-processing limits. All temporary inputs and outputs used by
     # sandboxed processors must be descendants of processing_root.
     processing_root: str = "/tmp/lectern-processing"
@@ -233,16 +217,6 @@ class Settings(BaseSettings):
     worker_fast_max_jobs: int = 4  # small files: I/O-bound, safe to over-subscribe
     worker_slow_max_jobs: int = 2  # large files: heavier compression, keep lower
 
-    # Video compression profile (controls ffmpeg resolution capping and CRF limits)
-    video_compression_profile: Literal[
-        "none", "light", "medium", "aggressive", "heavy", "extreme"
-    ] = "medium"
-
-    # PDF compression quality level (0-100).
-    # Can be set via PDF_QUALITY (int) or PDF_COMPRESSION_LEVEL (Ghostscript alias).
-    pdf_quality: int = 75
-    pdf_compression_level: str | None = None
-
     thumbnail_quality: int = Field(default=85, ge=0, le=100)
     thumbnail_size_px: int = Field(default=640, ge=64, le=2048)
 
@@ -250,25 +224,6 @@ class Settings(BaseSettings):
     allowed_extensions: str | None = None
     # Comma-separated allowed MIME types. Empty = allow all.
     allowed_mime_types: str | None = None
-
-    @model_validator(mode="after")
-    def _map_pdf_quality(self) -> "Settings":
-        if self.pdf_compression_level:
-            # Map Ghostscript levels to quality integers
-            mapping = {
-                "/screen": 50,
-                "/ebook": 70,
-                "/printer": 85,
-                "/prepress": 95,
-                "screen": 50,
-                "ebook": 70,
-                "printer": 85,
-                "prepress": 95,
-            }
-            val = self.pdf_compression_level.lower()
-            if val in mapping:
-                self.pdf_quality = mapping[val]
-        return self
 
     # Webhook signing secret (HMAC-SHA256).  Defaults to a derivative of secret_key.
     # Set explicitly to rotate independently of the JWT secret.
@@ -325,7 +280,7 @@ class Settings(BaseSettings):
     def _check_secrets(self) -> "Settings":
         if self.database_url.startswith("postgresql") and self.database_pool_mode != "session":
             raise ValueError(
-                "DATABASE_POOL_MODE=transaction is incompatible with CAS process fencing; "
+                "DATABASE_POOL_MODE=transaction is not supported; "
                 "use a direct PostgreSQL connection or a session-pooled proxy."
             )
 

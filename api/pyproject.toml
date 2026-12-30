@@ -29,7 +29,6 @@ dependencies = [
     "pikepdf>=10.10.0,<11",
     "mutagen>=1.47",
     "yara-python>=4.5",
-    "scour>=0.38",
     "defusedxml>=0.7",
     "oletools>=0.60",
     "prometheus-client>=0.21",

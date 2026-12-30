@@ -19,7 +19,7 @@ def test_resolve_bwrap_found():
 
 
 def test_resolve_bwrap_missing():
-    with patch("shutil.which", return_value=None):
+    with patch("shutil.which", return_value=None), patch("app.core.security.sandbox._bwrap_path"):
         with patch("app.core.security.sandbox._bwrap_checked", False):  # Reset cache
             with pytest.raises(RuntimeError, match=r"bwrap \(bubblewrap\) is required"):
                 _resolve_bwrap()

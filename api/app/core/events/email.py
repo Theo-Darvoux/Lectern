@@ -4,6 +4,7 @@ import textwrap
 from email.message import EmailMessage
 from email.utils import formataddr, formatdate, make_msgid
 from html.parser import HTMLParser
+from typing import Any
 
 import aiosmtplib
 
@@ -66,6 +67,24 @@ def get_smtp_tls_mode() -> str:
     return "implicit" if settings.smtp_port == 465 else "starttls"
 
 
+def smtp_client(tls_mode: str, **options: Any) -> aiosmtplib.SMTP:
+    """Return an unconnected client for the configured server."""
+    return aiosmtplib.SMTP(
+        hostname=settings.smtp_ip or settings.smtp_host,
+        port=settings.smtp_port,
+        use_tls=tls_mode == "implicit",
+        start_tls=False,
+        **options,
+    )
+
+
+async def open_smtp(smtp: aiosmtplib.SMTP, tls_mode: str) -> None:
+    """Connect and, in STARTTLS mode, upgrade with the certificate checked against SMTP_HOST."""
+    await smtp.connect()
+    if tls_mode == "starttls":
+        await smtp.starttls(server_hostname=settings.smtp_host if settings.smtp_ip else None)
+
+
 async def send_email(
     to: str,
     subject: str,
@@ -74,7 +93,6 @@ async def send_email(
 ) -> None:
     host = settings.smtp_host
     ip = settings.smtp_ip
-    port = settings.smtp_port
     user = settings.smtp_user
     password = settings.smtp_password
     from_email = settings.smtp_from
@@ -112,26 +130,16 @@ async def send_email(
     message.set_content(plain_content, subtype="plain", charset="utf-8")
     message.add_alternative(html_body, subtype="html", charset="utf-8")
 
-    use_implicit_tls = tls_mode == "implicit"
-    use_starttls = tls_mode == "starttls"
-    if ip and use_implicit_tls:
+    if ip and tls_mode == "implicit":
         raise ValueError(
             "SMTP_IP cannot be used with implicit TLS because certificate SNI must use "
             "SMTP_HOST; use DNS or STARTTLS instead"
         )
 
-    smtp = aiosmtplib.SMTP(
-        hostname=ip or host,
-        port=port,
-        use_tls=use_implicit_tls,
-        start_tls=False,
-    )
+    smtp = smtp_client(tls_mode)
 
     try:
-        await smtp.connect()
-
-        if use_starttls:
-            await smtp.starttls(server_hostname=host if ip else None)
+        await open_smtp(smtp, tls_mode)
 
         if user and password:
             await smtp.login(user, password)

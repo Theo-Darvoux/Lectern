@@ -4,6 +4,7 @@ import asyncio
 import os
 import uuid
 from datetime import UTC, datetime
+from unittest.mock import AsyncMock
 
 import pytest
 from sqlalchemy import delete, func, select
@@ -21,13 +22,7 @@ from app.models.user import User, UserRole
 from app.routers.admin import retry_dead_letter_job
 from app.schemas.pull_request import PullRequestCreate
 from app.services.pr import apply_pr, create_pull_request_service, revert_pr_service
-from app.services.pr.executors import (
-    _exec_create_directory,
-    _exec_create_material,
-    _exec_delete_directory,
-    _exec_delete_material,
-    _exec_move_item,
-)
+from app.services.pr.operations import FORWARD_OPERATIONS
 from app.workers.year_rollover import year_rollover
 
 DATABASE_URL = os.environ.get("REVERT_TEST_DATABASE_URL")
@@ -161,18 +156,25 @@ async def test_concurrent_year_rollover_has_one_durable_winner() -> None:
 
 
 @pytest.mark.asyncio
-async def test_concurrent_dead_letter_retries_enqueue_exactly_once() -> None:
+async def test_concurrent_dead_letter_retries_enqueue_exactly_once(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     assert DATABASE_URL is not None
     engine = create_async_engine(DATABASE_URL)
     sessions = async_sessionmaker(engine, expire_on_commit=False)
     admin = User(id=uuid.uuid4(), email="detached@example.invalid", role=UserRole.BUREAU)
 
+    monkeypatch.setattr("app.core.storage.facade.object_exists", AsyncMock(return_value=True))
     retried_upload_id = str(uuid.uuid4())
+    payload = {
+        "upload_id": retried_upload_id,
+        "quarantine_key": f"quarantine/u/{retried_upload_id}/f.pdf",
+    }
     async with sessions() as seed:
         job = DeadLetterJob(
             job_name="process_upload",
             upload_id=str(uuid.uuid4()),
-            payload={"upload_id": retried_upload_id},
+            payload=payload,
             error_detail="failed",
             attempts=3,
         )
@@ -204,7 +206,7 @@ async def test_concurrent_dead_letter_retries_enqueue_exactly_once() -> None:
             .select_from(OutboxJob)
             .where(
                 OutboxJob.job_name == "process_upload",
-                OutboxJob.args == [{"__outbox_kwargs__": {"upload_id": retried_upload_id}}],
+                OutboxJob.args == [{"__outbox_kwargs__": payload}],
             )
         )
         assert count == 1
@@ -214,7 +216,7 @@ async def test_concurrent_dead_letter_retries_enqueue_exactly_once() -> None:
         await check.execute(
             delete(OutboxJob).where(
                 OutboxJob.job_name == "process_upload",
-                OutboxJob.args == [{"__outbox_kwargs__": {"upload_id": retried_upload_id}}],
+                OutboxJob.args == [{"__outbox_kwargs__": payload}],
             )
         )
         await check.commit()
@@ -243,7 +245,7 @@ async def test_concurrent_directory_moves_cannot_create_a_cycle() -> None:
         second_pr = await second.get(PullRequest, original_id)
         assert first_pr is not None and second_pr is not None
 
-        await _exec_move_item(
+        await FORWARD_OPERATIONS["move_item"].execute(
             first,
             {
                 "target_type": "directory",
@@ -254,7 +256,7 @@ async def test_concurrent_directory_moves_cannot_create_a_cycle() -> None:
             {},
         )
         competing_move = asyncio.create_task(
-            _exec_move_item(
+            FORWARD_OPERATIONS["move_item"].execute(
                 second,
                 {
                     "target_type": "directory",
@@ -330,9 +332,11 @@ async def test_concurrent_root_directory_creates_allocate_distinct_slugs() -> No
         second_pr = await second.get(PullRequest, original_id)
         assert first_pr is not None and second_pr is not None
 
-        first_id = await _exec_create_directory(first, {"name": name}, first_pr, {})
+        first_id = await FORWARD_OPERATIONS["create_directory"].execute(
+            first, {"name": name}, first_pr, {}
+        )
         competing_create = asyncio.create_task(
-            _exec_create_directory(second, {"name": name}, second_pr, {})
+            FORWARD_OPERATIONS["create_directory"].execute(second, {"name": name}, second_pr, {})
         )
         await asyncio.sleep(0.2)
         assert not competing_create.done(), "competing create did not wait for the namespace lock"
@@ -375,7 +379,9 @@ async def test_root_directory_revert_rejects_reused_slug_without_partial_restore
     async with sessions() as delete_session:
         pr = await delete_session.get(PullRequest, original_id)
         assert pr is not None
-        await _exec_delete_directory(delete_session, {"directory_id": str(original_dir_id)}, pr, {})
+        await FORWARD_OPERATIONS["delete_directory"].execute(
+            delete_session, {"directory_id": str(original_dir_id)}, pr, {}
+        )
         # Make this approved PR accurately describe the deletion so the public
         # revert service builds an undelete_directory reverse operation.
         pr.payload = [{"op": "delete_directory", "directory_id": str(original_dir_id)}]
@@ -386,7 +392,9 @@ async def test_root_directory_revert_rejects_reused_slug_without_partial_restore
     async with sessions() as create_session:
         pr = await create_session.get(PullRequest, original_id)
         assert pr is not None
-        replacement_id = await _exec_create_directory(create_session, {"name": name}, pr, {})
+        replacement_id = await FORWARD_OPERATIONS["create_directory"].execute(
+            create_session, {"name": name}, pr, {}
+        )
         await create_session.commit()
 
     async with sessions() as restore_session:
@@ -439,9 +447,11 @@ async def test_directory_delete_serializes_against_child_creation() -> None:
         create_pr = await creating.get(PullRequest, original_id)
         assert delete_pr is not None and create_pr is not None
 
-        await _exec_delete_directory(deleting, {"directory_id": str(parent_id)}, delete_pr, {})
+        await FORWARD_OPERATIONS["delete_directory"].execute(
+            deleting, {"directory_id": str(parent_id)}, delete_pr, {}
+        )
         competing = asyncio.create_task(
-            _exec_create_directory(
+            FORWARD_OPERATIONS["create_directory"].execute(
                 creating,
                 {"name": "Impossible child", "parent_id": str(parent_id)},
                 create_pr,
@@ -489,9 +499,11 @@ async def test_material_delete_serializes_against_attachment_creation() -> None:
         create_pr = await creating.get(PullRequest, original_id)
         assert delete_pr is not None and create_pr is not None
 
-        await _exec_delete_material(deleting, {"material_id": str(parent_id)}, delete_pr, {})
+        await FORWARD_OPERATIONS["delete_material"].execute(
+            deleting, {"material_id": str(parent_id)}, delete_pr, {}
+        )
         competing = asyncio.create_task(
-            _exec_create_material(
+            FORWARD_OPERATIONS["create_material"].execute(
                 creating,
                 {
                     "title": "Impossible attachment",
@@ -714,8 +726,6 @@ async def test_mixed_pr_takes_hierarchy_lock_before_early_row_lock(
 ) -> None:
     """A mixed PR must not invert target-row and hierarchy advisory lock order."""
     assert DATABASE_URL is not None
-    from app.services.pr import apply as pr_service
-
     engine = create_async_engine(DATABASE_URL)
     sessions = async_sessionmaker(engine, expire_on_commit=False)
 
@@ -785,21 +795,21 @@ async def test_mixed_pr_takes_hierarchy_lock_before_early_row_lock(
 
     row_locked = asyncio.Event()
     release_first = asyncio.Event()
-    original_capture = pr_service._capture_pre_state
+    edit_directory = FORWARD_OPERATIONS["edit_directory"]
+    original_capture = edit_directory.capture_pre_state
 
     async def capture_and_pause(
         db,
-        op_type: str,
         op: dict,
         id_map: dict,  # type: ignore[no-untyped-def]
     ):
-        pre_state = await original_capture(db, op_type, op, id_map)
-        if op_type == "edit_directory" and op.get("description") == "after":
+        pre_state = await original_capture(db, op, id_map)
+        if op.get("description") == "after":
             row_locked.set()
             await release_first.wait()
         return pre_state
 
-    monkeypatch.setattr(pr_service, "_capture_pre_state", capture_and_pause)
+    monkeypatch.setattr(edit_directory, "capture_pre_state", capture_and_pause)
 
     async with sessions() as first, sessions() as second:
         first_pr = await first.get(PullRequest, mixed_pr_id)

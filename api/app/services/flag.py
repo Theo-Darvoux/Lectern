@@ -9,6 +9,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
 from app.core.common.exceptions import BadRequestError, ForbiddenError, NotFoundError
+from app.core.common.uuids import to_uuid
 from app.models.annotation import Annotation
 from app.models.base import UUIDMixin
 from app.models.comment import Comment
@@ -26,15 +27,6 @@ TARGET_TABLE_MAP: dict[str, type[UUIDMixin]] = {
     "comment": Comment,
     "pr_comment": PRComment,
 }
-
-
-def _to_uuid(value: str | uuid.UUID) -> uuid.UUID:
-    if isinstance(value, uuid.UUID):
-        return value
-    try:
-        return uuid.UUID(value)
-    except ValueError:
-        raise BadRequestError(f"Invalid UUID: {value}")
 
 
 async def _validate_target(db: AsyncSession, target_type: str, target_id: uuid.UUID) -> None:
@@ -116,7 +108,7 @@ async def update_flag(
     if user.role not in MODERATOR_ROLES:
         raise ForbiddenError("Only moderators can update flags")
 
-    fid = _to_uuid(flag_id)
+    fid = to_uuid(flag_id)
     result = await db.execute(
         select(Flag)
         .options(selectinload(Flag.reporter), selectinload(Flag.resolver))

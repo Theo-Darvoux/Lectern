@@ -4,6 +4,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 from sqlalchemy import select, update
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.events.processing import ProcessingFile
 from app.core.security.processing_paths import processing_temp_dir
@@ -16,7 +17,6 @@ from app.core.storage.facade import (
 from app.core.storage.liveness import (
     acquire_storage_lifecycle_xact_lock,
     storage_key_is_live,
-    storage_lifecycle_lock,
 )
 from app.models.material import Material, MaterialVersion
 from app.services.auth import get_full_auth_config
@@ -45,26 +45,25 @@ async def _delete_thumbnail_if_unreferenced(sessionmaker: Any, thumbnail_key: st
 
 
 async def _swap_thumbnail_pointer(
-    sessionmaker: Any,
+    db: AsyncSession,
     version_id: uuid.UUID,
     thumbnail_key: str | None,
     status: RecalculateResult,
 ) -> str | None:
-    """Point the version at ``thumbnail_key`` and return the key it replaced.
+    """Point the version at ``thumbnail_key`` and return the key it replaced. Commits ``db``.
 
     The row lock serializes concurrent regenerations: the last publisher sees
     the previous key and is the one that retires it.
     """
-    async with sessionmaker() as db:
-        version = await db.scalar(
-            select(MaterialVersion).where(MaterialVersion.id == version_id).with_for_update()
-        )
-        if version is None:
-            raise RuntimeError("Material version disappeared during thumbnail regeneration")
-        replaced = version.thumbnail_key
-        version.thumbnail_key = thumbnail_key
-        version.thumbnail_status = status
-        await db.commit()
+    version = await db.scalar(
+        select(MaterialVersion).where(MaterialVersion.id == version_id).with_for_update()
+    )
+    if version is None:
+        raise RuntimeError("Material version disappeared during thumbnail regeneration")
+    replaced = version.thumbnail_key
+    version.thumbnail_key = thumbnail_key
+    version.thumbnail_status = status
+    await db.commit()
     return replaced
 
 
@@ -125,9 +124,10 @@ async def recalculate_thumbnail(
             )
 
             if thumb_path is None:
-                replaced_key = await _swap_thumbnail_pointer(
-                    sessionmaker, target_version_id, None, "skipped"
-                )
+                async with sessionmaker() as db:
+                    replaced_key = await _swap_thumbnail_pointer(
+                        db, target_version_id, None, "skipped"
+                    )
                 result = "skipped"
             else:
                 # Thumbnails are edge-cached by object path: publish every
@@ -135,10 +135,11 @@ async def recalculate_thumbnail(
                 generated_key = f"thumbnails/{target_version_id}/{uuid.uuid4().hex}.webp"
                 thumb_bytes = Path(thumb_path).read_bytes()
                 # Fence the new key from orphan pruning until the pointer is published.
-                async with storage_lifecycle_lock(sessionmaker, generated_key):
+                async with sessionmaker() as db:
+                    await acquire_storage_lifecycle_xact_lock(db, generated_key)
                     await upload_file(thumb_bytes, generated_key, content_type="image/webp")
                     replaced_key = await _swap_thumbnail_pointer(
-                        sessionmaker, target_version_id, generated_key, "ok"
+                        db, target_version_id, generated_key, "ok"
                     )
                 published = True
                 result = "ok"

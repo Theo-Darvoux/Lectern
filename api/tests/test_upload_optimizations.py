@@ -144,25 +144,24 @@ async def test_atomic_pr_application_copy_not_move(db_session: AsyncSession):
         assert call_args[0] == file_key
         assert "materials/" in call_args[1]
 
-        # Verify: deletion is coupled to the upload reservation and fenced as a
-        # promoted legacy handoff, while indexing is still queued by apply_pr.
+        # Verify: deletion is coupled to the upload reservation, while indexing
+        # is still queued by apply_pr.
         jobs = db_session.info["post_commit_jobs"]
         delete_job = next(j for j in jobs if j[0] == "delete_storage_objects")
         assert delete_job[1] == [file_key]
         assert delete_job[2] == [upload_id]
-        assert delete_job[3] is True
         assert any(j[0] == "index_material" for j in jobs)
 
 
 @pytest.mark.asyncio
 async def test_slug_generation_no_race(db_session: AsyncSession):
     """Verify slug generation doesn't skip locks."""
-    from app.services.pr.hierarchy import _unique_material_slug
+    from app.services.pr.hierarchy import unique_material_slug
 
     user = await _create_user(db_session)
     d = await _create_directory(db_session, "Dir", user_id=user.id)
 
-    slug1 = await _unique_material_slug(db_session, d.id, "My Notes")
+    slug1 = await unique_material_slug(db_session, d.id, "My Notes")
     assert slug1 == "my-notes"
 
     m1 = Material(
@@ -176,5 +175,5 @@ async def test_slug_generation_no_race(db_session: AsyncSession):
     db_session.add(m1)
     await db_session.flush()
 
-    slug2 = await _unique_material_slug(db_session, d.id, "My Notes")
+    slug2 = await unique_material_slug(db_session, d.id, "My Notes")
     assert slug2 == "my-notes-2"

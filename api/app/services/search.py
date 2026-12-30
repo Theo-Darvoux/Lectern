@@ -2,12 +2,11 @@ import re
 import uuid
 from typing import Any
 
-from meilisearch_python_sdk.models.search import SearchParams
 from sqlalchemy import literal, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased
 
-from app.core.events.meilisearch import SEARCH_MAX_TOTAL_HITS, get_search_client
+from app.core.search import SEARCH_MAX_TOTAL_HITS, SearchQuery, get_search_index
 from app.models.directory import Directory, DirectoryLike
 from app.models.material import Material, MaterialLike
 
@@ -81,24 +80,6 @@ async def _live_hits_for_batch(
     parsed = [(hit, parsed_id) for hit in hits if (parsed_id := _parse_hit_id(hit)) is not None]
     live_ids = await _authoritative_live_ids(db, model, {parsed_id for _, parsed_id in parsed})
     return [(hit, parsed_id) for hit, parsed_id in parsed if parsed_id in live_ids]
-
-
-def _search_params(
-    *,
-    index_uid: str,
-    query: str,
-    offset: int,
-    limit: int,
-    filters: list[str],
-) -> SearchParams:
-    return SearchParams(
-        index_uid=index_uid,
-        q=query,
-        offset=offset,
-        limit=limit,
-        filter=filters or None,  # type: ignore[arg-type]
-        show_ranking_score=True,
-    )
 
 
 def _normalized_label(value: object) -> str:
@@ -210,7 +191,7 @@ async def _authoritative_search_hits(
     Meilisearch remains the relevance engine, but PostgreSQL is the liveness
     authority. We deliberately filter before client pagination and count.
     """
-    client = get_search_client()
+    search_index = get_search_index()
     live_materials: list[tuple[dict[str, Any], uuid.UUID]] = []
     live_directories: list[tuple[dict[str, Any], uuid.UUID]] = []
     search_materials = kind_filter != "directory"
@@ -218,11 +199,11 @@ async def _authoritative_search_hits(
     scan_offset = 0
 
     while scan_offset < _SEARCH_SCAN_MAX_HITS_PER_INDEX:
-        requests: list[SearchParams] = []
+        requests: list[SearchQuery] = []
         if search_materials:
             requests.append(
-                _search_params(
-                    index_uid="materials",
+                SearchQuery(
+                    index_name="materials",
                     query=query,
                     offset=scan_offset,
                     limit=_SEARCH_SCAN_BATCH,
@@ -231,26 +212,17 @@ async def _authoritative_search_hits(
             )
         if search_directories:
             requests.append(
-                _search_params(
-                    index_uid="directories",
+                SearchQuery(
+                    index_name="directories",
                     query=query,
                     offset=scan_offset,
                     limit=_SEARCH_SCAN_BATCH,
                     filters=directory_filters,
                 )
             )
-        results = await client.multi_search(requests)
-        result_index = 0
-        materials_res = None
-        directories_res = None
-        if search_materials:
-            materials_res = results[result_index]  # type: ignore[index]
-            result_index += 1
-        if search_directories:
-            directories_res = results[result_index]  # type: ignore[index]
-
-        material_hits = list(materials_res.hits) if materials_res else []
-        directory_hits = list(directories_res.hits) if directories_res else []
+        results = await search_index.multi_search(requests)
+        material_hits = results[0] if search_materials else []
+        directory_hits = results[-1] if search_directories else []
         live_materials.extend(await _live_hits_for_batch(db, Material, material_hits))
         live_directories.extend(await _live_hits_for_batch(db, Directory, directory_hits))
 

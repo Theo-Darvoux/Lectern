@@ -85,7 +85,6 @@ _SYSTEM_RO_BINDS: tuple[str, ...] = (
     "/sbin",
     "/etc/alternatives",
     "/etc/fonts",
-    "/etc/ghostscript",
     # LibreOffice's Debian bootstrap configuration. Without this directory the
     # binary aborts with an opaque UNO RuntimeException inside the minimal root.
     "/etc/libreoffice",

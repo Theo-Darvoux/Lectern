@@ -1,25 +1,19 @@
 import asyncio
 import contextlib
-import inspect
 import json
 import logging
 import time
 from pathlib import Path
-from typing import Any, cast
-
-import httpx
-from arq import Retry
-from sqlalchemy.ext.asyncio import async_sessionmaker
+from typing import Any
 
 from app.config import settings
-from app.core.common.exceptions import ServiceUnavailableError
 from app.core.common.upload_errors import UploadErrorCode
 from app.core.common.upload_keys import (
     UPLOAD_CANCEL_PREFIX,
     UPLOAD_QUOTA_PREFIX,
     UPLOAD_STATUS_PREFIX,
 )
-from app.core.database.redis import redis_lock
+from app.core.common.upload_queues import UPLOAD_SLOW_QUEUE, processing_queue_name
 from app.core.events.processing import ProcessingFile
 from app.core.observability.metrics import mime_category as _mime_cat
 from app.core.observability.metrics import (
@@ -28,45 +22,33 @@ from app.core.observability.metrics import (
     upload_pipeline_total,
 )
 from app.core.observability.telemetry import get_tracer
-from app.core.security.cas import (
-    CasReferenceMissingError,
-    decrement_cas_ref,
-    hmac_cas_key,
-)
+from app.core.security.cas import hmac_cas_key
 from app.core.security.processing_paths import make_processing_temp_path
-from app.core.security.scanner import MalwareScanner
 from app.core.storage.capacity import release_storage_reservation
 from app.core.storage.facade import delete_object
-from app.core.storage.liveness import storage_lifecycle_lock
-from app.routers.upload.cancellation import upload_lifecycle_lock_name
+from app.core.storage.liveness import acquire_storage_lifecycle_xact_lock
 from app.schemas.material import UploadStatus
+from app.workers.retry import retry_unless_exhausted
 from app.workers.upload.cache_repo import UploadCacheRepository
-from app.workers.upload.constants import _MAX_ARQ_RETRIES, _STAGE_TOTAL, _STAGES, _overall
+from app.workers.upload.constants import _STAGE_TOTAL, _STAGES, UPLOAD_RETRY_DELAYS, _overall
 from app.workers.upload.context import WorkerContext
 from app.workers.upload.exceptions import UploadError
+from app.workers.upload.lifecycle_lock import upload_lifecycle_guard
+from app.workers.upload.post_scan_job import post_scan_job_kwargs
 from app.workers.upload.repository import UploadWorkerRepository
+from app.workers.upload.stages.bazaar import run_bazaar_check
 from app.workers.upload.stages.download import run_download_and_validate
-from app.workers.upload.stages.finalize import FinalizeInput, run_finalize_storage
+from app.workers.upload.stages.finalize import (
+    FinalizeInput,
+    FinalizeResult,
+    run_finalize_storage,
+)
 from app.workers.upload.stages.scan_strip import (
     run_post_strip_pdf_check,
     run_scan_and_strip,
 )
 
 logger = logging.getLogger(__name__)
-
-_BAZAAR_ATTEMPTS = 3
-_BAZAAR_RETRY_DELAYS_SECONDS = (0.5, 1.5)
-_BAZAAR_CLEAN_TTL_SECONDS = 7 * 24 * 3600
-_RETRY_BASE_DELAY_SECONDS = 5
-# pipeline_stage value written once the upload has been published as CLEAN.
-_PUBLISHED_STAGE = 5
-
-
-def _get_fallback_scanner() -> MalwareScanner:
-    """Create a one-shot scanner for contexts without a pooled instance (e.g. tests)."""
-    scanner = MalwareScanner()
-    scanner.initialize()
-    return scanner
 
 
 def _get_stage_index(stage_name_or_label: str) -> int:
@@ -160,15 +142,46 @@ class UploadPipeline:
         detail: str,
         status: UploadStatus = UploadStatus.FAILED,
         error_code: str | None = None,
-    ) -> None:
-        """Helper to transition upload to FAILED/MALICIOUS status and record it."""
-        await self.emit_status(status, detail=detail, error_code=error_code)
+    ) -> bool:
+        """Record and announce a FAILED/MALICIOUS outcome.
+
+        Returns ``False`` when an earlier step already published the upload: its COMMIT
+        reply may have been lost, and the client must not see a clean file as failed.
+        """
         status_str = "malicious" if status == UploadStatus.MALICIOUS else "failed"
-        await self.repo.update_upload_status(self.upload_id, status_str, error_detail=detail)
+        recorded = await self.repo.update_upload_status(
+            self.upload_id, status_str, error_detail=detail
+        )
+        if not recorded and await self.repo.is_published(self.upload_id):
+            logger.warning("Upload %s is already published; not failing it", self.upload_id)
+            return False
+        await self.announce_failure(detail, status, error_code)
+        return True
+
+    async def announce_failure(
+        self,
+        detail: str,
+        status: UploadStatus = UploadStatus.FAILED,
+        error_code: str | None = None,
+    ) -> None:
+        """Tell the client about a recorded failure and free what the upload reserved.
+
+        Best effort: the status route reads the upload row when no event reached the client.
+        """
+        try:
+            await self.emit_status(status, detail=detail, error_code=error_code)
+        except Exception as exc:
+            logger.warning("Failed to emit failure of upload %s: %s", self.upload_id, exc)
+        await self._release_admission()
+
+    async def _release_admission(self) -> None:
+        """Release the storage reservation and the pending-upload slot.
+
+        Best effort: both expire on their own.
+        """
         try:
             await release_storage_reservation(self.upload_id, self.redis)
         except Exception as exc:
-            # Capacity reservations self-expire and are reconciled by the next reserve.
             logger.warning(
                 "Failed to release storage reservation for upload %s: %s",
                 self.upload_id,
@@ -252,7 +265,6 @@ class UploadPipeline:
         await self._check_cancellation("after scan+strip stage")
 
         await self._fast_finalize_and_enqueue_post_scan()
-        await self.repo.checkpoint_pipeline_stage(self.upload_id, _PUBLISHED_STAGE)
 
     async def _scan_heartbeat(self, interval: float = 4.0, max_duration: float = 120.0) -> None:
         """Emit incremental scan progress events while the scanner is running.
@@ -278,11 +290,7 @@ class UploadPipeline:
     async def _check_cancellation(self, where: str) -> None:
         cancel_key = f"{UPLOAD_CANCEL_PREFIX}{self.upload_id}"
         redis_cancelled = await self.cache.is_cancelled(cancel_key)
-        db_cancelled = False
-        session_factory = self.ctx.db_sessionmaker
-        if isinstance(session_factory, async_sessionmaker) or inspect.isfunction(session_factory):
-            db_cancelled = await self.repo.is_upload_cancelled(self.upload_id)
-        if redis_cancelled or db_cancelled:
+        if redis_cancelled or await self.repo.is_upload_cancelled(self.upload_id):
             await self._cancel_current_upload(where)
             # We raise a special error to stop execution but it's handled gracefully
             raise UploadError(UploadStatus.FAILED, "Upload cancelled by user")
@@ -294,28 +302,33 @@ class UploadPipeline:
         if self.pf is None:
             raise UploadError(UploadStatus.FAILED, "Pipeline state missing at finalizing stage")
 
-        await self._check_bazaar_before_finalize()
+        await run_bazaar_check(
+            self.ctx,
+            upload_id=self.upload_id,
+            original_filename=self.original_filename,
+            original_sha256=self.original_sha256,
+            emit_status=self.emit_status,
+            remaining_seconds=self._remaining_pipeline_seconds,
+        )
         await self.emit_status(
             UploadStatus.PROCESSING,
             detail="Finalising upload",
             stage_name_or_label="finalizing",
             stage_percent=0.0,
         )
-        has_authoritative_db = self.ctx.db_sessionmaker is not None
-        if has_authoritative_db:
-            await self._check_cancellation("immediately before final publication")
+        await self._check_cancellation("immediately before final publication")
 
-        session_factory = self.ctx.db_sessionmaker if has_authoritative_db else None
-        lifecycle_fence_available = isinstance(
-            session_factory, async_sessionmaker
-        ) or inspect.isfunction(session_factory)
-        # Production workers and the real PostgreSQL integration fixture can hold the
-        # cross-process lifecycle fence. Hermetic tests deliberately use minimal/mocked
-        # ProcessingFile objects and session factories; do not add a new sha256()
-        # precondition when no real fence can be acquired.
-        content_sha256 = await self.pf.sha256() if lifecycle_fence_available else None
+        result = await self._write_to_cas_and_publish(self.pf)
+        await self._announce_clean_and_dispatch_post_scan(result)
+
+    async def _write_to_cas_and_publish(self, pf: ProcessingFile) -> dict[str, Any]:
+        """Store the sanitized bytes in CAS and publish the upload row as CLEAN.
+
+        Returns the result of the CLEAN event.
+        """
+        content_sha256 = await pf.sha256()
         final_input = FinalizeInput(
-            pf=self.pf,
+            pf=pf,
             user_id=self.user_id,
             upload_id=self.upload_id,
             original_filename=self.original_filename,
@@ -326,296 +339,132 @@ class UploadPipeline:
             content_encoding=None,
             content_sha256=content_sha256,
         )
-        # Garbage collection and CAS admission share a PostgreSQL advisory lock.
-        # Hold it across the object-store write and authoritative Upload publication
-        # so an orphan collector cannot delete the just-admitted CAS object in-between.
-        expected_final_key = (
-            f"cas/{hmac_cas_key(content_sha256).split(':')[-1]}"
-            if content_sha256 is not None
-            else ""
-        )
-        publication_guard = storage_lifecycle_lock(
-            session_factory if lifecycle_fence_available else None,
-            expected_final_key,
-        )
-        async with publication_guard:
-            finalize_deadline = asyncio.timeout(self._remaining_pipeline_seconds("finalizing"))
-            try:
-                async with finalize_deadline:
-                    final_res = await run_finalize_storage(final_input, self.redis, self.tracer)
-            except TimeoutError as exc:
-                # Only translate cancellation caused by our end-to-end deadline. A
-                # backend TimeoutError remains a backend error rather than being
-                # mislabeled as pipeline exhaustion.
-                if not finalize_deadline.expired():
-                    raise
-                raise UploadError(
-                    UploadStatus.FAILED,
-                    f"Pipeline deadline exceeded at stage 'finalizing' ({self._elapsed():.0f}s)",
-                ) from exc
-
-            res_data = {
-                "file_key": final_res.final_key,
-                "file_name": final_res.safe_name,
-                "size": final_res.final_size,
-                "original_size": self.initial_size,
-                "mime_type": self.mime_type,
-                "content_encoding": None,
-                "processing_status": "pending",
-            }
-            post_scan_kwargs: dict[str, object] = {
-                "upload_id": self.upload_id,
-                "user_id": self.user_id,
-                "quarantine_key": self.quarantine_key,
-                "original_filename": self.original_filename,
-                "mime_type": self.mime_type,
-                "original_sha256": self.original_sha256,
-                "cas_key": self.cas_key,
-                "cas_s3_key": final_res.final_key,
-                "initial_size": self.initial_size,
-            }
+        # Cleanup takes the same lock before it deletes an orphan. Holding it from the object
+        # write to the commit keeps cleanup from deleting the object this upload adopts.
+        expected_final_key = f"cas/{hmac_cas_key(content_sha256).split(':')[-1]}"
+        async with self.ctx.db_sessionmaker() as db:
+            await acquire_storage_lifecycle_xact_lock(db, expected_final_key)
+            final_res = await self._finalize_storage_within_deadline(final_input)
             published = await self.repo.publish_clean_upload(
+                db,
                 self.upload_id,
                 sha256=self.original_sha256,
                 content_sha256=final_res.content_sha256,
                 final_key=final_res.final_key,
                 cas_key=final_res.db_cas_key,
-                cas_ref_count=final_res.new_cas_ref if final_res.new_cas_ref > 0 else None,
+                cas_ref_count=1,
                 mime_type=self.mime_type,
                 size_bytes=final_res.final_size,
                 filename=final_res.safe_name,
-                post_scan_kwargs=post_scan_kwargs if has_authoritative_db else None,
+                post_scan_kwargs=post_scan_job_kwargs(
+                    upload_id=self.upload_id,
+                    user_id=self.user_id,
+                    quarantine_key=self.quarantine_key,
+                    original_filename=self.original_filename,
+                    mime_type=self.mime_type,
+                    original_sha256=self.original_sha256,
+                    cas_key=self.cas_key,
+                    cas_s3_key=final_res.final_key,
+                    initial_size=self.initial_size,
+                ),
             )
-            if not published:
-                # Cancellation committed first. Release the CAS reference acquired by
-                # finalization using an idempotent operation ID.
-                try:
-                    await decrement_cas_ref(
-                        self.redis,
-                        final_res.content_sha256,
-                        operation_id=f"upload-finalize:{self.upload_id}:cancel-compensation",
-                    )
-                except CasReferenceMissingError:
-                    pass
-                await self.redis.zrem(
-                    f"{UPLOAD_QUOTA_PREFIX}{self.user_id}",
-                    f"staging:{self.user_id}:{self.upload_id}",
-                )
-                raise UploadError(UploadStatus.FAILED, "Upload cancelled by user")
 
-        # finalize added the synthetic staging entry. Holding the quarantine entry
-        # too would count every file twice until post-scan processing catches up.
-        await self._release_quarantine_quota()
+        # Either the committed row now counts towards storage usage, or the upload was
+        # cancelled. finalize also added a synthetic staging quota entry: keeping the
+        # quarantine one too would count every file twice.
+        await self._release_admission()
+        if not published:
+            # Cancellation committed first. Cleanup deletes the CAS object if nothing
+            # else owns it.
+            await self.redis.zrem(
+                f"{UPLOAD_QUOTA_PREFIX}{self.user_id}",
+                f"staging:{self.user_id}:{self.upload_id}",
+            )
+            raise UploadError(UploadStatus.FAILED, "Upload cancelled by user")
 
+        return {
+            "file_key": final_res.final_key,
+            "file_name": final_res.safe_name,
+            "size": final_res.final_size,
+            "original_size": self.initial_size,
+            "mime_type": self.mime_type,
+            "content_encoding": None,
+            "processing_status": "pending",
+        }
+
+    async def _finalize_storage_within_deadline(self, final_input: FinalizeInput) -> FinalizeResult:
+        finalize_deadline = asyncio.timeout(self._remaining_pipeline_seconds("finalizing"))
+        try:
+            async with finalize_deadline:
+                return await run_finalize_storage(final_input, self.redis, self.tracer)
+        except TimeoutError as exc:
+            # Only translate cancellation caused by our end-to-end deadline. A
+            # backend TimeoutError remains a backend error rather than being
+            # mislabeled as pipeline exhaustion.
+            if not finalize_deadline.expired():
+                raise
+            raise UploadError(
+                UploadStatus.FAILED,
+                f"Pipeline deadline exceeded at stage 'finalizing' ({self._elapsed():.0f}s)",
+            ) from exc
+
+    async def _announce_clean_and_dispatch_post_scan(self, result: dict[str, Any]) -> None:
         # Publication and cancellation race through the conditional DB update.
         # After publication, compete for the shared lifecycle lock once more:
         # a cancellation that is already pending can acquire it first, release
         # CAS ownership, and set the marker before CLEAN is emitted or follow-up
         # work is scheduled. If this worker acquires it first, publication wins
-        # and a later cancellation will clear the cached CLEAN state and CAS ref.
-        lifecycle_guard = (
-            redis_lock(
-                cast(Any, self.redis),
-                upload_lifecycle_lock_name(self.upload_id),
-                timeout=120.0,
-                expire=300.0,
-            )
-            if has_authoritative_db
-            else contextlib.nullcontext()
-        )
-        async with lifecycle_guard:
-            if has_authoritative_db:
-                await self._check_cancellation("after clean publication")
+        # and a later cancellation will clear the cached CLEAN state and CAS ownership.
+        async with upload_lifecycle_guard(self.redis, self.upload_id):
+            await self._check_cancellation("after clean publication")
             await self.emit_status(
                 UploadStatus.CLEAN,
                 detail="File ready — optimising in background",
-                result=res_data,
+                result=result,
                 stage_name_or_label="finalizing",
                 stage_percent=1.0,
             )
-            if has_authoritative_db:
-                await self._check_cancellation("after CLEAN emission")
+            await self._check_cancellation("after CLEAN emission")
 
-            import app.core.database.redis as redis_core
-
-            if has_authoritative_db:
-                # The post-scan dispatch intent was committed atomically with CLEAN
-                # publication. Dispatch now for latency; if enqueue is not acknowledged
-                # (process death or ARQ outage), the PostgreSQL outbox retries dispatch.
-                # Once ARQ accepts the job, its existing non-completion-tracked delivery
-                # semantics apply; this does not claim durable execution acknowledgement.
-                try:
-                    await self.repo.dispatch_durable_jobs()
-                except Exception as exc:
-                    logger.warning(
-                        "Immediate durable post-scan dispatch failed for upload %s: %s",
-                        self.upload_id,
-                        exc,
-                    )
-            elif redis_core.arq_pool is not None:
-                try:
-                    await redis_core.arq_pool.enqueue_job(
-                        "process_upload_post_scan",
-                        upload_id=self.upload_id,
-                        user_id=self.user_id,
-                        quarantine_key=self.quarantine_key,
-                        original_filename=self.original_filename,
-                        mime_type=self.mime_type,
-                        original_sha256=self.original_sha256,
-                        cas_key=self.cas_key,
-                        cas_s3_key=final_res.final_key,
-                        initial_size=self.initial_size,
-                    )
-                except Exception as exc:
-                    logger.error(
-                        "Failed to enqueue process_upload_post_scan for upload %s: %s — "
-                        "file will remain available without a thumbnail.",
-                        self.upload_id,
-                        exc,
-                    )
-                    try:
-                        await self.repo.update_processing_status(self.upload_id, "degraded")
-                    except Exception as status_exc:
-                        logger.warning(
-                            "Failed to mark post-scan processing degraded for upload %s: %s",
-                            self.upload_id,
-                            status_exc,
-                        )
-            else:
-                logger.warning(
-                    "arq_pool unavailable — post-scan processing skipped for upload %s. "
-                    "File will remain available without a thumbnail.",
-                    self.upload_id,
-                )
-                try:
-                    await self.repo.update_processing_status(self.upload_id, "degraded")
-                except Exception as status_exc:
-                    logger.warning(
-                        "Failed to mark post-scan processing degraded for upload %s: %s",
-                        self.upload_id,
-                        status_exc,
-                    )
+            await self._dispatch_post_scan()
 
             self._record_pipeline_metrics("clean")
             upload_file_size.labels(mime_category=self.mime_category).observe(self.initial_size)
 
-    async def _check_bazaar_before_finalize(self) -> None:
-        """Complete the external malware check before publishing a clean upload."""
-        # Return before the lookup: a skipped check must not cache a clean verdict.
-        if not settings.malware_scan_enabled:
-            return
-        # MalwareBazaar rejects anonymous requests, so without a key the lookup is
-        # unconfigured rather than unavailable. Worker startup logs this once.
-        if not settings.malwarebazaar_api_key:
-            return
-        if await self.redis.get(f"bazaar:clean:{self.original_sha256}"):
-            return
+    async def _dispatch_post_scan(self) -> None:
+        """Enqueue the post-scan job now rather than at the next outbox cron.
 
-        await self.emit_status(
-            UploadStatus.PROCESSING,
-            detail="Checking against known malware signatures",
-            stage_name_or_label="scanning",
-            stage_percent=0.9,
-        )
-
-        scanner = self.ctx.scanner
-        owns_scanner = scanner is None
-        if scanner is None:
-            scanner = _get_fallback_scanner()
+        Its outbox row was committed with the publication, so a failure here only delays it.
+        """
         try:
-            threat: str | None = None
-            for attempt in range(_BAZAAR_ATTEMPTS):
-                try:
-                    threat = await scanner.check_malwarebazaar(
-                        self.original_sha256,
-                        self.original_filename,
-                        fail_closed=True,
-                    )
-                    break
-                except (httpx.HTTPError, ServiceUnavailableError) as exc:
-                    if attempt == _BAZAAR_ATTEMPTS - 1:
-                        if not settings.malwarebazaar_fail_closed:
-                            logger.warning(
-                                "External malware scan unavailable for upload %s; "
-                                "continuing under fail-open policy without caching a clean verdict: %s",
-                                self.upload_id,
-                                exc,
-                            )
-                            return
-                        raise UploadError(
-                            UploadStatus.FAILED,
-                            "External malware scan is temporarily unavailable; "
-                            "please retry this upload.",
-                            error_code=UploadErrorCode.SCAN_UNAVAILABLE,
-                        ) from exc
-
-                    delay = _BAZAAR_RETRY_DELAYS_SECONDS[attempt]
-                    if self._remaining_pipeline_seconds("malwarebazaar retry") <= delay:
-                        raise UploadError(
-                            UploadStatus.FAILED,
-                            "External malware scan is temporarily unavailable; "
-                            "please retry this upload.",
-                            error_code=UploadErrorCode.SCAN_UNAVAILABLE,
-                        ) from exc
-                    await self.emit_status(
-                        UploadStatus.PROCESSING,
-                        detail=(
-                            "External malware scan temporarily unavailable; "
-                            f"retrying ({attempt + 2}/{_BAZAAR_ATTEMPTS})"
-                        ),
-                        stage_name_or_label="scanning",
-                        stage_percent=0.9,
-                    )
-                    await asyncio.sleep(delay)
-        finally:
-            if owns_scanner:
-                await scanner.close()
-
-        if threat is None:
-            try:
-                await self.redis.set(
-                    f"bazaar:clean:{self.original_sha256}",
-                    "1",
-                    ex=_BAZAAR_CLEAN_TTL_SECONDS,
-                )
-            except Exception as exc:
-                logger.warning(
-                    "Failed to cache clean MalwareBazaar verdict for upload %s: %s",
-                    self.upload_id,
-                    exc,
-                )
-            return
-
-        safe_threat = str(threat).strip()[:200] or "unnamed threat"
-        raise UploadError(
-            UploadStatus.MALICIOUS,
-            f'ERR_MALWARE_DETECTED: File hash matched known malware signature "{safe_threat}".',
-        )
+            await self.repo.dispatch_durable_jobs()
+        except Exception as exc:
+            logger.warning(
+                "Immediate durable post-scan dispatch failed for upload %s: %s",
+                self.upload_id,
+                exc,
+            )
 
     async def run(self) -> None:
-        # A rerun after publication must not reprocess: post-scan may already have
-        # deleted the quarantine object, and CLEAN must not regress to PROCESSING.
-        if await self.repo.get_pipeline_stage(self.upload_id) >= _PUBLISHED_STAGE:
-            logger.info("Upload %s was already published; skipping rerun", self.upload_id)
-            return
-
         try:
+            # A rerun after publication must not reprocess: post-scan may already have
+            # deleted the quarantine object. The outbox delivers the follow-up job.
+            if await self.repo.is_published(self.upload_id):
+                logger.info("Upload %s was already published; skipping rerun", self.upload_id)
+                await self._release_admission()
+                return
+
             await self._check_cancellation("before start")
-        except UploadError:
-            return
+            if not await self.repo.update_upload_status(self.upload_id, "processing"):
+                logger.info("Upload %s was cancelled before processing began", self.upload_id)
+                return
 
-        if not await self.repo.update_upload_status(self.upload_id, "processing"):
-            logger.info("Upload %s was cancelled before processing began", self.upload_id)
-            return
+            stage_name, stage_label, _ = _STAGES[0]
+            await self.emit_status(
+                UploadStatus.PROCESSING, detail=stage_label, stage_name_or_label=stage_name
+            )
 
-        stage_name, stage_label, _ = _STAGES[0]
-        await self.emit_status(
-            UploadStatus.PROCESSING, detail=stage_label, stage_name_or_label=stage_name
-        )
-
-        self.tmp_path = make_processing_temp_path(prefix="upload-pipeline-")
-
-        try:
+            self.tmp_path = make_processing_temp_path(prefix="upload-pipeline-")
             download_result = await run_download_and_validate(
                 self.tmp_path,
                 self.quarantine_key,
@@ -645,34 +494,35 @@ class UploadPipeline:
             await self._fail_upload(exc.detail, exc.status, error_code=exc.error_code)
         except Exception as exc:
             logger.exception("Error processing upload %s", self.quarantine_key)
-            # ARQ reruns a job only for Retry. The client keeps waiting meanwhile,
-            # so report failure only once no attempt remains.
-            if self.ctx.job_try < _MAX_ARQ_RETRIES:
-                raise Retry(defer=_RETRY_BASE_DELAY_SECONDS * self.ctx.job_try) from exc
+            # The client keeps waiting between attempts, so report failure only once
+            # none remains.
+            retry_unless_exhausted(self.ctx.job_try, UPLOAD_RETRY_DELAYS, exc)
 
             msg = "Internal processing error occurred. Please try again or contact support."
-            await self._fail_upload(msg, error_code=UploadErrorCode.PROCESSING_FAILED)
+            if not await self._fail_upload(msg, error_code=UploadErrorCode.PROCESSING_FAILED):
+                return
             self._record_pipeline_metrics("failed")
+            # Cleanup keeps the quarantine object while this dead letter is unresolved, so
+            # an operator can rerun the job.
             await self.repo.insert_dead_letter(
                 self.upload_id,
                 job_name="process_upload",
                 payload={
+                    # The size is unknown when the download never succeeded. The slow
+                    # queue accepts any file.
+                    "_queue_name": processing_queue_name(self.mime_type, self.initial_size)
+                    if self.initial_size
+                    else UPLOAD_SLOW_QUEUE,
                     "user_id": self.user_id,
                     "upload_id": self.upload_id,
                     "quarantine_key": self.quarantine_key,
                     "original_filename": self.original_filename,
                     "mime_type": self.mime_type,
+                    "expected_sha256": self.expected_sha256,
                 },
                 error=str(exc),
                 attempts=self.ctx.job_try,
             )
-
-            try:
-                await self._delete_quarantine_object()
-            except Exception as del_exc:
-                logger.warning(
-                    "Failed to clean up quarantine object %s: %s", self.quarantine_key, del_exc
-                )
         finally:
             if self.pf is not None:
                 self.pf.cleanup()

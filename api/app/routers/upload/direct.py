@@ -22,26 +22,25 @@ from app.core.database.redis import RedisClient, get_redis
 from app.core.events.processing import ProcessingFile
 from app.core.media.mimetypes import MimeRegistry, guess_mime_from_bytes
 from app.core.security.file_security import SvgSecurityError, check_svg_safety_stream
+from app.core.storage.capacity import release_storage_reservation, reserve_storage_limit
 from app.core.storage.facade import delete_object, get_s3_client
 from app.dependencies.auth import CurrentUser
 from app.dependencies.rate_limit import rate_limit_uploads
 from app.models.upload import Upload
 from app.models.user import MODERATOR_ROLES
-from app.routers.upload.helpers import (
-    _IDEM_KEY_PREFIX,
-    _IDEM_TTL,
-    _check_pending_cap,
-    _create_upload_row,
-    _queue_processing_after_commit,
-    _release_storage_reservation,
-    _reserve_storage_limit,
-)
 from app.routers.upload.validators import (
     _apply_mime_correction,
     _check_per_type_size,
     _validate_filename,
 )
 from app.schemas.material import UploadPendingOut, UploadStatus
+from app.services.upload import (
+    IDEM_KEY_PREFIX,
+    IDEM_TTL,
+    check_pending_cap,
+    create_upload_row,
+    queue_processing_after_commit,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -147,7 +146,7 @@ def _cache_idempotency_after_commit(
     payload = result.model_dump_json()
 
     async def _on_commit() -> None:
-        await redis.set(cache_key, payload, ex=_IDEM_TTL)
+        await redis.set(cache_key, payload, ex=IDEM_TTL)
 
     async def _on_rollback() -> None:
         # Defensive cleanup for a stale cache entry produced by older releases.
@@ -214,7 +213,7 @@ async def upload_file(
         if idem_header:
             # Idempotency keys are caller-controlled and must never cross tenant
             # boundaries, even when two users deliberately choose the same UUID.
-            idem_cache_key = f"{_IDEM_KEY_PREFIX}{user_id}:{idem_header}"
+            idem_cache_key = f"{IDEM_KEY_PREFIX}{user_id}:{idem_header}"
             if cached_result := await _validated_idempotency_cache_hit(
                 redis, db, idem_cache_key, user_id, upload_id
             ):
@@ -248,7 +247,7 @@ async def upload_file(
 
         if not idem_cache_key:
             # Content-aware idempotency check (runs regardless of X-Upload-ID)
-            idem_cache_key = f"{_IDEM_KEY_PREFIX}{user_id}:{upload_id}:{file_sha256}"
+            idem_cache_key = f"{IDEM_KEY_PREFIX}{user_id}:{upload_id}:{file_sha256}"
             if cached_result := await _validated_idempotency_cache_hit(
                 redis, db, idem_cache_key, user_id, upload_id
             ):
@@ -261,13 +260,13 @@ async def upload_file(
             if authoritative := await _claim_direct_upload_idempotency(db, user_id, upload_id):
                 return authoritative
 
-        await _reserve_storage_limit(pf.size, upload_id, redis, db)
+        await reserve_storage_limit(pf.size, upload_id, redis, db)
         storage_reserved = True
 
         quarantine_key = f"quarantine/{user_id}/{upload_id}/{safe_name}"
 
         # Pending upload cap
-        await _check_pending_cap(
+        await check_pending_cap(
             user_id,
             redis,
             db,
@@ -286,7 +285,7 @@ async def upload_file(
             )
         object_uploaded = True
 
-        await _create_upload_row(
+        await create_upload_row(
             upload_id=upload_id,
             user_id=user_id,
             quarantine_key=quarantine_key,
@@ -296,7 +295,7 @@ async def upload_file(
             db=db,
         )
 
-        _queue_processing_after_commit(
+        queue_processing_after_commit(
             db,
             user_id,
             upload_id,
@@ -333,7 +332,7 @@ async def upload_file(
                 await redis.zrem(f"{UPLOAD_QUOTA_PREFIX}{user_id}", quarantine_key)
         if storage_reserved:
             with contextlib.suppress(Exception):
-                await _release_storage_reservation(upload_id, redis)
+                await release_storage_reservation(upload_id, redis)
         raise
     finally:
         pf.cleanup()

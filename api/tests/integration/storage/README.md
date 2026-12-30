@@ -8,14 +8,13 @@ from the normal hermetic test run.
 
 - Backend initialization and persistent-client lifecycle
 - Byte, file-like, empty, Unicode-key, and overwrite behavior
-- Object metadata, info, existence, CAS lookup, listing, copy, move, and deletion
+- Object metadata, info, existence, listing, copy, and deletion
 - Raw, hashed, bounded, gzip-decoded, range-prefix, and streaming reads
 - Concurrent object operations
 - Manual and helper-driven multipart uploads, including small-file fallback
 - Multipart listing, completion, abort, injected-failure cleanup, and idempotency
 - Presigned PUT, GET, response overrides, and multipart parts over real HTTP
 - Invalid-credential rejection
-- Permanent public URL construction
 - The upload worker's real download, SHA-256, MIME, polyglot, and size-limit path
 
 Every session creates a randomly named bucket and deletes it afterward. The

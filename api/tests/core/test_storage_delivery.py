@@ -17,7 +17,7 @@ import pytest
 
 from app.config import settings
 from app.core.storage.delivery import DirectDelivery, WorkerDelivery, get_delivery
-from app.core.storage.facade import generate_presigned_get, get_public_url
+from app.core.storage.facade import generate_presigned_get
 
 SECRET = "delivery-test-secret"
 
@@ -47,7 +47,6 @@ def test_get_delivery_worker_when_configured(monkeypatch: pytest.MonkeyPatch) ->
 def test_direct_delivery_returns_none() -> None:
     d = DirectDelivery()
     assert d.file_url("k", ttl=60, force_download=True, filename=None, content_type=None) is None
-    assert d.public_url("branding/logo.webp") is None
 
 
 def test_worker_delivery_file_url_signs_token() -> None:
@@ -75,11 +74,6 @@ def test_worker_delivery_file_url_without_secret_falls_back() -> None:
     assert d.file_url("k", ttl=60, force_download=True, filename=None, content_type=None) is None
 
 
-def test_worker_delivery_public_url_is_unsigned_root() -> None:
-    d = WorkerDelivery("https://cdn.example.com", SECRET)
-    assert d.public_url("branding/logo.webp") == "https://cdn.example.com/branding/logo.webp"
-
-
 @pytest.mark.asyncio
 async def test_generate_presigned_get_uses_worker(monkeypatch: pytest.MonkeyPatch) -> None:
     """With a worker configured, the facade returns a signed /file/ URL and never
@@ -93,13 +87,6 @@ async def test_generate_presigned_get_uses_worker(monkeypatch: pytest.MonkeyPatc
     assert parsed.path == "/file/cas/abc123"
     payload = _verify_token(parse_qs(parsed.query)["token"][0], SECRET)
     assert payload["r2_key"] == "cas/abc123"
-
-
-@pytest.mark.asyncio
-async def test_get_public_url_uses_worker(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(settings, "worker_zip_url", "https://cdn.example.com")
-    url = await get_public_url("branding/logo.webp")
-    assert url == "https://cdn.example.com/branding/logo.webp"
 
 
 @pytest.mark.asyncio

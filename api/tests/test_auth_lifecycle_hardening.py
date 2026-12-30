@@ -16,6 +16,7 @@ from app.dependencies.auth import _validate_token_payload
 from app.models.auth_config import AllowedDomain
 from app.models.user import User, UserRole
 from app.services import auth as auth_service
+from app.services.auth import bootstrap
 
 
 def test_all_token_creators_emit_session_family_by_default() -> None:
@@ -97,7 +98,7 @@ async def test_offline_recovery_invalidates_all_pre_recovery_token_generations(
     browser_payload = decode_token(browser, expected_type="browser_read")
 
     # Avoid coupling this invariant test to bcrypt runtime cost.
-    monkeypatch.setattr(auth_service, "get_password_hash", lambda _password: "recovery-hash")
+    monkeypatch.setattr(bootstrap, "get_password_hash", lambda _password: "recovery-hash")
     recovered, created = await auth_service.recover_admin_account(
         db_session, user.email, "replacement-password"
     )
@@ -150,7 +151,7 @@ async def test_offline_recovery_invalidates_pre_recovery_verification_code(
         auth_generation=user.auth_generation,
     )
 
-    monkeypatch.setattr(auth_service, "get_password_hash", lambda _password: "recovery-hash")
+    monkeypatch.setattr(bootstrap, "get_password_hash", lambda _password: "recovery-hash")
     recovered, created = await auth_service.recover_admin_account(
         db_session, email, "replacement-password"
     )
@@ -205,7 +206,7 @@ async def test_offline_recovery_invalidates_pre_recovery_magic_link(
         auth_generation=user.auth_generation,
     )
 
-    monkeypatch.setattr(auth_service, "get_password_hash", lambda _password: "recovery-hash")
+    monkeypatch.setattr(bootstrap, "get_password_hash", lambda _password: "recovery-hash")
     recovered, created = await auth_service.recover_admin_account(
         db_session, email, "replacement-password"
     )

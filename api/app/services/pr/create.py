@@ -22,7 +22,7 @@ from app.models.upload import Upload
 from app.models.user import User
 from app.schemas.pull_request import PullRequestCreate
 from app.services.pr.apply import apply_pr
-from app.services.pr.operations import _assert_temp_refs_defined, _pr_directory_topics
+from app.services.pr.payload import assert_temp_refs_defined, pr_directory_topics
 from app.services.pr.resources import _cleanup_pr_resources, _lock_and_validate_pr_cas_files
 from app.services.reaction_lock import acquire_reaction_toggle_lock
 
@@ -39,7 +39,7 @@ async def create_pull_request_service(
     """Validate and create a new batch pull request."""
     is_privileged = current_user.is_moderator
 
-    _assert_temp_refs_defined([op.model_dump(mode="json") for op in data.operations])
+    assert_temp_refs_defined([op.model_dump(mode="json") for op in data.operations])
 
     if not is_privileged:
         if len(data.operations) > settings.pr_max_ops_student:
@@ -345,7 +345,7 @@ async def create_pull_request_service(
 
             broadcasts = db.info.setdefault(PostCommitKey.SSE, [])
             closed_event = {"type": "pr_closed", "id": str(pr.id)}
-            for topic in _pr_directory_topics(list(pr.payload)):
+            for topic in pr_directory_topics(list(pr.payload)):
                 broadcasts.append((topic, closed_event))
             if pr.author_id is not None:
                 broadcasts.append((f"pr_updates:{pr.author_id}", closed_event))
@@ -358,7 +358,7 @@ async def create_pull_request_service(
     if pr.status == PRStatus.OPEN:
         broadcasts = db.info.setdefault(PostCommitKey.SSE, [])
         event = {"type": "pr_opened", "id": str(pr.id)}
-        for topic in _pr_directory_topics(list(pr.payload)):
+        for topic in pr_directory_topics(list(pr.payload)):
             broadcasts.append((topic, event))
         if pr.author_id is not None:
             broadcasts.append((f"pr_updates:{pr.author_id}", event))

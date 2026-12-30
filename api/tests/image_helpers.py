@@ -1,6 +1,6 @@
 """Byte-level wrapper over the path-based image sanitizer, for tests."""
 
-from app.core.security.file_security._image import _strip_image_from_path
+from app.core.security.file_security.formats.image import _strip_image_from_path
 from app.core.security.processing_paths import make_processing_temp_path
 
 

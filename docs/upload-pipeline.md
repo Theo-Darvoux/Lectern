@@ -33,10 +33,27 @@ Every entry point validates:
 - File size against per-type and global limits
 - Anki decks (`.apkg`) are accepted as opaque ZIPs (`application/vnd.anki`): the decompression-bomb and polyglot checks run, but the contents are never unpacked, stripped or previewed; users download them to import into Anki
 - MIME type and extension against the allowlist (including `ALLOWED_EXTENSIONS` and `ALLOWED_MIME_TYPES` when set)
-- Storage capacity
+- [Storage capacity](#storage-capacity)
 - Pending upload cap (prevents queue flooding)
 
 A database `Upload` row is created with `status=pending` and a `quarantine_key` pointing to `quarantine/{user_id}/{upload_id}/{filename}` in S3.
+
+#### Storage capacity
+
+`MAX_STORAGE_GB` limits the sum of two numbers:
+
+- **Stored bytes**, summed from PostgreSQL at most every 5 seconds per process. Each object key counts
+  once, however many material versions, uploads or QCM drafts share it. Deleted
+  versions count until cleanup removes their object. Thumbnails are not counted.
+- **Reservations**, held in Redis for uploads that are not stored yet. They are
+  released when the upload succeeds or fails, and expire on their own if neither
+  happens. Text edits wait in `uploads/` and stay reserved until that object is
+  deleted.
+
+An upload over the limit is rejected with the `STORAGE_FULL` error code. The limit
+is soft: uploads that finish within the same 5 seconds can be missed, so it can be
+slightly exceeded. The next sum counts them. Space freed by a deletion is also seen
+after 5 seconds at most.
 
 ### 2. Transfer
 
@@ -58,6 +75,8 @@ Transfers survive interruptions:
 - Multipart sessions last 24 hours. `POST /api/upload/presigned-multipart/{id}/resume`
   returns the ETags of stored parts and fresh URLs for the missing ones, so a retry,
   pause, or page reload re-sends only what is missing.
+  Resume and completion answer `409` once the upload is cancelled, failed, malicious,
+  or applied; the client then starts a new session.
 - tus sessions last 24 hours and retry busy-server (`429`) responses.
 
 The queue is kept per browser tab. After a reload, files already stored continue
@@ -92,7 +111,10 @@ worker's security gate.
 | Any other type, size < 5 MiB | `upload-fast` |
 | Any other type, size ≥ 5 MiB | `upload-slow` |
 
-The fast and slow queues run on separate worker replicas with different resource limits, preventing a large video transcode from blocking a quick image upload.
+The fast and slow queues run on separate worker replicas with different resource limits, preventing a large video from blocking a quick image upload.
+
+The same rule routes the post-scan job of Phase 2, so thumbnails are rendered by the
+upload workers and not by the main worker.
 
 ### 5. Folder uploads
 
@@ -160,9 +182,23 @@ from `SECRET_KEY` with HKDF (`CAS_HKDF_SALT` and `CAS_HKDF_INFO`), not the raw
 hash. This prevents users from probing for known content by hash alone and
 separates CAS signing from other uses of the application secret.
 
-A Redis entry tracks the ref count. First upload: ref_count=1, storage quota incremented. Duplicate: ref_count+1, no extra storage.
+A duplicate writes the same bytes to the same key, so it uses no extra storage.
 
-The `Upload` row is updated to `status=clean, processing_status=pending`.
+PostgreSQL alone decides whether an object is still needed. An object is kept while
+one of these rows names it:
+
+- a material version, until cleanup removes it at the end of the revert period;
+- an upload that owns its object (`cas_ref_count = 1`) or changed in the last 48 hours;
+- a QCM draft claim;
+- a file claim of an open contribution.
+
+Every night, cleanup deletes the objects that no row names and that were written more
+than 48 hours ago.
+
+The `Upload` row is updated to `status=clean, processing_status=pending`. Once that
+update is committed, the storage reservation and the pending-upload slot are released.
+From then on a rerun, a late failure or a timeout can no longer turn the upload back
+to `processing` or `failed`.
 
 Scanning and sanitization always run in the same worker attempt: their result
 exists only in that attempt's temporary file. A rerun after a worker restart
@@ -197,9 +233,19 @@ file type or the file has nothing to show), or `failed`. A render error (a corru
 file, a crashed converter) is not retried: the same bytes would fail again. Other
 errors, such as a timeout, get one more attempt.
 
-On completion, `processing_status=complete`, whatever the thumbnail outcome. If the
-job itself fails 3 times (for example, the sanitized object cannot be downloaded),
-`processing_status=degraded`. In both cases the file is served without a thumbnail.
+On completion, `processing_status=complete`, whatever the thumbnail outcome.
+`processing_status=degraded` means the job could not finish: the sanitized object
+could not be downloaded, or the job failed 3 times. A degraded file is served without a
+thumbnail.
+
+Both states are final: the webhook is sent, and a contribution waiting for this file can
+merge automatically. If that merge fails, only the merge is retried. The file keeps its
+state and its thumbnail.
+
+A moderator can approve a contribution before this job has finished. The upload is then
+`applied`: the job still publishes its result, adds the thumbnail to the published
+version and sends the webhook. The upload stays `applied`. The [lost jobs](#lost-jobs)
+check covers it too.
 
 **Regenerating thumbnails.** Moderators can regenerate one material's thumbnail
 from its menu. To regenerate in bulk, for example after a renderer change, run from
@@ -229,9 +275,31 @@ browser renders itself. Other types get `thumbnail_type: "none"`.
 | YARA match | Hard | Upload rejected, no retry |
 | OLE macro detected | Hard | Upload rejected |
 | Unexpected worker error (storage outage, …) | Transient | Retried up to 3 attempts with no client-visible failure, then `failed` and dead-lettered |
+| Job timeout, or worker killed too many times | Hard | Marked `failed` by a periodic check, see below |
 | Worker restart during processing | Transient | Job reruns from the start |
 | Thumbnail failure | Soft | No thumbnail, upload completes |
+| Post-scan or automatic merge error | Transient | Retried up to 3 attempts, then dead-lettered |
+| Webhook failure (network, HTTP 5xx) | Transient | Retried after 30 s and 2 min, then dead-lettered |
 | MalwareBazaar unreachable | Configurable | Three bounded attempts, then retry-later in fail-closed mode; skipped in fail-open mode |
+
+### Lost jobs
+
+ARQ drops a job that exceeds its timeout, without giving it a chance to report. Every
+5 minutes the main worker looks for uploads that have made no progress for the length of
+three full attempts (about 33 minutes with the default `UPLOAD_PIPELINE_MAX_SECONDS`)
+**and** that have no job left in any queue. A long queue therefore never causes a failure.
+
+- Still `processing`: the upload becomes `failed`, the client is told, and its storage
+  reservation and pending-upload slot are released.
+- `clean` or `applied` but post-processing never finished: `processing_status` becomes `degraded`, so
+  webhooks and automatic merges are no longer blocked.
+
+### Dead letters
+
+Jobs that used all their attempts appear in the admin dead-letter list, where they can be
+retried or dismissed. The original file of a failed upload stays in `quarantine/` for
+7 days for that purpose. After that, or once the entry is dismissed, the nightly cleanup
+deletes it, and a retry is refused because the file is gone.
 
 ---
 
@@ -239,4 +307,4 @@ browser renders itself. Other types get `thumbnail_type: "none"`.
 
 - Upload status: `GET /api/upload/{id}/status`
 - Live progress updates: the `uploads` channel of `GET /api/events/sse`, one stream per browser. `GET /api/upload/status/{file_key}` remains the source of truth: clients reconcile against it at start, after any stream gap, and on a slow timer.
-- ARQ queue depth: check Redis keys `arq:queue:upload-fast` and `arq:queue:upload-slow`
+- ARQ queue depth: `ZCARD` on the Redis keys `upload-fast`, `upload-slow` and `arq:queue` (main worker). Running jobs are included.

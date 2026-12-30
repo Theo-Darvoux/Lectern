@@ -1,7 +1,6 @@
 """Files, CAS claims and upload quota a pull request holds, and their release."""
 
 import logging
-import typing
 
 from redis.asyncio import Redis
 from sqlalchemy import delete, select
@@ -123,8 +122,7 @@ async def _release_pr_upload_quota(
     """Queue quota cleanup and return the selected uploads' reservation IDs.
 
     Approval makes the legacy object durable, so its reservation is released by
-    a separate post-commit job after invalidating usage. Rejection cleanup
-    couples reservation release to successful staging-object deletion.
+    the post-commit job that deletes the staging object, as on rejection.
     """
     keys = get_pr_all_file_keys(pr)
     if not keys:
@@ -215,108 +213,32 @@ async def _cleanup_pr_resources(
             approved=not delete_staging,
         )
 
-    # CAS staging refs need the original SHA-256, but PR payload hashes are
-    # optional/untrusted. Resolve release identities from authoritative Upload
-    # rows or consumed generated-CAS claims instead.
+    # End the ownership of one upload per CAS key. The object survives through the
+    # MaterialVersion created by an approval, or until cleanup finds no other owner.
     cas_keys = {key for key in get_pr_all_file_keys(pr) if key.startswith("cas/")}
     if cas_keys:
-        upload_rows = list(
-            (
-                await db.scalars(
-                    select(Upload)
-                    .where(
-                        Upload.final_key.in_(cas_keys),
-                        Upload.user_id == pr.author_id,
-                    )
-                    .order_by(Upload.updated_at.desc(), Upload.created_at.desc())
-                    .with_for_update()
-                )
-            ).all()
-        )
-        claim_rows = list(
-            (
-                await db.scalars(
-                    select(CasStagingClaim)
-                    .where(
-                        CasStagingClaim.user_id == pr.author_id,
-                        CasStagingClaim.file_key.in_(cas_keys),
-                        CasStagingClaim.consumed_at.is_not(None),
-                    )
-                    .with_for_update()
-                )
-            ).all()
-        )
-
-        all_uploads_by_key: dict[str, list[Upload]] = {}
-        uploads_by_key: dict[str, Upload] = {}
-        for upload_row in upload_rows:
-            if upload_row.final_key:
-                all_uploads_by_key.setdefault(upload_row.final_key, []).append(upload_row)
-            if (
-                upload_row.final_key
-                and upload_row.final_key not in uploads_by_key
-                and upload_row.status in ("clean", "applied")
-                and int(upload_row.cas_ref_count or 0) > 0
-            ):
-                uploads_by_key[upload_row.final_key] = upload_row
-        claims_by_key = {claim.file_key: claim for claim in claim_rows}
-
-        refs_to_release: list[str] = []
-        for key in sorted(cas_keys):
-            upload = uploads_by_key.get(key)
-            if upload is not None:
-                reference_sha = upload.content_sha256 or upload.sha256
-                if not reference_sha:
-                    logger.error(
-                        "Cannot release CAS staging reference for %s: authoritative hash missing",
-                        key,
-                    )
-                    continue
-                refs_to_release.append(reference_sha)
-                upload.cas_ref_count = 0
-                if delete_staging and upload.status == "clean":
-                    upload.status = "failed"
-                continue
-
-            # If Upload rows exist but none owns a live CAS ref, do not release a
-            # second owner for the same key. Claim fallback is for generated-CAS
-            # files that genuinely have no Upload owner.
-            if key in all_uploads_by_key:
-                continue
-            claim = claims_by_key.get(key)
-            if claim is not None:
-                refs_to_release.append(claim.sha256)
-            else:
-                logger.warning(
-                    "No authoritative CAS staging owner found while cleaning PR %s key %s",
-                    pr.id,
-                    key,
-                )
-
-        if refs_to_release:
-            db.info.setdefault(PostCommitKey.JOBS, []).append(
-                (
-                    "release_cas_references",
-                    [
-                        {
-                            "sha256": sha256,
-                            "operation_id": f"pr:{pr.id}:staging:{sha256}:release",
-                        }
-                        for sha256 in sorted(set(refs_to_release))
-                    ],
-                )
+        owners = await db.scalars(
+            select(Upload)
+            .where(
+                Upload.final_key.in_(cas_keys),
+                Upload.user_id == pr.author_id,
+                Upload.status.in_(("clean", "applied")),
+                Upload.cas_ref_count > 0,
             )
+            .order_by(Upload.updated_at.desc(), Upload.created_at.desc())
+            .with_for_update()
+        )
+        for upload in owners:
+            if upload.final_key not in cas_keys:
+                continue
+            cas_keys.remove(upload.final_key)
+            upload.cas_ref_count = 0
+            if delete_staging and upload.status == "clean":
+                upload.status = "failed"
 
     uploads_to_delete = get_pr_staging_files(pr)
     if uploads_to_delete:
-        job: tuple[typing.Any, ...] = (
-            "delete_storage_objects",
-            uploads_to_delete,
-            reservation_ids,
+        # The worker releases capacity only once the staging objects are gone.
+        db.info.setdefault(PostCommitKey.JOBS, []).append(
+            ("delete_storage_objects", uploads_to_delete, reservation_ids)
         )
-        if not delete_staging:
-            # Approval already copied uploads/ bytes to durable materials/.
-            # Release capacity only after the source object is actually gone,
-            # and fence stale legacy-usage snapshots in that same worker step.
-            job = (*job, True)
-        db.info.setdefault(PostCommitKey.JOBS, []).append(job)

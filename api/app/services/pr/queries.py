@@ -13,7 +13,7 @@ from app.models.material import MaterialVersion
 from app.models.pull_request import PRStatus, PullRequest
 from app.models.user import User
 from app.schemas.pull_request import PROperationFilter, PRSort
-from app.services.pr.operations import _is_temp_id
+from app.services.pr.payload import is_temp_id
 from app.services.pr_visibility import anonymous_material_key, can_see_anonymous_authors
 
 _DIRECTORY_OPS = ("create_directory", "edit_directory", "delete_directory")
@@ -241,7 +241,7 @@ async def _referenced_material_file(
     The reference is either a temp id created earlier in the same PR or a real id,
     whose latest version is used.
     """
-    if _is_temp_id(material_ref):
+    if is_temp_id(material_ref):
         source_op = next((o for o in pr.payload if o.get("temp_id") == material_ref), None)
         if source_op is None:
             return None, None, None

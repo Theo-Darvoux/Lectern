@@ -1,4 +1,4 @@
-"""Tests for the new tables added to _TABLE_INSERT_ORDER and their restore logic.
+"""Tests for the new tables added to TABLE_INSERT_ORDER and their restore logic.
 
 Covers:
   - annotations (self-referential FK: parent_id, thread_root_id)
@@ -31,12 +31,8 @@ import pytest
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.services.backup import (
-    _TABLE_INSERT_ORDER,
-    BACKUP_VERSION,
-    create_backup_zip,
-    restore_from_zip_path,
-)
+from app.services.backup import BACKUP_VERSION, create_backup_zip, restore_from_zip_path
+from app.services.backup.table_io import TABLE_INSERT_ORDER
 
 # ── helpers ───────────────────────────────────────────────────────────────────
 
@@ -54,14 +50,27 @@ def _no_s3():
     """Context manager that stubs out all S3 calls in the backup service."""
     with ExitStack() as stack:
         stack.enter_context(
-            patch("app.services.backup.list_objects", side_effect=lambda p: _empty_gen())
+            patch("app.services.backup.create.list_objects", side_effect=lambda p: _empty_gen())
         )
-        stack.enter_context(patch("app.services.backup.download_file_raw", new_callable=AsyncMock))
         stack.enter_context(
-            patch("app.services.backup.get_object_headers", new_callable=AsyncMock, return_value={})
+            patch("app.services.backup.restore.list_objects", side_effect=lambda p: _empty_gen())
         )
-        stack.enter_context(patch("app.services.backup.delete_object", new_callable=AsyncMock))
-        stack.enter_context(patch("app.services.backup.upload_file", new_callable=AsyncMock))
+        stack.enter_context(
+            patch("app.services.backup.create.download_file_raw", new_callable=AsyncMock)
+        )
+        stack.enter_context(
+            patch(
+                "app.services.backup.create.get_object_headers",
+                new_callable=AsyncMock,
+                return_value={},
+            )
+        )
+        stack.enter_context(
+            patch("app.services.backup.restore.delete_object", new_callable=AsyncMock)
+        )
+        stack.enter_context(
+            patch("app.services.backup.restore.upload_file", new_callable=AsyncMock)
+        )
         yield
 
 
@@ -70,17 +79,17 @@ def _make_zip_with_rows(tmp_path: Path, rows: dict[str, list[dict]]) -> Path:
     manifest = {
         "version": BACKUP_VERSION,
         "created_at": NOW,
-        "tables": _TABLE_INSERT_ORDER,
+        "tables": TABLE_INSERT_ORDER,
         "s3_prefixes": [],
         "s3_object_count": 0,
         "s3_objects": {},
-        "db_row_counts": {t: len(rows.get(t, [])) for t in _TABLE_INSERT_ORDER},
+        "db_row_counts": {t: len(rows.get(t, [])) for t in TABLE_INSERT_ORDER},
     }
 
     with zipfile.ZipFile(dest, "w") as zf:
         zf.writestr("manifest.json", json.dumps(manifest))
         zf.writestr("s3_metadata.json", "{}")
-        for tbl in _TABLE_INSERT_ORDER:
+        for tbl in TABLE_INSERT_ORDER:
             zf.writestr(f"db/{tbl}.json", json.dumps(rows.get(tbl, [])))
     return dest
 
@@ -525,14 +534,16 @@ async def test_all_tables_present_in_backup_output(
     """create_backup_zip must produce a db/*.json entry for every table."""
     dest = tmp_path / "full.zip"
     with (
-        patch("app.services.backup.list_objects", side_effect=lambda p: _empty_gen()),
-        patch("app.services.backup.download_file_raw", new_callable=AsyncMock),
-        patch("app.services.backup.get_object_headers", new_callable=AsyncMock, return_value={}),
+        patch("app.services.backup.create.list_objects", side_effect=lambda p: _empty_gen()),
+        patch("app.services.backup.create.download_file_raw", new_callable=AsyncMock),
+        patch(
+            "app.services.backup.create.get_object_headers", new_callable=AsyncMock, return_value={}
+        ),
     ):
         await create_backup_zip(db_session, dest)
 
     with zipfile.ZipFile(dest) as zf:
         names = zf.namelist()
 
-    missing = [t for t in _TABLE_INSERT_ORDER if f"db/{t}.json" not in names]
+    missing = [t for t in TABLE_INSERT_ORDER if f"db/{t}.json" not in names]
     assert missing == [], f"Missing table entries: {missing}"

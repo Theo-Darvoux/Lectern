@@ -23,7 +23,7 @@ from app.models.directory import Directory
 from app.models.material import Material, MaterialVersion
 from app.models.user import User, UserRole
 from app.schemas.pull_request import CreateDirectoryOp, EditDirectoryOp
-from app.services.directory import _validate_zip_arcname
+from app.services.directory.download import _validate_zip_arcname
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 

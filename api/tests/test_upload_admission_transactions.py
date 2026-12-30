@@ -6,7 +6,6 @@ import io
 import uuid
 import zipfile
 from contextlib import asynccontextmanager
-from typing import Any, cast
 from unittest.mock import AsyncMock, patch
 
 import pytest
@@ -14,12 +13,11 @@ from httpx import AsyncClient
 from sqlalchemy.ext.asyncio import AsyncSession
 from starlette.requests import Request
 
-from app.config import settings
-from app.core.common.exceptions import BadRequestError, ForbiddenError, NotFoundError
+from app.core.common.exceptions import ForbiddenError, NotFoundError
 from app.core.database.post_commit import dispatch_pending_outbox, persist_post_commit_jobs
 from app.models.user import User, UserRole
-from app.routers.upload.helpers import _queue_processing_after_commit, _reserve_storage_limit
 from app.schemas.material import UploadInitRequest
+from app.services.upload import queue_processing_after_commit
 
 
 async def _create_user(db: AsyncSession) -> User:
@@ -44,84 +42,12 @@ def _auth_headers(user: User) -> dict[str, str]:
 
 
 @pytest.mark.asyncio
-async def test_capacity_reservation_reads_usage_atomically_after_cache_rebuild(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """A physical cache rebuild must feed the following atomic reservation check."""
-    from app.core.storage import capacity as storage_capacity
-
-    class RacingRedis:
-        def __init__(self) -> None:
-            self.data: dict[str, str] = {}
-
-        async def mget(self, *keys: str) -> list[str | None]:
-            return [self.data.get(key) for key in keys]
-
-        async def get(self, key: str) -> str | None:
-            return self.data.get(key)
-
-        async def hlen(self, key: str) -> int:
-            value = self.data.get(key)
-            return len(value) if isinstance(value, dict) else 0
-
-        def register_script(self, script: str):
-            if "storage_reconcile_cas_usage_v3" in script:
-
-                async def reconcile(*, keys, args, client):  # type: ignore[no-untyped-def]
-                    assert client is self
-                    expected_generation = int(args[0])
-                    expected_epoch = int(args[1])
-                    current_generation = int(self.data.get(keys[1], "0"))
-                    current_epoch = int(self.data.get(keys[3], "0"))
-                    if self.data.get(keys[4]):
-                        return -3
-                    if current_generation != expected_generation or current_epoch != expected_epoch:
-                        return 0
-                    self.data[keys[0]] = str(int(args[2]))
-                    self.data[keys[1]] = str(expected_generation)
-                    self.data.pop(keys[2], None)
-                    return 1
-
-                return reconcile
-
-            async def reserve(*, keys, args, client):  # type: ignore[no-untyped-def]
-                assert client is self
-                requested = int(args[1])
-                capacity = int(args[4])
-                usage = int(self.data.get(keys[3], "0"))
-                return int(usage + requested <= capacity)
-
-            return reserve
-
-    @asynccontextmanager
-    async def no_op_lock(*_args: object, **_kwargs: object):
-        yield
-
-    redis = RacingRedis()
-    db = AsyncMock()
-    db.scalar.return_value = 0
-    monkeypatch.setattr(settings, "max_storage_gb", 100 / (1024**3))
-    monkeypatch.setattr(storage_capacity.redis_core, "redis_lock", no_op_lock)
-    monkeypatch.setattr(
-        storage_capacity,
-        "_physical_cas_storage_usage",
-        AsyncMock(return_value=95),
-    )
-
-    with pytest.raises(BadRequestError):
-        await _reserve_storage_limit(10, "upload-1", cast(Any, redis), db)
-
-    assert redis.data["storage:total_usage_bytes"] == "95"
-    assert redis.data["storage:total_usage_generation"] == "0"
-
-
-@pytest.mark.asyncio
 async def test_processing_job_is_not_dispatched_before_outbox_commit(
     db_session: AsyncSession,
 ) -> None:
     pool = AsyncMock()
     with patch("app.core.database.redis.arq_pool", pool):
-        _queue_processing_after_commit(
+        queue_processing_after_commit(
             db_session,
             "user-1",
             "upload-1",
@@ -165,7 +91,7 @@ async def test_direct_idempotency_key_cannot_cross_users(
 
     with (
         patch("app.routers.upload.direct.get_s3_client") as s3_context,
-        patch("app.routers.upload.direct._reserve_storage_limit", new_callable=AsyncMock),
+        patch("app.routers.upload.direct.reserve_storage_limit", new_callable=AsyncMock),
     ):
         s3_context.return_value.__aenter__.return_value = AsyncMock()
         first = await client.post(
@@ -208,15 +134,15 @@ async def test_batch_entries_never_share_an_async_session(
         await asyncio.wait_for(both_entered.wait(), timeout=2)
 
     with (
-        patch("app.routers.upload.batch_zip._reserve_storage_limit", new_callable=AsyncMock),
-        patch("app.routers.upload.batch_zip._check_pending_cap", new_callable=AsyncMock),
+        patch("app.routers.upload.batch_zip.reserve_storage_limit", new_callable=AsyncMock),
+        patch("app.routers.upload.batch_zip.check_pending_cap", new_callable=AsyncMock),
         patch(
             "app.routers.upload.batch_zip._claim_direct_upload_idempotency",
             new_callable=AsyncMock,
             return_value=None,
         ),
-        patch("app.routers.upload.batch_zip._create_upload_row", side_effect=observe_session),
-        patch("app.routers.upload.batch_zip._queue_processing_after_commit"),
+        patch("app.routers.upload.batch_zip.create_upload_row", side_effect=observe_session),
+        patch("app.routers.upload.batch_zip.queue_processing_after_commit"),
         patch("app.routers.upload.batch_zip.persist_post_commit_jobs", new_callable=AsyncMock),
         patch("app.routers.upload.batch_zip.dispatch_post_commit_actions", new_callable=AsyncMock),
         patch("app.routers.upload.batch_zip.get_s3_client") as s3_context,
@@ -252,9 +178,9 @@ async def test_batch_retry_reuses_committed_entries(
 
     with (
         patch("app.routers.upload.batch_zip.async_session_factory", side_effect=entry_session),
-        patch("app.routers.upload.batch_zip._reserve_storage_limit", new_callable=AsyncMock),
-        patch("app.routers.upload.batch_zip._check_pending_cap", new_callable=AsyncMock),
-        patch("app.routers.upload.batch_zip._queue_processing_after_commit"),
+        patch("app.routers.upload.batch_zip.reserve_storage_limit", new_callable=AsyncMock),
+        patch("app.routers.upload.batch_zip.check_pending_cap", new_callable=AsyncMock),
+        patch("app.routers.upload.batch_zip.queue_processing_after_commit"),
         patch("app.routers.upload.batch_zip.persist_post_commit_jobs", new_callable=AsyncMock),
         patch("app.routers.upload.batch_zip.dispatch_post_commit_actions", new_callable=AsyncMock),
         patch("app.routers.upload.batch_zip.get_s3_client") as s3_context,
@@ -315,9 +241,9 @@ async def test_multipart_init_aborts_s3_upload_when_part_setup_fails(
     )
 
     with (
-        patch("app.routers.upload.presigned._check_pending_cap", new_callable=AsyncMock),
-        patch("app.routers.upload.presigned._reserve_storage_limit", new_callable=AsyncMock),
-        patch("app.routers.upload.presigned._release_storage_reservation", new_callable=AsyncMock),
+        patch("app.routers.upload.presigned.check_pending_cap", new_callable=AsyncMock),
+        patch("app.routers.upload.presigned.reserve_storage_limit", new_callable=AsyncMock),
+        patch("app.routers.upload.presigned.release_storage_reservation", new_callable=AsyncMock),
         patch(
             "app.routers.upload.presigned.create_multipart_upload",
             new_callable=AsyncMock,
@@ -367,10 +293,10 @@ async def test_tus_create_unwinds_multipart_and_reservations_on_state_failure(
     mock_redis.hset.side_effect = RuntimeError("redis state failed")
 
     with (
-        patch("app.routers.tus._reserve_storage_limit", new_callable=AsyncMock),
-        patch("app.routers.tus._release_storage_reservation", new_callable=AsyncMock) as release,
-        patch("app.routers.tus._check_pending_cap", new_callable=AsyncMock),
-        patch("app.routers.tus._create_upload_row", new_callable=AsyncMock),
+        patch("app.routers.tus.reserve_storage_limit", new_callable=AsyncMock),
+        patch("app.routers.tus.release_storage_reservation", new_callable=AsyncMock) as release,
+        patch("app.routers.tus.check_pending_cap", new_callable=AsyncMock),
+        patch("app.routers.tus.create_upload_row", new_callable=AsyncMock),
         patch(
             "app.routers.tus.create_multipart_upload",
             new_callable=AsyncMock,
@@ -420,7 +346,7 @@ async def test_tus_invalid_or_foreign_resource_is_rejected_before_body_consumpti
     )
 
     with patch(
-        "app.routers.tus._load_state",
+        "app.routers.tus.load_tus_session",
         new_callable=AsyncMock,
         side_effect=state_error,
     ):
@@ -473,8 +399,8 @@ async def test_tus_completed_upload_can_retry_enqueue_with_zero_byte_patch(
     with (
         patch("app.routers.tus.redis_lock", unlocked),
         patch("app.routers.tus.redis_semaphore", unlocked),
-        patch("app.routers.tus._load_state", new_callable=AsyncMock, return_value=state),
-        patch("app.routers.tus._enqueue_processing", new_callable=AsyncMock) as enqueue,
+        patch("app.routers.tus.load_tus_session", new_callable=AsyncMock, return_value=state),
+        patch("app.routers.tus.enqueue_processing", new_callable=AsyncMock) as enqueue,
     ):
         response = await tus_patch(tus_id, request, user, mock_redis, db_session)
 
@@ -504,10 +430,10 @@ async def test_tus_delete_releases_all_lifecycle_ownership(
     }
 
     with (
-        patch("app.routers.tus._load_state", new_callable=AsyncMock, return_value=state),
+        patch("app.routers.tus.load_tus_session", new_callable=AsyncMock, return_value=state),
         patch("app.routers.tus.abort_multipart_upload", new_callable=AsyncMock) as abort,
         patch("app.routers.tus.delete_object", new_callable=AsyncMock) as delete_object,
-        patch("app.routers.tus._release_storage_reservation", new_callable=AsyncMock) as release,
+        patch("app.routers.tus.release_storage_reservation", new_callable=AsyncMock) as release,
     ):
         response = await tus_delete(uuid.uuid4(), user, mock_redis, db_session)
 

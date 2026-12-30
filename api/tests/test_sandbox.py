@@ -146,7 +146,7 @@ def test_sandbox_command_rw_paths(
     rw_dir = tmp_path / "workdir"
     rw_dir.mkdir()
 
-    cmd = _sandbox_command(["gs", "--version"], rw_paths=[rw_dir])
+    cmd = _sandbox_command(["ffmpeg", "-version"], rw_paths=[rw_dir])
     # Find the --bind pair for our rw_path
     rw_str = str(rw_dir)
     bind_indices = [i for i, v in enumerate(cmd) if v == "--bind"]

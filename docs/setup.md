@@ -235,6 +235,8 @@ pnpm knip                              # dead-code detection
 
 **Uploads stuck in `processing_status=pending`** : `worker-fast` / `worker-slow` are not running or can't reach Redis. Check `docker compose logs worker-fast worker-slow` and Redis connectivity.
 
+**A worker container is `unhealthy`** : each worker touches `/tmp/worker-heartbeat` every 10 s once it has started, and the healthcheck fails when that file is missing or older than 60 s. The worker is then still starting, stopped or blocked; check its logs. Docker Compose does not restart unhealthy containers by itself. Queue-level liveness is shown in the admin health page (arq keys refreshed every 30 s).
+
 **`ERR_MALWARE_DETECTED` on clean files** : YARA rules directory is missing or contains overly broad rules. Check `YARA_RULES_DIR`.
 
 **MeiliSearch index out of sync** : re-index with `uv run python -m app.cli reindex`.

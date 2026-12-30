@@ -22,21 +22,20 @@ from app.core.common.upload_limits import (
     upload_size_limit,
 )
 from app.core.database.database import get_db
-from app.core.database.redis import RedisClient, get_redis, redis_lock
+from app.core.database.redis import RedisClient, get_redis
+from app.core.database.redis_locks import redis_lock
 from app.core.media.mimetypes import ALLOWED_EXTENSIONS, ALLOWED_MIME_TYPES
+from app.core.storage.capacity import release_storage_reservation
 from app.core.storage.facade import delete_object, generate_presigned_get
 from app.dependencies.auth import CurrentUser
 from app.models.upload import Upload
-from app.routers.upload.cancellation import (
-    cancel_upload_lifecycle,
-    upload_lifecycle_lock_name,
-)
-from app.routers.upload.helpers import (
-    _release_storage_reservation,
-)
 from app.schemas.material import (
     UploadHistoryItem,
     UploadHistoryOut,
+)
+from app.services.upload import (
+    cancel_upload_lifecycle,
+    upload_lifecycle_lock_name,
 )
 
 router = APIRouter()
@@ -110,7 +109,7 @@ async def cancel_upload(
             db=db,
             reason="Cancelled by user",
             delete_object_fn=delete_object,
-            release_reservation_fn=_release_storage_reservation,
+            release_reservation_fn=release_storage_reservation,
         )
 
 

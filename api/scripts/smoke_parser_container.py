@@ -134,7 +134,6 @@ async def main() -> None:
         # cannot silently break another supported family.
         converter_smokes = (
             ["pdftoppm", "-v"],
-            ["gs", "--version"],
             ["ffmpeg", "-version"],
             ["rsvg-convert", "--version"],
         )

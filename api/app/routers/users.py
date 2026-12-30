@@ -31,6 +31,7 @@ from app.schemas.user import (
     UserProfileOut,
     UserUpdateIn,
 )
+from app.services.account_data import export_user_data, hard_delete_user
 from app.services.avatar import is_owned_avatar_storage_key, is_trusted_external_avatar_url
 from app.services.directory import get_directory_paths
 from app.services.material import (
@@ -41,12 +42,10 @@ from app.services.material import (
 from app.services.pr_visibility import can_see_anonymous_authors
 from app.services.saved import get_favourite_items
 from app.services.user import (
-    export_user_data,
     get_recently_viewed,
     get_user_by_id,
     get_user_contributions,
     get_user_stats,
-    hard_delete_user,
     mark_tutorial_complete,
     onboard_user,
     reset_tutorials,

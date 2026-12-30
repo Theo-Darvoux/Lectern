@@ -108,7 +108,7 @@ async def test_restored_live_material_supersedes_old_deindex() -> None:
 
     index = MagicMock()
     index.delete_document = AsyncMock(return_value=SimpleNamespace(task_uid=71))
-    with patch("app.workers.index_content.meili_admin_client.index", return_value=index):
+    with patch("app.core.search.meilisearch.meili_admin_client.index", return_value=index):
         await delete_indexed_item(
             {"db_sessionmaker": sessions},
             "materials",
@@ -183,8 +183,8 @@ async def test_deindex_row_lock_serializes_concurrent_restore() -> None:
             await db.commit()
 
     with (
-        patch("app.workers.index_content.meili_admin_client.index", return_value=index),
-        patch("app.workers.index_content.meili_admin_client.wait_for_task", wait_for_task),
+        patch("app.core.search.meilisearch.meili_admin_client.index", return_value=index),
+        patch("app.core.search.meilisearch.meili_admin_client.wait_for_task", wait_for_task),
     ):
         worker = asyncio.create_task(
             delete_indexed_item(
@@ -266,7 +266,7 @@ async def test_reconciler_candidate_restored_material_is_not_deleted() -> None:
             "app.workers.index_content._collect_orphan_search_ids",
             side_effect=stale_candidates,
         ),
-        patch("app.workers.index_content.meili_admin_client.index", return_value=index),
+        patch("app.core.search.meilisearch.meili_admin_client.index", return_value=index),
     ):
         reconcile = asyncio.create_task(_reconcile_search_index(sessions, "materials", Material))
         await asyncio.wait_for(candidate_ready.wait(), timeout=5)
@@ -352,7 +352,7 @@ async def test_reconciler_candidate_restored_directory_subtree_is_not_deleted() 
             "app.workers.index_content._collect_orphan_search_ids",
             side_effect=stale_candidates,
         ),
-        patch("app.workers.index_content.meili_admin_client.index", return_value=index),
+        patch("app.core.search.meilisearch.meili_admin_client.index", return_value=index),
     ):
         reconcile = asyncio.create_task(_reconcile_search_index(sessions, "directories", Directory))
         await asyncio.wait_for(candidate_ready.wait(), timeout=5)
@@ -424,8 +424,8 @@ async def test_material_index_order_lock_prevents_older_snapshot_overwriting_new
 
     with (
         patch.object(worker_db_core, "async_session_factory", sessions),
-        patch("app.workers.index_content.meili_admin_client.index", return_value=index),
-        patch("app.workers.index_content.meili_admin_client.wait_for_task", wait_for_task),
+        patch("app.core.search.meilisearch.meili_admin_client.index", return_value=index),
+        patch("app.core.search.meilisearch.meili_admin_client.wait_for_task", wait_for_task),
     ):
         older = asyncio.create_task(index_material({}, material_id))
         await asyncio.wait_for(first_remote_started.wait(), timeout=5)

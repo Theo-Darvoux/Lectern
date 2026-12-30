@@ -78,11 +78,6 @@ def resolve_safe_url(url: str) -> ResolvedHttpsUrl | None:
         return None
 
 
-def is_safe_url(url: str) -> bool:
-    """Compatibility predicate; callers making requests must use the resolved target."""
-    return resolve_safe_url(url) is not None
-
-
 async def resolve_safe_url_async(url: str) -> ResolvedHttpsUrl | None:
     return await asyncio.to_thread(resolve_safe_url, url)
 

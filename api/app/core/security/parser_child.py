@@ -9,10 +9,11 @@ import shutil
 import subprocess
 import sys
 import zipfile
+from collections.abc import Callable
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from app.core.security.file_security.errors import UnreadableFileError
+from app.core.security.file_security.errors import EXIT_UNREADABLE_FILE, UnreadableFileError
 
 if TYPE_CHECKING:
     from PIL import Image
@@ -76,7 +77,7 @@ def _sanitize(arguments: list[str]) -> dict[str, object]:
 
     settings.processing_root = str(work_dir)
     if mime_type in OLE2_MIME_TYPES:
-        from app.core.security.file_security._office import _check_ole2_macros
+        from app.core.security.file_security.formats.office import _check_ole2_macros
 
         _check_ole2_macros(file_path)
         sanitized = work_dir / f"document{file_path.suffix or '.doc'}"
@@ -104,7 +105,7 @@ def _sanitize(arguments: list[str]) -> dict[str, object]:
 def _check_pdf(arguments: list[str]) -> dict[str, object]:
     if len(arguments) != 1:
         raise ValueError("pdf-check requires one path")
-    from app.core.security.file_security._pdf import check_pdf_safety
+    from app.core.security.file_security.formats.pdf import check_pdf_safety
 
     check_pdf_safety(Path(arguments[0]))
     return {"safe": True}
@@ -152,7 +153,7 @@ def _render_thumbnail(arguments: list[str]) -> dict[str, object]:
         )
     from PIL import Image, ImageOps
 
-    from app.core.security.file_security._image import _validate_image_size
+    from app.core.security.file_security.formats.image import _validate_image_size
 
     input_path, output_path = Path(arguments[0]), Path(arguments[1])
     size = (int(arguments[2]), int(arguments[3]))
@@ -214,7 +215,7 @@ def _render_zip_image(
 
     from PIL import Image
 
-    from app.core.security.file_security._image import _validate_image_size
+    from app.core.security.file_security.formats.image import _validate_image_size
 
     data = _read_zip_member(archive, member, _EMBEDDED_IMAGE_MAX_BYTES)
     with BytesIO(data) as encoded, Image.open(encoded) as image:
@@ -328,10 +329,10 @@ def _extract_zip(arguments: list[str]) -> dict[str, object]:
     if len(arguments) != 3:
         raise ValueError("extract-zip requires input path, extraction root and member limit")
     from app.core.common.exceptions import BadRequestError
-    from app.routers.upload.batch_zip import _extract_zip_sync
+    from app.core.security.zip_extraction import extract_zip_sync
 
     try:
-        entries, skipped = _extract_zip_sync(arguments[0], arguments[1], int(arguments[2]))
+        entries, skipped = extract_zip_sync(arguments[0], arguments[1], int(arguments[2]))
     except BadRequestError as exc:
         return {"error": {"detail": exc.detail, "code": exc.code}}
     return {
@@ -348,32 +349,26 @@ def _extract_zip(arguments: list[str]) -> dict[str, object]:
     }
 
 
-EXIT_UNREADABLE_FILE = 3
+_OPERATIONS: dict[str, Callable[[list[str]], dict[str, object]]] = {
+    "inspect": _inspect,
+    "sanitize": _sanitize,
+    "pdf-check": _check_pdf,
+    "yara": _scan_yara,
+    "avatar": _render_avatar,
+    "thumbnail": _render_thumbnail,
+    "office-thumbnail": _extract_office_thumbnail,
+    "epub-cover": _extract_epub_cover,
+    "extract-zip": _extract_zip,
+}
 
 
 def main() -> int:
     try:
         operation, *arguments = sys.argv[1:]
-        if operation == "inspect":
-            payload = _inspect(arguments)
-        elif operation == "sanitize":
-            payload = _sanitize(arguments)
-        elif operation == "pdf-check":
-            payload = _check_pdf(arguments)
-        elif operation == "yara":
-            payload = _scan_yara(arguments)
-        elif operation == "avatar":
-            payload = _render_avatar(arguments)
-        elif operation == "thumbnail":
-            payload = _render_thumbnail(arguments)
-        elif operation == "office-thumbnail":
-            payload = _extract_office_thumbnail(arguments)
-        elif operation == "epub-cover":
-            payload = _extract_epub_cover(arguments)
-        elif operation == "extract-zip":
-            payload = _extract_zip(arguments)
-        else:
+        handler = _OPERATIONS.get(operation)
+        if handler is None:
             raise ValueError(f"Unsupported parser operation: {operation!r}")
+        payload = handler(arguments)
     except UnreadableFileError as exc:
         print(str(exc), file=sys.stderr)
         return EXIT_UNREADABLE_FILE

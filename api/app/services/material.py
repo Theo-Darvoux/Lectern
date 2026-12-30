@@ -6,13 +6,17 @@ import uuid
 from datetime import UTC, datetime, timedelta
 
 from sqlalchemy import func, select, update
+from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
 from app.core.common.exceptions import NotFoundError
 from app.core.common.natural_sorting import content_status_sort_key, natural_sort_key
+from app.core.database import redis as redis_module
 from app.core.media.thumbnails import effective_mime, has_native_preview
 from app.core.storage.facade import generate_presigned_get, generate_presigned_get_cached
+from app.models.annotation import Annotation
+from app.models.comment import Comment
 from app.models.material import Material, MaterialFavourite, MaterialLike, MaterialVersion
 from app.models.view_history import ViewHistory
 from app.services.reaction_lock import acquire_reaction_toggle_lock
@@ -257,8 +261,6 @@ async def attach_thumbnail_urls(
     ``GET /materials/{id}/thumbnail``.
     """
     if redis is None:
-        from app.core.database import redis as redis_module
-
         redis = redis_module.redis_client
 
     infos = [info for info in version_infos if info is not None]
@@ -331,7 +333,6 @@ async def get_material_with_version(
     )
     current_version = version_result.scalar_one_or_none()
 
-    # Count attachments (child materials)
     att_count = (
         await db.scalar(
             select(func.count())
@@ -341,9 +342,6 @@ async def get_material_with_version(
         or 0
     )
 
-    # Count comments keyed to this material
-    from app.models.comment import Comment
-
     com_count = (
         await db.scalar(
             select(func.count())
@@ -352,9 +350,6 @@ async def get_material_with_version(
         )
         or 0
     )
-
-    # Count root-level annotations on this material
-    from app.models.annotation import Annotation
 
     ann_count = (
         await db.scalar(
@@ -459,8 +454,6 @@ VIEW_COOLDOWN = timedelta(minutes=10)
 
 
 async def record_view(db: AsyncSession, user_id: str, material_id: str) -> None:
-    from sqlalchemy.dialects.postgresql import insert as pg_insert
-
     uid = uuid.UUID(str(user_id))
     mid = uuid.UUID(str(material_id))
 

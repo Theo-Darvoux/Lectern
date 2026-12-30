@@ -4,7 +4,7 @@ The HTTP integration tests in test_phase7.py cover the happy paths via the API.
 This file covers the specific service-level error paths that are NOT exercised there:
 
 - create_flag with an invalid target_type (not in TARGET_TABLE_MAP) → BadRequestError
-- update_flag with a non-UUID flag_id string → BadRequestError (_to_uuid)
+- update_flag with a non-UUID flag_id string → BadRequestError (to_uuid)
 - update_flag called by a non-moderator user → ForbiddenError
 - update_flag for a flag that does not exist → NotFoundError
 - list_flags with target_type filter returns only matching items
@@ -122,7 +122,7 @@ async def test_create_flag_succeeds(db_session: AsyncSession) -> None:
 
 
 async def test_update_flag_invalid_uuid_raises(db_session: AsyncSession) -> None:
-    """Non-UUID flag_id string → BadRequestError from _to_uuid."""
+    """Non-UUID flag_id string → BadRequestError from to_uuid."""
     moderator = await _make_user(db_session, UserRole.MODERATOR)
     with pytest.raises(BadRequestError, match="Invalid UUID"):
         await update_flag(db_session, "not-a-uuid", moderator, "resolved")

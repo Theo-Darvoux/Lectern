@@ -39,8 +39,8 @@ def _make_streaming_body(data: bytes) -> AsyncMock:
 
 
 _S3_SETTINGS = {"bucket": "test-bucket"}
-_SETTINGS_PATH = "app.core.storage.s3.S3Backend._settings"
-_CLIENT_PATH = "app.core.storage.s3.S3Backend.get_s3_client"
+_SETTINGS_PATH = "app.core.storage.backends.s3.S3Backend._settings"
+_CLIENT_PATH = "app.core.storage.backends.s3.S3Backend.get_s3_client"
 
 
 # ── download_file_raw ─────────────────────────────────────────────────────────

@@ -182,7 +182,7 @@ never executes notebook code; active HTML and SVG outputs are not rendered.
 
 ## Auto-merge
 
-If all uploads referenced by a PR reach `processing_status=complete` (post-scan compression finished), the PR is eligible for auto-merge. This prevents a PR from being blocked on background processing when the moderator approves before compression finishes.
+If all uploads referenced by a PR reach `processing_status=complete` (post-scan processing finished), the PR is eligible for auto-merge. This prevents a PR from being blocked on background processing when the moderator approves before it finishes.
 
 ---
 
@@ -192,7 +192,7 @@ When a moderator approves a PR, the operations are applied atomically inside a s
 
 1. `MaterialVersion` rows created for each added or updated material
 2. `Material` records updated (title, description, directory, etc.)
-3. CAS ref counts decremented for deleted materials
+3. Deleted materials marked as deleted; cleanup removes their files after the revert period
 4. PR status set to `approved`
 5. SSE event published to all watching users
 

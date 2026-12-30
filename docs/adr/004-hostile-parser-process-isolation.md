@@ -7,7 +7,7 @@ Accepted — parser isolation implemented; outer worker hardening remains
 ## Context
 
 Uploaded bytes are adversarial. External converters such as ffmpeg,
-Ghostscript, LibreOffice, and rsvg run through Bubblewrap with namespaces,
+LibreOffice, and rsvg run through Bubblewrap with namespaces,
 resource limits, bounded output capture, and cancellation-safe process cleanup.
 Native parsing of hostile upload inputs now runs in a short-lived Bubblewrap
 child: YARA, MIME signature/archive inspection, Pillow, pikepdf/qpdf, oletools, and

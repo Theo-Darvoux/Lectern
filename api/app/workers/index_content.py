@@ -12,11 +12,17 @@ from app.core.database.post_commit import (
     acknowledge_outbox_completion,
     record_outbox_execution_failure,
 )
-from app.core.events.meilisearch import meili_admin_client
+from app.core.search import get_search_index
 from app.models.directory import Directory
 from app.models.material import Material
+from app.services.directory import get_ancestor_map, get_directory_path
 from app.services.search_documents import build_directory_search_document as _build_directory_doc
 from app.services.search_documents import build_material_search_document as _build_material_doc
+from app.workers.outbox_completion import (
+    acknowledge_completion,
+    completion_session_factory,
+    record_completion_failure,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -58,32 +64,7 @@ async def _submit_index_documents(index_name: str, docs: list[dict]) -> None:  #
     """Submit a normal index update and return only after Meilisearch commits it."""
     if not docs:
         return
-    task = await meili_admin_client.index(index_name).add_documents(docs)
-    await _wait_for_meili_task(task)
-
-
-def _completion_session_factory(ctx: dict, outbox_id: str | None):  # type: ignore[type-arg]
-    if outbox_id is None:
-        return None
-    session_factory = ctx.get("db_sessionmaker")
-    if session_factory is None:
-        raise RuntimeError("Completion-tracked index job has no DB session factory")
-    return session_factory
-
-
-async def _acknowledge_index_completion(session_factory: object, outbox_id: str) -> None:
-    acknowledged = await acknowledge_outbox_completion(session_factory, outbox_id)
-    if not acknowledged:
-        raise RuntimeError(f"Unable to acknowledge index outbox row {outbox_id}")
-
-
-async def _record_index_failure(
-    session_factory: object, outbox_id: str, exc: BaseException
-) -> None:
-    try:
-        await record_outbox_execution_failure(session_factory, outbox_id, exc)
-    except Exception:
-        logger.exception("Failed to persist index worker failure for outbox %s", outbox_id)
+    await get_search_index().add_documents(index_name, docs)
 
 
 async def index_material(
@@ -93,7 +74,7 @@ async def index_material(
     outbox_id: str | None = None,
 ) -> None:
     """Index or update a single material and durably acknowledge Meili completion."""
-    session_factory = _completion_session_factory(ctx, outbox_id)
+    session_factory = completion_session_factory(ctx, outbox_id)
     try:
         normalized_id = uuid.UUID(str(material_id))
         async with db_core.async_session_factory() as db:
@@ -111,8 +92,6 @@ async def index_material(
             if not material:
                 logger.warning("Material %s not found for indexing.", material_id)
             else:
-                from app.services.directory import get_directory_path
-
                 ancestor_path = ""
                 browse_path = "/browse"
                 if material.directory_id:
@@ -128,10 +107,10 @@ async def index_material(
 
         if outbox_id is not None:
             assert session_factory is not None
-            await _acknowledge_index_completion(session_factory, outbox_id)
+            await acknowledge_completion(session_factory, outbox_id)
     except Exception as exc:
         if outbox_id is not None and session_factory is not None:
-            await _record_index_failure(session_factory, outbox_id, exc)
+            await record_completion_failure(session_factory, outbox_id, exc)
         raise
 
 
@@ -142,7 +121,7 @@ async def index_materials_batch(
     outbox_id: str | None = None,
 ) -> None:
     """Index multiple materials and acknowledge only after the Meili task succeeds."""
-    session_factory = _completion_session_factory(ctx, outbox_id)
+    session_factory = completion_session_factory(ctx, outbox_id)
     try:
         normalized_ids = [uuid.UUID(str(material_id)) for material_id in material_ids]
         if normalized_ids:
@@ -160,8 +139,6 @@ async def index_materials_batch(
                 materials = result.scalars().all()
 
                 if materials:
-                    from app.services.directory import get_ancestor_map
-
                     dir_ids = {m.directory_id for m in materials if m.directory_id}
                     ancestor_map = await get_ancestor_map(db, dir_ids) if dir_ids else {}
 
@@ -182,10 +159,10 @@ async def index_materials_batch(
 
         if outbox_id is not None:
             assert session_factory is not None
-            await _acknowledge_index_completion(session_factory, outbox_id)
+            await acknowledge_completion(session_factory, outbox_id)
     except Exception as exc:
         if outbox_id is not None and session_factory is not None:
-            await _record_index_failure(session_factory, outbox_id, exc)
+            await record_completion_failure(session_factory, outbox_id, exc)
         raise
 
 
@@ -196,7 +173,7 @@ async def index_directory(
     outbox_id: str | None = None,
 ) -> None:
     """Index or update one directory and durably acknowledge Meili completion."""
-    session_factory = _completion_session_factory(ctx, outbox_id)
+    session_factory = completion_session_factory(ctx, outbox_id)
     try:
         normalized_id = uuid.UUID(str(directory_id))
         async with db_core.async_session_factory() as db:
@@ -213,8 +190,6 @@ async def index_directory(
             if not directory:
                 logger.warning("Directory %s not found for indexing.", directory_id)
             else:
-                from app.services.directory import get_directory_path
-
                 ancestor_path = ""
                 browse_path = "/browse"
                 if directory.parent_id:
@@ -230,10 +205,10 @@ async def index_directory(
 
         if outbox_id is not None:
             assert session_factory is not None
-            await _acknowledge_index_completion(session_factory, outbox_id)
+            await acknowledge_completion(session_factory, outbox_id)
     except Exception as exc:
         if outbox_id is not None and session_factory is not None:
-            await _record_index_failure(session_factory, outbox_id, exc)
+            await record_completion_failure(session_factory, outbox_id, exc)
         raise
 
 
@@ -244,7 +219,7 @@ async def index_directories_batch(
     outbox_id: str | None = None,
 ) -> None:
     """Index multiple directories and acknowledge only after Meili completion."""
-    session_factory = _completion_session_factory(ctx, outbox_id)
+    session_factory = completion_session_factory(ctx, outbox_id)
     try:
         normalized_ids = [uuid.UUID(str(directory_id)) for directory_id in directory_ids]
         if normalized_ids:
@@ -258,8 +233,6 @@ async def index_directories_batch(
                 directories = result.scalars().all()
 
                 if directories:
-                    from app.services.directory import get_ancestor_map
-
                     parent_ids = {d.parent_id for d in directories if d.parent_id}
                     ancestor_map = await get_ancestor_map(db, parent_ids) if parent_ids else {}
 
@@ -280,24 +253,11 @@ async def index_directories_batch(
 
         if outbox_id is not None:
             assert session_factory is not None
-            await _acknowledge_index_completion(session_factory, outbox_id)
+            await acknowledge_completion(session_factory, outbox_id)
     except Exception as exc:
         if outbox_id is not None and session_factory is not None:
-            await _record_index_failure(session_factory, outbox_id, exc)
+            await record_completion_failure(session_factory, outbox_id, exc)
         raise
-
-
-async def _wait_for_meili_task(task: object) -> None:
-    task_uid = getattr(task, "task_uid", None)
-    if not isinstance(task_uid, int):
-        raise RuntimeError("Meilisearch mutation did not return a valid task id")
-    # Meilisearch mutations are asynchronous. Queue acceptance is not durable
-    # completion; only acknowledge the DB outbox after the task itself succeeds.
-    await meili_admin_client.wait_for_task(
-        task_uid,
-        timeout_in_ms=30_000,
-        raise_for_status=True,
-    )
 
 
 async def _delete_search_documents_if_still_deleted(
@@ -364,16 +324,15 @@ async def _delete_search_documents_if_still_deleted(
                 deleted_ids.append(raw)
 
         if deleted_ids:
-            index = meili_admin_client.index(index_name)
+            search_index = get_search_index()
             if prefer_batch:
-                task = await index.delete_documents(deleted_ids)
+                await search_index.delete_documents(index_name, deleted_ids)
             else:
                 if len(deleted_ids) != 1:
                     raise RuntimeError(
                         "Single-document deindex path received multiple search document IDs"
                     )
-                task = await index.delete_document(deleted_ids[0])
-            await _wait_for_meili_task(task)
+                await search_index.delete_document(index_name, deleted_ids[0])
 
         # The callback is deliberately inside the authority transaction. For
         # completion-tracked outbox work this retains the v2 guarantee that the
@@ -429,8 +388,7 @@ async def delete_indexed_item(
         else:
             # Explicit maintenance/smoke calls without an outbox may lack the
             # worker DB factory. Production completion-tracked jobs never do.
-            task = await meili_admin_client.index(index_name).delete_document(item_id)
-            await _wait_for_meili_task(task)
+            await get_search_index().delete_document(index_name, item_id)
             deleted_ids, superseded_ids = [item_id], []
     except Exception as exc:
         logger.error("Failed to deindex %s from %s: %s", item_id, index_name, exc)
@@ -466,13 +424,12 @@ async def _collect_orphan_search_ids(
     if batch_size <= 0:
         raise ValueError("batch_size must be positive")
 
-    index = meili_admin_client.index(index_name)
+    search_index = get_search_index()
     offset = 0
     orphan_ids: list[str] = []
 
     while True:
-        page = await index.get_documents(offset=offset, limit=batch_size)
-        documents = list(page.results)
+        documents = await search_index.get_documents(index_name, offset=offset, limit=batch_size)
         if not documents:
             return orphan_ids
 

@@ -27,18 +27,20 @@ from app.models.pull_request import PRStatus, PullRequest
 from app.models.tag import Tag
 from app.models.user import User, UserRole
 from app.services.backup import (
-    _TABLE_INSERT_ORDER,
     BACKUP_VERSION,
     MAX_LOCAL_BACKUPS,
-    _deserialize_row,
-    _deserialize_value,
-    _serialize_row,
-    _topological_sort,
     backup_filename,
     create_backup_zip,
     enforce_backup_rotation,
     list_local_backups,
     restore_from_zip_path,
+)
+from app.services.backup.table_io import (
+    TABLE_INSERT_ORDER,
+    _deserialize_row,
+    _deserialize_value,
+    _serialize_row,
+    _topological_sort,
 )
 
 # ── Fixtures ──────────────────────────────────────────────────────────────────
@@ -379,9 +381,11 @@ async def test_create_backup_zip_structure(db_session: AsyncSession, tmp_path: P
             yield
 
     with (
-        patch("app.services.backup.list_objects", side_effect=lambda prefix: _empty_gen()),
-        patch("app.services.backup.download_file_raw", new_callable=AsyncMock),
-        patch("app.services.backup.get_object_headers", new_callable=AsyncMock, return_value={}),
+        patch("app.services.backup.create.list_objects", side_effect=lambda prefix: _empty_gen()),
+        patch("app.services.backup.create.download_file_raw", new_callable=AsyncMock),
+        patch(
+            "app.services.backup.create.get_object_headers", new_callable=AsyncMock, return_value={}
+        ),
     ):
         manifest = await create_backup_zip(db_session, dest)
 
@@ -389,7 +393,7 @@ async def test_create_backup_zip_structure(db_session: AsyncSession, tmp_path: P
     with zipfile.ZipFile(dest, "r") as zf:
         names = zf.namelist()
         assert "manifest.json" in names
-        for tbl in _TABLE_INSERT_ORDER:
+        for tbl in TABLE_INSERT_ORDER:
             assert f"db/{tbl}.json" in names
 
     assert manifest["version"] == BACKUP_VERSION
@@ -412,9 +416,11 @@ async def test_create_backup_zip_includes_db_rows(db_session: AsyncSession, tmp_
             yield
 
     with (
-        patch("app.services.backup.list_objects", side_effect=lambda prefix: _empty_gen()),
-        patch("app.services.backup.download_file_raw", new_callable=AsyncMock),
-        patch("app.services.backup.get_object_headers", new_callable=AsyncMock, return_value={}),
+        patch("app.services.backup.create.list_objects", side_effect=lambda prefix: _empty_gen()),
+        patch("app.services.backup.create.download_file_raw", new_callable=AsyncMock),
+        patch(
+            "app.services.backup.create.get_object_headers", new_callable=AsyncMock, return_value={}
+        ),
     ):
         manifest = await create_backup_zip(db_session, dest)
 
@@ -454,9 +460,11 @@ async def test_create_backup_zip_includes_s3_objects(
         Path(dest_path).write_bytes(s3_file_content)
 
     with (
-        patch("app.services.backup.list_objects", side_effect=_fake_list),
-        patch("app.services.backup.download_file_raw", side_effect=_fake_download_raw),
-        patch("app.services.backup.get_object_headers", new_callable=AsyncMock, return_value={}),
+        patch("app.services.backup.create.list_objects", side_effect=_fake_list),
+        patch("app.services.backup.create.download_file_raw", side_effect=_fake_download_raw),
+        patch(
+            "app.services.backup.create.get_object_headers", new_callable=AsyncMock, return_value={}
+        ),
     ):
         manifest = await create_backup_zip(db_session, dest)
 
@@ -477,16 +485,16 @@ def _make_minimal_zip(tmp_path: Path, rows: dict[str, list[dict]] | None = None)
     manifest = {
         "version": BACKUP_VERSION,
         "created_at": datetime.now(UTC).isoformat(),
-        "tables": _TABLE_INSERT_ORDER,
+        "tables": TABLE_INSERT_ORDER,
         "s3_prefixes": ["cas/", "uploads/", "thumbnails/"],
         "s3_object_count": 0,
         "s3_objects": {},
-        "db_row_counts": {t: len(db_data.get(t, [])) for t in _TABLE_INSERT_ORDER},
+        "db_row_counts": {t: len(db_data.get(t, [])) for t in TABLE_INSERT_ORDER},
     }
 
     with zipfile.ZipFile(dest, "w") as zf:
         zf.writestr("manifest.json", json.dumps(manifest))
-        for tbl in _TABLE_INSERT_ORDER:
+        for tbl in TABLE_INSERT_ORDER:
             zf.writestr(f"db/{tbl}.json", json.dumps(db_data.get(tbl, [])))
     return dest
 
@@ -506,9 +514,9 @@ async def test_restore_clears_existing_data(db_session: AsyncSession, tmp_path: 
             yield
 
     with (
-        patch("app.services.backup.list_objects", side_effect=lambda prefix: _empty_gen()),
-        patch("app.services.backup.delete_object", new_callable=AsyncMock),
-        patch("app.services.backup.upload_file", new_callable=AsyncMock),
+        patch("app.services.backup.restore.list_objects", side_effect=lambda prefix: _empty_gen()),
+        patch("app.services.backup.restore.delete_object", new_callable=AsyncMock),
+        patch("app.services.backup.restore.upload_file", new_callable=AsyncMock),
     ):
         await restore_from_zip_path(db_session, zip_path)
 
@@ -560,9 +568,9 @@ async def test_restore_inserts_backup_rows(db_session: AsyncSession, tmp_path: P
             yield
 
     with (
-        patch("app.services.backup.list_objects", side_effect=lambda prefix: _empty_gen()),
-        patch("app.services.backup.delete_object", new_callable=AsyncMock),
-        patch("app.services.backup.upload_file", new_callable=AsyncMock),
+        patch("app.services.backup.restore.list_objects", side_effect=lambda prefix: _empty_gen()),
+        patch("app.services.backup.restore.delete_object", new_callable=AsyncMock),
+        patch("app.services.backup.restore.upload_file", new_callable=AsyncMock),
     ):
         await restore_from_zip_path(db_session, zip_path)
 
@@ -653,9 +661,9 @@ async def test_restore_directories_topological_order(
         yield
 
     with (
-        patch("app.services.backup.list_objects", side_effect=lambda prefix: _empty_gen()),
-        patch("app.services.backup.delete_object", new_callable=AsyncMock),
-        patch("app.services.backup.upload_file", new_callable=AsyncMock),
+        patch("app.services.backup.restore.list_objects", side_effect=lambda prefix: _empty_gen()),
+        patch("app.services.backup.restore.delete_object", new_callable=AsyncMock),
+        patch("app.services.backup.restore.upload_file", new_callable=AsyncMock),
     ):
         await restore_from_zip_path(db_session, zip_path)
 
@@ -724,9 +732,9 @@ async def test_restore_pr_deferred_self_refs(db_session: AsyncSession, tmp_path:
             yield
 
     with (
-        patch("app.services.backup.list_objects", side_effect=lambda prefix: _empty_gen()),
-        patch("app.services.backup.delete_object", new_callable=AsyncMock),
-        patch("app.services.backup.upload_file", new_callable=AsyncMock),
+        patch("app.services.backup.restore.list_objects", side_effect=lambda prefix: _empty_gen()),
+        patch("app.services.backup.restore.delete_object", new_callable=AsyncMock),
+        patch("app.services.backup.restore.upload_file", new_callable=AsyncMock),
     ):
         await restore_from_zip_path(db_session, zip_path)
 
@@ -747,7 +755,7 @@ async def test_restore_invalid_version(db_session: AsyncSession, tmp_path: Path)
     manifest = {"version": "99.0", "created_at": datetime.now(UTC).isoformat()}
     with zipfile.ZipFile(dest, "w") as zf:
         zf.writestr("manifest.json", json.dumps(manifest))
-        for tbl in _TABLE_INSERT_ORDER:
+        for tbl in TABLE_INSERT_ORDER:
             zf.writestr(f"db/{tbl}.json", "[]")
 
     with pytest.raises(ValueError, match="Incompatible backup version"):
@@ -764,7 +772,7 @@ async def test_restore_wipes_s3_and_reuploads(db_session: AsyncSession, tmp_path
         manifest = {
             "version": BACKUP_VERSION,
             "created_at": datetime.now(UTC).isoformat(),
-            "tables": _TABLE_INSERT_ORDER,
+            "tables": TABLE_INSERT_ORDER,
             "s3_prefixes": ["cas/", "uploads/", "thumbnails/"],
             "s3_object_count": 1,
             "s3_objects": {
@@ -773,7 +781,7 @@ async def test_restore_wipes_s3_and_reuploads(db_session: AsyncSession, tmp_path
             "db_row_counts": {},
         }
         zf.writestr("manifest.json", json.dumps(manifest))
-        for tbl in _TABLE_INSERT_ORDER:
+        for tbl in TABLE_INSERT_ORDER:
             zf.writestr(f"db/{tbl}.json", "[]")
         zf.writestr("s3/cas/deadbeef", s3_content)
 
@@ -789,10 +797,10 @@ async def test_restore_wipes_s3_and_reuploads(db_session: AsyncSession, tmp_path
                 yield obj
 
     with (
-        patch("app.services.backup.list_objects", side_effect=_fake_list),
-        patch("app.services.backup.copy_object", copy_mock),
-        patch("app.services.backup.delete_object", delete_mock),
-        patch("app.services.backup.upload_file", upload_mock),
+        patch("app.services.backup.restore.list_objects", side_effect=_fake_list),
+        patch("app.services.backup.restore.copy_object", copy_mock),
+        patch("app.services.backup.restore.delete_object", delete_mock),
+        patch("app.services.backup.restore.upload_file", upload_mock),
     ):
         await restore_from_zip_path(db_session, zip_path)
 
@@ -814,9 +822,9 @@ async def test_restore_returns_manifest(db_session: AsyncSession, tmp_path: Path
             yield
 
     with (
-        patch("app.services.backup.list_objects", side_effect=lambda prefix: _empty_gen()),
-        patch("app.services.backup.delete_object", new_callable=AsyncMock),
-        patch("app.services.backup.upload_file", new_callable=AsyncMock),
+        patch("app.services.backup.restore.list_objects", side_effect=lambda prefix: _empty_gen()),
+        patch("app.services.backup.restore.delete_object", new_callable=AsyncMock),
+        patch("app.services.backup.restore.upload_file", new_callable=AsyncMock),
     ):
         result = await restore_from_zip_path(db_session, zip_path)
 
@@ -897,10 +905,14 @@ async def test_save_backup_creates_file(client: AsyncClient, db_session: AsyncSe
     with tempfile.TemporaryDirectory() as tmp:
         with (
             patch("app.routers.admin_backup.settings") as mock_settings,
-            patch("app.services.backup.list_objects", side_effect=lambda prefix: _empty_gen()),
-            patch("app.services.backup.download_file_raw", new_callable=AsyncMock),
             patch(
-                "app.services.backup.get_object_headers", new_callable=AsyncMock, return_value={}
+                "app.services.backup.create.list_objects", side_effect=lambda prefix: _empty_gen()
+            ),
+            patch("app.services.backup.create.download_file_raw", new_callable=AsyncMock),
+            patch(
+                "app.services.backup.create.get_object_headers",
+                new_callable=AsyncMock,
+                return_value={},
             ),
         ):
             mock_settings.backup_dir = tmp
@@ -931,10 +943,14 @@ async def test_save_backup_enforces_rotation(client: AsyncClient, db_session: As
 
         with (
             patch("app.routers.admin_backup.settings") as mock_settings,
-            patch("app.services.backup.list_objects", side_effect=lambda prefix: _empty_gen()),
-            patch("app.services.backup.download_file_raw", new_callable=AsyncMock),
             patch(
-                "app.services.backup.get_object_headers", new_callable=AsyncMock, return_value={}
+                "app.services.backup.create.list_objects", side_effect=lambda prefix: _empty_gen()
+            ),
+            patch("app.services.backup.create.download_file_raw", new_callable=AsyncMock),
+            patch(
+                "app.services.backup.create.get_object_headers",
+                new_callable=AsyncMock,
+                return_value={},
             ),
         ):
             mock_settings.backup_dir = tmp
@@ -964,9 +980,11 @@ async def test_export_backup_streams_zip(client: AsyncClient, db_session: AsyncS
             yield
 
     with (
-        patch("app.services.backup.list_objects", side_effect=lambda prefix: _empty_gen()),
-        patch("app.services.backup.download_file_raw", new_callable=AsyncMock),
-        patch("app.services.backup.get_object_headers", new_callable=AsyncMock, return_value={}),
+        patch("app.services.backup.create.list_objects", side_effect=lambda prefix: _empty_gen()),
+        patch("app.services.backup.create.download_file_raw", new_callable=AsyncMock),
+        patch(
+            "app.services.backup.create.get_object_headers", new_callable=AsyncMock, return_value={}
+        ),
     ):
         r = await client.get("/api/admin/backup/export", headers=_auth(admin))
 
@@ -1081,7 +1099,7 @@ async def test_restore_local_backup(client: AsyncClient, db_session: AsyncSessio
         manifest = {
             "version": BACKUP_VERSION,
             "created_at": datetime.now(UTC).isoformat(),
-            "tables": _TABLE_INSERT_ORDER,
+            "tables": TABLE_INSERT_ORDER,
             "s3_prefixes": ["cas/", "uploads/", "thumbnails/"],
             "s3_object_count": 0,
             "s3_objects": {},
@@ -1089,14 +1107,16 @@ async def test_restore_local_backup(client: AsyncClient, db_session: AsyncSessio
         }
         with zipfile.ZipFile(zip_path, "w") as zf:
             zf.writestr("manifest.json", json.dumps(manifest))
-            for tbl in _TABLE_INSERT_ORDER:
+            for tbl in TABLE_INSERT_ORDER:
                 zf.writestr(f"db/{tbl}.json", "[]")
 
         with (
             patch("app.routers.admin_backup.settings") as mock_settings,
-            patch("app.services.backup.list_objects", side_effect=lambda prefix: _empty_gen()),
-            patch("app.services.backup.delete_object", new_callable=AsyncMock),
-            patch("app.services.backup.upload_file", new_callable=AsyncMock),
+            patch(
+                "app.services.backup.restore.list_objects", side_effect=lambda prefix: _empty_gen()
+            ),
+            patch("app.services.backup.restore.delete_object", new_callable=AsyncMock),
+            patch("app.services.backup.restore.upload_file", new_callable=AsyncMock),
         ):
             mock_settings.backup_dir = tmp
             r = await client.post(
@@ -1145,7 +1165,7 @@ async def test_restore_upload(client: AsyncClient, db_session: AsyncSession) -> 
     manifest = {
         "version": BACKUP_VERSION,
         "created_at": datetime.now(UTC).isoformat(),
-        "tables": _TABLE_INSERT_ORDER,
+        "tables": TABLE_INSERT_ORDER,
         "s3_prefixes": ["cas/", "uploads/", "thumbnails/"],
         "s3_object_count": 0,
         "s3_objects": {},
@@ -1155,7 +1175,7 @@ async def test_restore_upload(client: AsyncClient, db_session: AsyncSession) -> 
     buf = BytesIO()
     with zipfile.ZipFile(buf, "w") as zf:
         zf.writestr("manifest.json", json.dumps(manifest))
-        for tbl in _TABLE_INSERT_ORDER:
+        for tbl in TABLE_INSERT_ORDER:
             zf.writestr(f"db/{tbl}.json", "[]")
     zip_bytes = buf.getvalue()
 
@@ -1164,9 +1184,9 @@ async def test_restore_upload(client: AsyncClient, db_session: AsyncSession) -> 
         yield
 
     with (
-        patch("app.services.backup.list_objects", side_effect=lambda prefix: _empty_gen()),
-        patch("app.services.backup.delete_object", new_callable=AsyncMock),
-        patch("app.services.backup.upload_file", new_callable=AsyncMock),
+        patch("app.services.backup.restore.list_objects", side_effect=lambda prefix: _empty_gen()),
+        patch("app.services.backup.restore.delete_object", new_callable=AsyncMock),
+        patch("app.services.backup.restore.upload_file", new_callable=AsyncMock),
     ):
         r = await client.post(
             "/api/admin/backup/restore/upload",
@@ -1202,7 +1222,7 @@ async def test_restore_upload_rejects_incompatible_version(
     buf = BytesIO()
     with zipfile.ZipFile(buf, "w") as zf:
         zf.writestr("manifest.json", json.dumps({"version": "99.0"}))
-        for tbl in _TABLE_INSERT_ORDER:
+        for tbl in TABLE_INSERT_ORDER:
             zf.writestr(f"db/{tbl}.json", "[]")
     zip_bytes = buf.getvalue()
 
@@ -1271,17 +1291,19 @@ async def test_roundtrip_backup_and_restore(db_session: AsyncSession, tmp_path: 
 
     # Step 1: Create backup
     with (
-        patch("app.services.backup.list_objects", side_effect=lambda prefix: _empty_gen()),
-        patch("app.services.backup.download_file_raw", new_callable=AsyncMock),
-        patch("app.services.backup.get_object_headers", new_callable=AsyncMock, return_value={}),
+        patch("app.services.backup.create.list_objects", side_effect=lambda prefix: _empty_gen()),
+        patch("app.services.backup.create.download_file_raw", new_callable=AsyncMock),
+        patch(
+            "app.services.backup.create.get_object_headers", new_callable=AsyncMock, return_value={}
+        ),
     ):
         await create_backup_zip(db_session, dest)
 
     # Step 2: Restore (full replacement)
     with (
-        patch("app.services.backup.list_objects", side_effect=lambda prefix: _empty_gen()),
-        patch("app.services.backup.delete_object", new_callable=AsyncMock),
-        patch("app.services.backup.upload_file", new_callable=AsyncMock),
+        patch("app.services.backup.restore.list_objects", side_effect=lambda prefix: _empty_gen()),
+        patch("app.services.backup.restore.delete_object", new_callable=AsyncMock),
+        patch("app.services.backup.restore.upload_file", new_callable=AsyncMock),
     ):
         restored_manifest = await restore_from_zip_path(db_session, dest)
 

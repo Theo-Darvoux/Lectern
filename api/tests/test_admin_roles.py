@@ -398,3 +398,30 @@ async def test_admin_content_student_forbidden(
     student = await _make_user(db_session, UserRole.STUDENT)
     r = await client.get("/api/admin/content", headers=_auth(student))
     assert r.status_code == 403
+
+
+@pytest.mark.asyncio
+async def test_admin_dlq_retry_refused_when_quarantine_object_is_gone(
+    client: AsyncClient, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from app.models.dead_letter import DeadLetterJob
+
+    async def _missing(_key: str) -> bool:
+        return False
+
+    monkeypatch.setattr("app.core.storage.facade.object_exists", _missing)
+    admin = await _make_user(db_session, UserRole.BUREAU)
+    job = DeadLetterJob(
+        job_name="process_upload",
+        upload_id="gone",
+        payload={"quarantine_key": "quarantine/u/gone/file.pdf"},
+        attempts=3,
+    )
+    db_session.add(job)
+    await db_session.commit()
+
+    r = await client.post(f"/api/admin/dlq/{job.id}/retry", headers=_auth(admin))
+
+    assert r.status_code == 409
+    await db_session.refresh(job)
+    assert job.resolved_at is None

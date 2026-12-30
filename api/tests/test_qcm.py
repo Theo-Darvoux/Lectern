@@ -16,7 +16,11 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.common.exceptions import BadRequestError, ServiceUnavailableError
 from app.core.common.upload_errors import UploadErrorCode
-from app.core.database.post_commit import PostCommitKey, rollback_transaction_callbacks
+from app.core.database.post_commit import (
+    PostCommitKey,
+    finalize_transaction_callbacks,
+    rollback_transaction_callbacks,
+)
 from app.core.security.security import create_access_token
 from app.dependencies.rate_limit import rate_limit_uploads
 from app.models.cas_staging_claim import CasStagingClaim
@@ -25,11 +29,11 @@ from app.routers.qcm import (
     QCM_MAX_QUESTIONS,
     QCMStageRequest,
     _check_qcm_staging_quota,
-    _parse_moodle_xml,
     _validate_qcm_structure,
     router,
     stage_qcm,
 )
+from app.services import qcm_moodle
 
 # ── Helpers ───────────────────────────────────────────────────────────────────
 
@@ -265,7 +269,7 @@ class TestValidateQCMStructure:
         _validate_qcm_structure(qcm)  # no exception
 
 
-# ── _parse_moodle_xml unit tests ──────────────────────────────────────────────
+# ── parse_moodle_xml unit tests ──────────────────────────────────────────────
 
 
 class TestParseMoodleXML:
@@ -273,7 +277,7 @@ class TestParseMoodleXML:
         xml = _moodle_xml(
             [{"name": "Maths: What is 2+2?", "text": "What is 2+2?", "type": "multichoice"}]
         )
-        result = _parse_moodle_xml(xml)
+        result = qcm_moodle.parse_moodle_xml(xml)
         assert result["version"] == 1
         assert len(result["chapters"]) == 1
         assert result["chapters"][0]["title"] == "Maths"
@@ -285,7 +289,7 @@ class TestParseMoodleXML:
         xml = _moodle_xml(
             [{"type": "truefalse", "name": "Q: Is sky blue?", "text": "Is the sky blue?"}]
         )
-        result = _parse_moodle_xml(xml)
+        result = qcm_moodle.parse_moodle_xml(xml)
         assert len(result["chapters"]) == 1
 
     def test_unsupported_type_skipped(self):
@@ -295,13 +299,13 @@ class TestParseMoodleXML:
                 {"type": "multichoice", "name": "Chapter: Real Q", "text": "Real Q?"},
             ]
         )
-        result = _parse_moodle_xml(xml)
+        result = qcm_moodle.parse_moodle_xml(xml)
         total_questions = sum(len(ch["questions"]) for ch in result["chapters"])
         assert total_questions == 1
 
     def test_default_chapter_when_no_prefix(self):
         xml = _moodle_xml([{"name": "NoPrefix question", "text": "A question?"}])
-        result = _parse_moodle_xml(xml)
+        result = qcm_moodle.parse_moodle_xml(xml)
         assert result["chapters"][0]["title"] == "Questions"
 
     def test_chapter_grouping(self):
@@ -312,7 +316,7 @@ class TestParseMoodleXML:
                 {"name": "Science: Q1", "text": "Science Q1?"},
             ]
         )
-        result = _parse_moodle_xml(xml)
+        result = qcm_moodle.parse_moodle_xml(xml)
         titles = [ch["title"] for ch in result["chapters"]]
         assert "Math" in titles
         assert "Science" in titles
@@ -332,7 +336,7 @@ class TestParseMoodleXML:
             b"<answer fraction='100'><text>Correct</text></answer>"
             b"</question></quiz>"
         )
-        result = _parse_moodle_xml(xml)
+        result = qcm_moodle.parse_moodle_xml(xml)
         q_text = result["chapters"][0]["questions"][0]["text"]
         assert "<" not in q_text
         assert "Bold" in q_text
@@ -343,7 +347,7 @@ class TestParseMoodleXML:
             '<answer fraction="0"><text>Wrong</text></answer>'
         )
         xml = _moodle_xml([{"name": "Test: Q", "text": "Pick one?", "answers": answers_xml}])
-        result = _parse_moodle_xml(xml)
+        result = qcm_moodle.parse_moodle_xml(xml)
         answers = result["chapters"][0]["questions"][0]["answers"]
         correct = [a for a in answers if a["correct"]]
         wrong = [a for a in answers if not a["correct"]]
@@ -357,20 +361,20 @@ class TestParseMoodleXML:
             '<answer fraction="0"><text>Valid answer</text></answer>'
         )
         xml = _moodle_xml([{"name": "Test: Q", "text": "Q?", "answers": answers_xml}])
-        result = _parse_moodle_xml(xml)
+        result = qcm_moodle.parse_moodle_xml(xml)
         answers = result["chapters"][0]["questions"][0]["answers"]
         assert len(answers) == 1
         assert answers[0]["text"] == "Valid answer"
 
     def test_explanation_extracted_from_feedback(self):
         xml = _moodle_xml([{"name": "Test: Q", "text": "Q?", "feedback": "This is why."}])
-        result = _parse_moodle_xml(xml)
+        result = qcm_moodle.parse_moodle_xml(xml)
         q = result["chapters"][0]["questions"][0]
         assert q.get("explanation") == "This is why."
 
     def test_no_feedback_no_explanation_field(self):
         xml = _moodle_xml([{"name": "Test: Q", "text": "Q?"}])
-        result = _parse_moodle_xml(xml)
+        result = qcm_moodle.parse_moodle_xml(xml)
         q = result["chapters"][0]["questions"][0]
         assert "explanation" not in q
 
@@ -382,20 +386,24 @@ class TestParseMoodleXML:
             for i in range(QCM_MAX_ANSWERS_PER_QUESTION + 5)
         )
         xml = _moodle_xml([{"name": "Test: Q", "text": "Q?", "answers": answers_xml}])
-        result = _parse_moodle_xml(xml)
+        result = qcm_moodle.parse_moodle_xml(xml)
         answers = result["chapters"][0]["questions"][0]["answers"]
         assert len(answers) <= QCM_MAX_ANSWERS_PER_QUESTION
 
-    def test_invalid_xml_raises_422(self):
-        from fastapi import HTTPException
+    async def test_invalid_xml_raises_422(self):
+        from app.routers.qcm import parse_moodle_xml
+
+        upload = AsyncMock()
+        upload.filename = "quiz.xml"
+        upload.read.return_value = b"this is not xml <<< >>>"
 
         with pytest.raises(HTTPException) as exc:
-            _parse_moodle_xml(b"this is not xml <<< >>>")
+            await parse_moodle_xml(_make_user(), upload)
         assert exc.value.status_code == 422
 
     def test_empty_quiz_returns_empty_chapter(self):
         xml = b"<?xml version='1.0'?><quiz></quiz>"
-        result = _parse_moodle_xml(xml)
+        result = qcm_moodle.parse_moodle_xml(xml)
         assert result["version"] == 1
         assert len(result["chapters"]) == 1
         assert result["chapters"][0]["questions"] == []
@@ -407,13 +415,13 @@ class TestParseMoodleXML:
                 {"name": "Ch: Q2", "text": "Q2?"},
             ]
         )
-        result = _parse_moodle_xml(xml)
+        result = qcm_moodle.parse_moodle_xml(xml)
         all_q_ids = [q["id"] for ch in result["chapters"] for q in ch["questions"]]
         assert len(set(all_q_ids)) == len(all_q_ids)
 
     def test_answer_ids_are_unique_uuids(self):
         xml = _moodle_xml([{"name": "Ch: Q", "text": "Q?"}])
-        result = _parse_moodle_xml(xml)
+        result = qcm_moodle.parse_moodle_xml(xml)
         answers = result["chapters"][0]["questions"][0]["answers"]
         ids = [a["id"] for a in answers]
         assert len(set(ids)) == len(ids)
@@ -429,7 +437,7 @@ def user() -> User:
 
 @pytest.mark.asyncio
 class TestStageEndpoint:
-    async def test_stage_rolls_back_cas_reference_when_database_transaction_fails(
+    async def test_stage_releases_capacity_when_database_transaction_fails(
         self,
         db_session: AsyncSession,
     ) -> None:
@@ -440,10 +448,8 @@ class TestStageEndpoint:
 
         with (
             patch("app.routers.qcm.storage_upload_file", new_callable=AsyncMock),
-            patch("app.routers.qcm.increment_cas_ref", new_callable=AsyncMock),
-            patch("app.routers.qcm.compensate_cas_increment", new_callable=AsyncMock) as compensate,
             patch("app.routers.qcm.reserve_storage_limit", new_callable=AsyncMock),
-            patch("app.routers.qcm.release_storage_reservation", new_callable=AsyncMock),
+            patch("app.routers.qcm.release_storage_reservation", new_callable=AsyncMock) as release,
         ):
             result = await stage_qcm(QCMStageRequest(data=_minimal_qcm()), user, db_session)
             claim = await db_session.scalar(
@@ -455,11 +461,7 @@ class TestStageEndpoint:
             await db_session.rollback()
             await rollback_transaction_callbacks(db_session)
 
-        compensate.assert_awaited_once_with(
-            ANY,
-            result.sha256,
-            operation_id=f"qcm-stage:{claim_id}",
-        )
+        release.assert_awaited_once_with(f"qcm-stage:{claim_id}:capacity", ANY)
 
     async def test_stage_valid_qcm(
         self, client: AsyncClient, db_session: AsyncSession, fake_redis_setup
@@ -471,7 +473,6 @@ class TestStageEndpoint:
         with (
             patch("app.routers.qcm.redis_client", fake_redis_setup),
             patch("app.routers.qcm.storage_upload_file", new_callable=AsyncMock) as mock_upload,
-            patch("app.routers.qcm.increment_cas_ref", new_callable=AsyncMock),
         ):
             mock_upload.return_value = None
             resp = await client.post(
@@ -540,7 +541,6 @@ class TestStageEndpoint:
         with (
             patch("app.routers.qcm.redis_client", fake_redis_setup),
             patch("app.routers.qcm.storage_upload_file", new_callable=AsyncMock),
-            patch("app.routers.qcm.increment_cas_ref", new_callable=AsyncMock),
         ):
             r1 = await client.post("/api/qcm/stage", json={"data": qcm}, headers=_auth(user))
             r2 = await client.post("/api/qcm/stage", json={"data": qcm}, headers=_auth(user))
@@ -564,7 +564,6 @@ class TestStageEndpoint:
         with (
             patch("app.routers.qcm.redis_client", fake_redis_setup),
             patch("app.routers.qcm.storage_upload_file", new_callable=AsyncMock),
-            patch("app.routers.qcm.increment_cas_ref", new_callable=AsyncMock),
         ):
             r1 = await client.post("/api/qcm/stage", json={"data": qcm_a}, headers=_auth(user))
             r2 = await client.post("/api/qcm/stage", json={"data": qcm_b}, headers=_auth(user))
@@ -624,7 +623,6 @@ class TestStageEndpoint:
         with (
             patch("app.routers.qcm.redis_client", fake_redis_setup),
             patch("app.routers.qcm.storage_upload_file", new_callable=AsyncMock) as mock_upload,
-            patch("app.routers.qcm.increment_cas_ref", new_callable=AsyncMock),
         ):
             mock_upload.return_value = None
             resp = await client.post(
@@ -638,7 +636,7 @@ class TestStageEndpoint:
         call_kwargs = mock_upload.call_args
         assert call_kwargs[0][1].startswith("cas/")  # file_key positional arg
 
-    async def test_stage_increments_cas_ref(
+    async def test_stage_records_a_claim_owning_the_object(
         self, client: AsyncClient, db_session: AsyncSession, fake_redis_setup
     ):
         user = _make_user()
@@ -648,7 +646,6 @@ class TestStageEndpoint:
         with (
             patch("app.routers.qcm.redis_client", fake_redis_setup),
             patch("app.routers.qcm.storage_upload_file", new_callable=AsyncMock),
-            patch("app.routers.qcm.increment_cas_ref", new_callable=AsyncMock) as mock_cas,
         ):
             resp = await client.post(
                 "/api/qcm/stage",
@@ -657,22 +654,14 @@ class TestStageEndpoint:
             )
 
         assert resp.status_code == 200
-        assert mock_cas.call_count == 1
-        # Verify initial_data contains expected fields
-        _, kwargs = mock_cas.call_args
-        initial = kwargs.get("initial_data", {}) or mock_cas.call_args[0][2]
-        assert initial.get("mime_type") == "application/vnd.lectern.qcm+json"
-        assert initial.get("file_name") == "qcm.qcm"
-        assert "ttl_seconds" not in kwargs
-
         claim = await db_session.scalar(
             select(CasStagingClaim).where(CasStagingClaim.sha256 == resp.json()["sha256"])
         )
         assert claim is not None
         assert claim.size_bytes == resp.json()["file_size"]
-        assert kwargs["operation_id"] == f"qcm-stage:{claim.id}"
+        assert claim.file_key == resp.json()["file_key"]
 
-    async def test_stage_reserves_capacity_before_storage_and_releases_after_cas_handoff(
+    async def test_stage_holds_capacity_until_the_claim_is_committed(
         self, db_session: AsyncSession
     ) -> None:
         user = _make_user()
@@ -687,22 +676,21 @@ class TestStageEndpoint:
         async def upload(*_args, **_kwargs):
             events.append("upload")
 
-        async def increment(*_args, **_kwargs):
-            events.append("increment")
-            return 1
-
         async def release(*_args, **_kwargs):
             events.append("release")
 
         with (
             patch("app.routers.qcm.reserve_storage_limit", side_effect=reserve) as reserve_mock,
             patch("app.routers.qcm.storage_upload_file", side_effect=upload),
-            patch("app.routers.qcm.increment_cas_ref", side_effect=increment),
             patch("app.routers.qcm.release_storage_reservation", side_effect=release),
         ):
             result = await stage_qcm(QCMStageRequest(data=_minimal_qcm()), user, db_session)
+            assert events == ["reserve", "upload"]
 
-        assert events == ["reserve", "upload", "increment", "release"]
+            await db_session.commit()
+            await finalize_transaction_callbacks(db_session)
+
+        assert events == ["reserve", "upload", "release"]
         reserve_args = reserve_mock.await_args
         assert reserve_args.args[0] == result.file_size
         assert str(reserve_args.args[1]).startswith("qcm-stage:")

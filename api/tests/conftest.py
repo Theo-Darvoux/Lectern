@@ -5,6 +5,7 @@ from typing import Any
 from unittest.mock import AsyncMock, patch
 
 import pytest
+from fastapi import Request
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy import JSON, event
 from sqlalchemy.dialects.postgresql import JSONB
@@ -42,6 +43,13 @@ def _isolate_test_settings():
         settings.allow_all_domains = orig_allow_all
 
 
+@pytest.fixture(autouse=True)
+def _forget_cached_storage_usage(monkeypatch):
+    from app.core.storage import capacity
+
+    monkeypatch.setattr(capacity, "_cached_usage", None)
+
+
 @pytest.fixture(autouse=True, scope="session")
 def _fast_password_hashing():
     """bcrypt's production cost (12 rounds) costs ~250 ms per hash; tests don't need it."""
@@ -58,10 +66,13 @@ def inprocess_zip_extraction():
     Spawning the isolated parser costs ~2 s per archive. Route tests that only care
     about admission/session logic use this; isolation itself is tested separately.
     """
+    from app.core.security import zip_extraction
     from app.routers.upload import batch_zip
 
     async def _extract(zip_path: str, tmp_dir: str, max_members: int):  # type: ignore[no-untyped-def]
-        return await asyncio.to_thread(batch_zip._extract_zip_sync, zip_path, tmp_dir, max_members)
+        return await asyncio.to_thread(
+            zip_extraction.extract_zip_sync, zip_path, tmp_dir, max_members
+        )
 
     with patch.object(batch_zip, "_extract_zip_bounded", _extract):
         yield
@@ -154,11 +165,8 @@ def mock_redis() -> AsyncMock:
     redis = AsyncMock()
     redis.get = AsyncMock(return_value=None)
     redis.getdel = AsyncMock(return_value=None)
-    redis.mget = AsyncMock(return_value=[b"0", b"0", None])
     redis.hlen = AsyncMock(return_value=0)
     redis.hgetall = AsyncMock(return_value={})
-    redis.time = AsyncMock(return_value=(1_700_000_000, 0))
-    redis.execute_command = AsyncMock(return_value=[1, 0])
     redis.setex = AsyncMock()
     redis.delete = AsyncMock()
     redis.incr = AsyncMock()
@@ -225,136 +233,6 @@ class FakeRedis:
 
     def register_script(self, script):
         async def run(*, keys, args, client=None):
-            if "storage_begin_cas_mutation_v3" in script:
-                import time
-
-                intents = self.data.setdefault(keys[2], {})
-                if intents:
-                    return -1
-                raw_epoch = self.data.get(keys[1], 0)
-                epoch = int(raw_epoch.decode() if isinstance(raw_epoch, bytes) else raw_epoch)
-                next_epoch = epoch + 1
-                started_at_ms = int(time.time() * 1000)
-                self.data[keys[1]] = str(next_epoch).encode()
-                intents[str(args[0])] = {
-                    "journal_version": 3,
-                    "phase": "preflight",
-                    "operation": str(args[1]),
-                    "file_key": str(args[2]),
-                    "started_at_ms": started_at_ms,
-                    "epoch": next_epoch,
-                }
-                self.data[keys[0]] = b"1"
-                return next_epoch
-
-            if "storage_dispatch_cas_mutation_v1" in script:
-                import time
-
-                raw_epoch = self.data.get(keys[0], 0)
-                epoch = int(raw_epoch.decode() if isinstance(raw_epoch, bytes) else raw_epoch)
-                if epoch != int(args[1]):
-                    return 0
-                intents = self.data.setdefault(keys[1], {})
-                intent = intents.get(str(args[0]))
-                if not isinstance(intent, dict):
-                    return -1
-                if intent.get("phase") != "preflight":
-                    return -3
-                dispatched_at_ms = int(time.time() * 1000)
-                recover_after_ms = dispatched_at_ms + int(args[2])
-                intent["phase"] = "dispatched"
-                intent["dispatched_at_ms"] = dispatched_at_ms
-                intent["recover_after_ms"] = recover_after_ms
-                return recover_after_ms
-
-            if "storage_abort_cas_mutation_v2" in script:
-                intents = self.data.setdefault(keys[2], {})
-                raw_epoch = self.data.get(keys[1], 0)
-                epoch = int(raw_epoch.decode() if isinstance(raw_epoch, bytes) else raw_epoch)
-                if epoch != int(args[1]):
-                    return 0
-                intent = intents.get(str(args[0]))
-                if not isinstance(intent, dict):
-                    return -1
-                if intent.get("phase") != str(args[2]):
-                    return -3
-                intents.pop(str(args[0]), None)
-                self.data[keys[1]] = str(epoch + 1).encode()
-                if not intents:
-                    self.data.pop(keys[0], None)
-                return 1
-
-            if "storage_commit_cas_delta_v3" in script:
-                intents = self.data.setdefault(keys[4], {})
-                raw_epoch = self.data.get(keys[3], 0)
-                epoch = int(raw_epoch.decode() if isinstance(raw_epoch, bytes) else raw_epoch)
-                mutation_id = str(args[1])
-                intent = intents.get(mutation_id)
-                if (
-                    epoch != int(args[2])
-                    or not isinstance(intent, dict)
-                    or intent.get("phase") != "dispatched"
-                ):
-                    return -4
-                if keys[0] not in self.data or keys[1] not in self.data:
-                    return -3
-                usage = int(self.data[keys[0]])
-                generation = int(self.data[keys[1]])
-                updated = usage + int(args[0])
-                if updated < 0:
-                    return -1
-                self.data[keys[0]] = str(updated).encode()
-                self.data[keys[1]] = str(generation + 1).encode()
-                intents.pop(mutation_id, None)
-                self.data[keys[3]] = str(epoch + 1).encode()
-                if not intents:
-                    self.data.pop(keys[2], None)
-                return updated
-
-            if "storage_resolve_cas_mutation_v2" in script:
-                intents = self.data.setdefault(keys[4], {})
-                raw_epoch = self.data.get(keys[3], 0)
-                epoch = int(raw_epoch.decode() if isinstance(raw_epoch, bytes) else raw_epoch)
-                mutation_id = str(args[0])
-                intent = intents.get(mutation_id)
-                if (
-                    epoch != int(args[1])
-                    or not isinstance(intent, dict)
-                    or intent.get("phase") != "dispatched"
-                ):
-                    return 0
-                generation = int(self.data.get(keys[1], 0))
-                physical_usage = int(args[2])
-                self.data[keys[0]] = str(physical_usage).encode()
-                self.data[keys[1]] = str(generation + 1).encode()
-                intents.pop(mutation_id, None)
-                self.data[keys[3]] = str(epoch + 1).encode()
-                if not intents:
-                    self.data.pop(keys[2], None)
-                return physical_usage
-
-            if "storage_reconcile_cas_usage_v3" in script:
-                intents = self.data.setdefault(keys[4], {})
-                if intents:
-                    return -3
-                expected_generation = int(args[0])
-                expected_epoch = int(args[1])
-                physical_usage = int(args[2])
-                raw_generation = self.data.get(keys[1], 0)
-                current_generation = int(
-                    raw_generation.decode() if isinstance(raw_generation, bytes) else raw_generation
-                )
-                raw_epoch = self.data.get(keys[3], 0)
-                current_epoch = int(
-                    raw_epoch.decode() if isinstance(raw_epoch, bytes) else raw_epoch
-                )
-                if current_generation != expected_generation or current_epoch != expected_epoch:
-                    return 0
-                self.data[keys[0]] = str(physical_usage).encode()
-                self.data[keys[1]] = str(expected_generation).encode()
-                self.data.pop(keys[2], None)
-                return 1
-
             if "auth_store_login_challenge_v3" in script:
 
                 def _text(value):
@@ -471,47 +349,17 @@ class FakeRedis:
                 reservation_id = str(args[0])
                 requested_size = int(args[1])
                 capacity = int(args[4])
-                expected_generation = int(args[5]) if len(args) > 5 else 0
-                legacy_snapshot = int(args[6]) if len(args) > 6 else 0
-                generation_raw = self.data.get(keys[5], 0) if len(keys) > 5 else 0
-                generation = int(
-                    generation_raw.decode() if isinstance(generation_raw, bytes) else generation_raw
-                )
-                if generation != expected_generation:
-                    return -2
-                self.data[keys[4]] = str(legacy_snapshot).encode()
-                usage_raw = self.data.get(keys[3], 0)
-                usage = int(usage_raw.decode() if isinstance(usage_raw, bytes) else usage_raw)
+                stored = int(args[5])
                 sizes = self.data.setdefault(keys[1], {})
                 previous = int(sizes.get(reservation_id, 0))
                 total_raw = self.data.get(keys[2], 0)
                 total = int(total_raw.decode() if isinstance(total_raw, bytes) else total_raw)
-                if usage + legacy_snapshot + total - previous + requested_size > capacity:
+                if stored + total - previous + requested_size > capacity:
                     self.data[keys[2]] = total
                     return 0
                 sizes[reservation_id] = requested_size
                 self.data[keys[2]] = total - previous + requested_size
                 return 1
-
-            if "generation_key" in script and "INCR" in script:
-                reservation_id = str(args[0])
-                generation_raw = self.data.get(keys[3], 0)
-                generation = (
-                    int(
-                        generation_raw.decode()
-                        if isinstance(generation_raw, bytes)
-                        else generation_raw
-                    )
-                    + 1
-                )
-                self.data[keys[3]] = str(generation).encode()
-                self.data.pop(keys[4], None)
-                sizes = self.data.setdefault(keys[1], {})
-                released = int(sizes.pop(reservation_id, 0))
-                total_raw = self.data.get(keys[2], 0)
-                total = int(total_raw.decode() if isinstance(total_raw, bytes) else total_raw)
-                self.data[keys[2]] = max(0, total - released)
-                return released
 
             reservation_id = str(args[0])
             sizes = self.data.setdefault(keys[1], {})
@@ -668,58 +516,7 @@ class FakeRedis:
     async def exists(self, name):
         return 1 if name in self.data else 0
 
-    async def eval(self, script, numkeys, *keys_and_args):
-        # Very limited eval for our CAS scripts
-        import json
-
-        keys = keys_and_args[:numkeys]
-        args = keys_and_args[numkeys:]
-        key = keys[0]
-        raw = await self.get(key)
-        raw_str = raw.decode() if isinstance(raw, bytes) else raw
-
-        if "ref_count" in script:
-            is_incr = " + 1" in script
-            marker_index = 2 if is_incr else 1
-            marker_key = keys[marker_index] if len(keys) > marker_index else None
-            if marker_key is not None and await self.exists(marker_key):
-                if not raw_str:
-                    return 0
-                return json.loads(raw_str).get("ref_count", 0)
-
-            if not raw_str:
-                if is_incr and args:
-                    # INCR with initial_data (ARGV[1]): create new entry
-                    data = json.loads(args[0])
-                    data["ref_count"] = 1
-                    await self.set(key, json.dumps(data))
-                    # Physical storage usage is owned by the storage facade,
-                    # not reconstructed from evictable CAS metadata.
-                    if marker_key is not None:
-                        await self.set(marker_key, "1")
-                    return 1
-                return -1
-            data = json.loads(raw_str)
-            if is_incr:
-                data["ref_count"] = (data.get("ref_count") or 1) + 1
-                await self.set(key, json.dumps(data))
-            else:
-                count = (data.get("ref_count") or 1) - 1
-                if count <= 0:
-                    await self.delete(key)
-                    if marker_key is not None:
-                        await self.set(marker_key, "1")
-                    return 0
-                data["ref_count"] = count
-                await self.set(key, json.dumps(data))
-            if marker_key is not None:
-                await self.set(marker_key, "1")
-            return data["ref_count"]
-        return 0
-
     async def execute_command(self, *args):
-        if str(args[0]).upper() == "WAITAOF":
-            return [1, 0]
         if args[0] == "GETDEL":
             val = await self.get(args[1])
             await self.delete(args[1])
@@ -767,12 +564,10 @@ class FakeRedis:
     def pubsub(self):
         ps = AsyncMock()
 
-        async def _listen():
-            # Mock empty stream
-            if False:
-                yield None
+        async def _get_message(**_kwargs):
+            await asyncio.sleep(0.05)  # idle channel
 
-        ps.listen = _listen
+        ps.get_message = _get_message
         ps.subscribe = AsyncMock()
         ps.unsubscribe = AsyncMock()
         ps.reset = AsyncMock()
@@ -782,14 +577,12 @@ class FakeRedis:
 @pytest.fixture
 def fake_redis_setup(mock_redis, monkeypatch):
     fr = FakeRedis()
-    fr.data["storage:total_usage_bytes"] = b"0"
-    fr.data["storage:total_usage_generation"] = b"0"
 
     # Route-level tests use an AsyncMock Redis wrapper for call assertions. Run
     # the real semaphore implementation against the backing FakeRedis so lease
     # ownership and renewal semantics are deterministic instead of depending on
     # nested AsyncMock return values.
-    from app.core.database.redis import redis_semaphore as real_redis_semaphore
+    from app.core.database.redis_locks import redis_semaphore as real_redis_semaphore
 
     @asynccontextmanager
     async def fake_route_semaphore(
@@ -831,7 +624,6 @@ def fake_redis_setup(mock_redis, monkeypatch):
     mock_redis.llen.side_effect = fr.llen
     mock_redis.lrange.side_effect = fr.lrange
     mock_redis.ltrim.side_effect = fr.ltrim
-    mock_redis.eval.side_effect = fr.eval
     mock_redis.scan.side_effect = fr.scan
     mock_redis.keys.side_effect = fr.keys
     mock_redis.exists.side_effect = fr.exists
@@ -860,7 +652,9 @@ async def client(
     db_lock: asyncio.Lock,
 ) -> AsyncGenerator[AsyncClient, None]:
 
-    async def override_get_db() -> AsyncGenerator[AsyncSession, None]:
+    @asynccontextmanager
+    async def request_transaction(session: AsyncSession) -> AsyncGenerator[None, None]:
+        """Commit and run the post-commit steps, as get_db does."""
         import app.core.database.redis as redis_core
         from app.core.database.post_commit import (
             PostCommitKey,
@@ -870,42 +664,62 @@ async def client(
         from app.core.events.coalesce import coalesce_index_jobs
         from app.core.events.sse import broadcast_to_topic, broadcast_to_user
 
-        # Serialize access to the shared connection to prevent SQLite transaction conflicts
+        session.info.setdefault(PostCommitKey.JOBS, [])
+        session.info[PostCommitKey.MANAGED_TRANSACTION] = True
+        try:
+            yield
+            await session.commit()
+            await finalize_transaction_callbacks(session)
+
+            for topic, event in session.info.pop(PostCommitKey.SSE, []):
+                broadcast_to_topic(topic, event)
+            for user_id, event in session.info.pop(PostCommitKey.USER_SSE, []):
+                broadcast_to_user(user_id, event)
+
+            jobs = session.info.pop(PostCommitKey.JOBS, [])
+            if jobs:
+                db_session.info.setdefault(PostCommitKey.JOBS, []).extend(jobs)
+                if redis_core.arq_pool:
+                    coalesced = coalesce_index_jobs(jobs)
+                    for job in coalesced:
+                        job_args = list(job[1:])
+                        job_kwargs = {}
+                        if job_args and isinstance(job_args[-1], dict):
+                            encoded = job_args[-1].get("__outbox_kwargs__")
+                            if isinstance(encoded, dict):
+                                job_kwargs = encoded
+                                job_args.pop()
+                        await redis_core.arq_pool.enqueue_job(job[0], *job_args, **job_kwargs)
+        except BaseException:
+            await session.rollback()
+            await rollback_transaction_callbacks(session)
+            raise
+        finally:
+            session.info.pop(PostCommitKey.MANAGED_TRANSACTION, None)
+            session.info.pop(PostCommitKey.TRANSACTION_COMMIT_CALLBACKS, None)
+            session.info.pop(PostCommitKey.TRANSACTION_ROLLBACK_CALLBACKS, None)
+
+    async def override_get_db(request: Request) -> AsyncGenerator[AsyncSession, None]:
+        # A request resolves get_db twice when it mixes scope="function" with the default
+        # scope. Production opens two sessions; the single SQLite connection allows one
+        # transaction, so the second resolution joins the session of the first.
+        shared: AsyncSession | None = getattr(request.state, "test_db_session", None)
+        if shared is not None:
+            yield shared
+            # Skip if the function-scoped owner already committed and closed it.
+            if getattr(request.state, "test_db_session", None) is shared:
+                async with request_transaction(shared):
+                    pass
+            return
+
+        # Serialize requests on the shared connection to prevent SQLite transaction conflicts
         async with db_lock, AsyncSession(db_connection, expire_on_commit=False) as session:
-            session.info[PostCommitKey.JOBS] = []
-            session.info[PostCommitKey.MANAGED_TRANSACTION] = True
+            request.state.test_db_session = session
             try:
-                yield session
-                await session.commit()
-                await finalize_transaction_callbacks(session)
-
-                for topic, event in session.info.pop(PostCommitKey.SSE, []):
-                    broadcast_to_topic(topic, event)
-                for user_id, event in session.info.pop(PostCommitKey.USER_SSE, []):
-                    broadcast_to_user(user_id, event)
-
-                jobs = session.info.get(PostCommitKey.JOBS, [])
-                if jobs:
-                    db_session.info.setdefault(PostCommitKey.JOBS, []).extend(jobs)
-                    if redis_core.arq_pool:
-                        coalesced = coalesce_index_jobs(jobs)
-                        for job in coalesced:
-                            job_args = list(job[1:])
-                            job_kwargs = {}
-                            if job_args and isinstance(job_args[-1], dict):
-                                encoded = job_args[-1].get("__outbox_kwargs__")
-                                if isinstance(encoded, dict):
-                                    job_kwargs = encoded
-                                    job_args.pop()
-                            await redis_core.arq_pool.enqueue_job(job[0], *job_args, **job_kwargs)
-            except BaseException:
-                await session.rollback()
-                await rollback_transaction_callbacks(session)
-                raise
+                async with request_transaction(session):
+                    yield session
             finally:
-                session.info.pop(PostCommitKey.MANAGED_TRANSACTION, None)
-                session.info.pop(PostCommitKey.TRANSACTION_COMMIT_CALLBACKS, None)
-                session.info.pop(PostCommitKey.TRANSACTION_ROLLBACK_CALLBACKS, None)
+                request.state.test_db_session = None
 
     async def override_get_redis() -> AsyncGenerator[AsyncMock, None]:
         yield mock_redis
@@ -920,13 +734,6 @@ async def client(
     with (
         patch("app.core.database.redis.arq_pool", mock_arq_pool),
         patch("app.core.database.redis.redis_client", mock_redis),
-        # Route tests are hermetic and do not run an object-storage service.
-        # Model an initialized empty CAS bucket here; dedicated capacity tests
-        # exercise real cache-miss reconciliation separately.
-        patch(
-            "app.core.storage.capacity._physical_cas_storage_usage",
-            new=AsyncMock(return_value=0),
-        ),
     ):
         async with AsyncClient(transport=transport, base_url="http://test") as ac:
             yield ac

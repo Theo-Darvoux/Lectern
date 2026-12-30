@@ -48,7 +48,7 @@ async def test_ooxml_dispatcher_cannot_accept_original_path(tmp_path) -> None:
 
     with (
         patch(
-            "app.core.security.file_security.strip._strip_ooxml_from_path",
+            "app.core.security.file_security.formats.office._strip_ooxml_from_path",
             new_callable=AsyncMock,
             return_value=source,
         ),

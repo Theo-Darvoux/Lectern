@@ -15,9 +15,7 @@ import os
 import re
 import uuid
 from datetime import UTC, datetime, timedelta
-from html.parser import HTMLParser
 from typing import Annotated, Any
-from xml.etree.ElementTree import Element
 
 from defusedxml import ElementTree
 from fastapi import APIRouter, Depends, HTTPException, UploadFile
@@ -26,28 +24,28 @@ from pydantic import BaseModel
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.config import settings
 from app.core.common.exceptions import BadRequestError, NotFoundError, ServiceUnavailableError
 from app.core.common.upload_errors import UploadErrorCode
 from app.core.database.database import get_db
 from app.core.database.post_commit import register_transaction_callbacks
 from app.core.database.redis import redis_client
 from app.core.media.mimetypes import QCM_MIME_TYPE
-from app.core.security.cas import (
-    CasReferenceMissingError,
-    compensate_cas_increment,
-    hmac_cas_key,
-    increment_cas_ref,
-)
+from app.core.security.cas import hmac_cas_key
 from app.core.storage.capacity import release_storage_reservation, reserve_storage_limit
-from app.core.storage.facade import object_exists, read_full_object
+from app.core.storage.facade import read_full_object
 from app.core.storage.facade import upload_file as storage_upload_file
 from app.core.storage.liveness import acquire_storage_lifecycle_xact_lock
 from app.dependencies.auth import CurrentUser
 from app.dependencies.rate_limit import rate_limit_uploads
 from app.models.cas_staging_claim import CasStagingClaim
 from app.models.user import User
+from app.services import qcm_moodle
 from app.services.material import get_material_with_version
+from app.services.qcm_moodle import (
+    QCM_MAX_ANSWERS_PER_QUESTION,
+    QCM_MAX_QUESTIONS,
+    generate_moodle_xml,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -57,8 +55,6 @@ router = APIRouter(prefix="/api/qcm", tags=["qcm"])
 # Configuration
 # ---------------------------------------------------------------------------
 
-QCM_MAX_QUESTIONS: int = int(os.environ.get("QCM_MAX_QUESTIONS", "100"))
-QCM_MAX_ANSWERS_PER_QUESTION: int = int(os.environ.get("QCM_MAX_ANSWERS_PER_QUESTION", "10"))
 # Embedded image limits (kept in sync with the web client's qcm-types constants).
 QCM_MAX_IMAGES: int = int(os.environ.get("QCM_MAX_IMAGES", "30"))
 QCM_MAX_IMAGE_CHARS: int = int(os.environ.get("QCM_MAX_IMAGE_CHARS", "500000"))
@@ -70,10 +66,6 @@ MOODLE_XML_MAX_BYTES = 10 * 1024 * 1024
 QCM_MAX_OUTSTANDING_CLAIMS: int = int(os.environ.get("QCM_MAX_OUTSTANDING_CLAIMS", "50"))
 QCM_MAX_OUTSTANDING_BYTES: int = int(
     os.environ.get("QCM_MAX_OUTSTANDING_BYTES", str(5 * QCM_MAX_BYTES))
-)
-_QCM_STORAGE_RESERVATION_TTL = max(
-    72 * 3600,
-    (settings.pr_expiry_days + 1) * 24 * 3600,
 )
 
 # ---------------------------------------------------------------------------
@@ -328,65 +320,22 @@ async def stage_qcm(
     await _check_qcm_staging_quota(db, user.id, file_size)
 
     # Derive the CAS S3 key from the HMAC
-    cas_redis_key = hmac_cas_key(sha256)
-    hmac_digest = cas_redis_key.split(":")[-1]
-    file_key = f"cas/{hmac_digest}"
+    file_key = f"cas/{hmac_cas_key(sha256).split(':')[-1]}"
 
     claim_id = uuid.uuid4()
-    increment_operation_id = f"qcm-stage:{claim_id}"
     capacity_reservation_id = f"qcm-stage:{claim_id}:capacity"
-    reference_attempted = False
-    capacity_reserved = False
-    capacity_released = False
 
-    async def rollback_stage() -> None:
-        nonlocal capacity_released
-        if reference_attempted:
-            try:
-                await compensate_cas_increment(
-                    redis_client,
-                    sha256,
-                    operation_id=increment_operation_id,
-                )
-            except CasReferenceMissingError:
-                # A failed increment that never reached Redis has nothing to undo.
-                # Physical CAS deletion is deliberately left to safe GC because
-                # the same content key may be referenced by another request.
-                logger.info("QCM rollback found no CAS reference for claim %s", claim_id)
+    async def release_capacity() -> None:
+        await release_storage_reservation(capacity_reservation_id, redis_client)
 
-        # If the write never reached object storage, release a capacity reservation
-        # that has no physical byte owner. Ambiguous or successful writes stay
-        # reserved until cleanup reconciles physical CAS usage.
-        if capacity_reserved and not capacity_released and not reference_attempted:
-            try:
-                if not await object_exists(file_key):
-                    await release_storage_reservation(capacity_reservation_id, redis_client)
-                    capacity_released = True
-            except Exception as exc:
-                logger.warning(
-                    "Could not safely release failed QCM capacity reservation %s: %s",
-                    capacity_reservation_id,
-                    exc,
-                )
-
-    async def finalize_stage() -> None:
-        return None
-
+    # The committed claim counts towards storage usage, so the reservation is only
+    # needed until the transaction ends, either way.
     if not register_transaction_callbacks(
-        db,
-        on_rollback=rollback_stage,
-        on_commit=finalize_stage,
+        db, on_rollback=release_capacity, on_commit=release_capacity
     ):
         raise RuntimeError("QCM staging requires a request-managed transaction")
 
-    await reserve_storage_limit(
-        file_size,
-        capacity_reservation_id,
-        redis_client,
-        db,
-        ttl_seconds=_QCM_STORAGE_RESERVATION_TTL,
-    )
-    capacity_reserved = True
+    await reserve_storage_limit(file_size, capacity_reservation_id, redis_client, db)
 
     # CAS ownership admission and garbage collection share a PostgreSQL advisory
     # lock. The request transaction holds it until the claim commits, so GC cannot
@@ -400,25 +349,6 @@ async def stage_qcm(
         content_type=QCM_MIME_TYPE,
         content_disposition="attachment",
     )
-
-    # Increment CAS ref count so the PR workflow can track the blob
-    reference_attempted = True
-    await increment_cas_ref(
-        redis_client,
-        sha256,
-        initial_data={
-            "file_key": file_key,
-            "size": file_size,
-            "mime_type": QCM_MIME_TYPE,
-            "file_name": "qcm.qcm",
-        },
-        operation_id=increment_operation_id,
-    )
-
-    # The CAS increment now owns the physical bytes in usage accounting. Only
-    # after that durable handoff may the in-flight reservation be released.
-    await release_storage_reservation(capacity_reservation_id, redis_client)
-    capacity_released = True
 
     db.add(
         CasStagingClaim(
@@ -436,216 +366,6 @@ async def stage_qcm(
     )
 
     return QCMStageResponse(file_key=file_key, sha256=sha256, file_size=file_size)
-
-
-# ---------------------------------------------------------------------------
-# Moodle XML parsing helpers
-# ---------------------------------------------------------------------------
-
-
-class _HTMLStripper(HTMLParser):
-    """Minimal HTML tag stripper."""
-
-    def __init__(self) -> None:
-        super().__init__()
-        self._parts: list[str] = []
-
-    def handle_data(self, data: str) -> None:
-        self._parts.append(data)
-
-    def get_text(self) -> str:
-        return "".join(self._parts).strip()
-
-
-def _strip_html(html: str) -> str:
-    """Strip HTML tags and return plain text."""
-    s = _HTMLStripper()
-    try:
-        s.feed(html or "")
-    except Exception:
-        return html or ""
-    return s.get_text()
-
-
-def _get_text(element: Element | None, path: str) -> str:
-    """Extract text from an XML sub-element, stripping HTML."""
-    if element is None:
-        return ""
-    found = element.find(path)
-    if found is None or found.text is None:
-        return ""
-    return _strip_html(found.text)
-
-
-def _parse_moodle_xml(xml_bytes: bytes) -> dict[str, Any]:
-    """Parse Moodle XML quiz export into a QCMFile dict."""
-    try:
-        root = ElementTree.fromstring(xml_bytes)
-    except ElementTree.ParseError as exc:
-        raise HTTPException(status_code=422, detail=f"Invalid XML: {exc}") from exc
-
-    # Chapters keyed by chapter title (preserves insertion order)
-    chapters_map: dict[str, list[dict[str, Any]]] = {}
-    total = 0
-    current_category: str | None = None  # set by <question type="category"> elements
-
-    for question in root.findall("question"):
-        q_type = (question.get("type") or "").lower()
-
-        # Track the active Moodle category — used as the chapter title
-        if q_type == "category":
-            cat_raw = _get_text(question, "category/text")
-            # Strip the common "$course$/top/" prefix that Moodle prepends
-            if "/" in cat_raw:
-                cat_raw = cat_raw.rsplit("/", 1)[-1]
-            cat_raw = cat_raw.strip()
-            if cat_raw:
-                current_category = cat_raw
-            continue
-
-        if q_type not in ("multichoice", "multiple", "truefalse"):
-            continue
-
-        if total >= QCM_MAX_QUESTIONS:
-            break
-        total += 1
-
-        # ---- Chapter detection ----
-        # Primary: use the most recent category element (our export writes these).
-        # Fallback: parse "Chapter: question text" from the name field (third-party
-        # Moodle exports that don't use category markers).
-        raw_name = _get_text(question, "name/text")
-        if current_category is not None:
-            chapter_title = current_category
-        else:
-            chapter_title = "Questions"  # default
-            _sep_match = re.match(r"^(.+?):\s+(.+)$", raw_name)
-            if _sep_match:
-                chapter_title = _sep_match.group(1).strip()
-
-        # ---- Question text ----
-        q_text_raw = question.find("questiontext")
-        if q_text_raw is not None:
-            q_text_elem = q_text_raw.find("text")
-            q_text = _strip_html(q_text_elem.text or "") if q_text_elem is not None else ""
-        else:
-            q_text = raw_name
-
-        if not q_text:
-            q_text = raw_name
-
-        # ---- Answers ----
-        answers: list[dict[str, Any]] = []
-        for answer_el in question.findall("answer"):
-            fraction_str = answer_el.get("fraction", "0")
-            try:
-                fraction = float(fraction_str)
-            except ValueError:
-                fraction = 0.0
-            is_correct = fraction > 0
-
-            text_el = answer_el.find("text")
-            a_text = _strip_html(text_el.text or "") if text_el is not None else ""
-            if not a_text:
-                continue
-
-            answers.append(
-                {
-                    "id": str(uuid.uuid4()),
-                    "text": a_text,
-                    "correct": is_correct,
-                }
-            )
-            if len(answers) >= QCM_MAX_ANSWERS_PER_QUESTION:
-                break
-
-        if not answers:
-            continue
-
-        # ---- Explanation ----
-        explanation = ""
-        feedback_el = question.find("generalfeedback")
-        if feedback_el is not None:
-            text_el = feedback_el.find("text")
-            if text_el is not None:
-                explanation = _strip_html(text_el.text or "")
-
-        q_obj: dict[str, Any] = {
-            "id": str(uuid.uuid4()),
-            "text": q_text,
-            "answers": answers,
-        }
-        if explanation:
-            q_obj["explanation"] = explanation
-
-        if chapter_title not in chapters_map:
-            chapters_map[chapter_title] = []
-        chapters_map[chapter_title].append(q_obj)
-
-    chapters = [
-        {"id": str(uuid.uuid4()), "title": title, "questions": qs}
-        for title, qs in chapters_map.items()
-    ]
-
-    if not chapters:
-        chapters = [{"id": str(uuid.uuid4()), "title": "Questions", "questions": []}]
-
-    return {"version": 1, "chapters": chapters}
-
-
-# ---------------------------------------------------------------------------
-# Moodle XML export helpers
-# ---------------------------------------------------------------------------
-
-
-def _escape_xml(text: str) -> str:
-    """Escape characters that are special in XML text content."""
-    return (
-        text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace('"', "&quot;")
-    )
-
-
-def _generate_moodle_xml(qcm_data: dict[str, Any]) -> bytes:
-    """Convert a QCMFile dict into Moodle XML quiz export bytes."""
-    lines: list[str] = ['<?xml version="1.0" encoding="UTF-8"?>', "<quiz>"]
-
-    for chapter in qcm_data.get("chapters", []):
-        chapter_title = chapter.get("title", "Questions")
-        # Emit a Moodle category marker so the chapter survives a round-trip
-        lines.append('  <question type="category">')
-        lines.append(
-            f"    <category><text>$course$/top/{_escape_xml(chapter_title)}</text></category>"
-        )
-        lines.append("  </question>")
-
-        for question in chapter.get("questions", []):
-            q_text = _escape_xml(question.get("text", ""))
-            name_text = _escape_xml(question.get("text", "")[:255])
-            explanation = _escape_xml(question.get("explanation", ""))
-
-            lines.append('  <question type="multichoice">')
-            lines.append(f"    <name><text>{name_text}</text></name>")
-            lines.append(f'    <questiontext format="html"><text>{q_text}</text></questiontext>')
-            if explanation:
-                lines.append(
-                    f'    <generalfeedback format="html"><text>{explanation}</text></generalfeedback>'
-                )
-
-            correct_answers = [a for a in question.get("answers", []) if a.get("correct")]
-            num_correct = len(correct_answers) or 1
-            correct_fraction = round(100 / num_correct, 4)
-
-            for answer in question.get("answers", []):
-                fraction = correct_fraction if answer.get("correct") else 0
-                a_text = _escape_xml(answer.get("text", ""))
-                lines.append(f'    <answer fraction="{fraction}" format="html">')
-                lines.append(f"      <text>{a_text}</text>")
-                lines.append("    </answer>")
-
-            lines.append("  </question>")
-
-    lines.append("</quiz>")
-    return "\n".join(lines).encode("utf-8")
 
 
 @router.get("/export-moodle/{material_id}")
@@ -676,7 +396,7 @@ async def export_moodle_xml(
     safe_title = re.sub(r"[^\w\- ]", "", title).strip().replace(" ", "-") or "qcm"
     filename = f"{safe_title}.xml"
 
-    xml_bytes = _generate_moodle_xml(qcm_data)
+    xml_bytes = generate_moodle_xml(qcm_data)
 
     return Response(
         content=xml_bytes,
@@ -702,4 +422,7 @@ async def parse_moodle_xml(
     if len(content) > MOODLE_XML_MAX_BYTES:
         raise HTTPException(status_code=413, detail="File too large (max 10 MB)")
 
-    return _parse_moodle_xml(content)
+    try:
+        return qcm_moodle.parse_moodle_xml(content)
+    except ElementTree.ParseError as exc:
+        raise HTTPException(status_code=422, detail=f"Invalid XML: {exc}") from exc

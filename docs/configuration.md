@@ -270,12 +270,13 @@ populate the legal-notice and privacy pages.
   limits dynamically from the backend configuration.
 - **Restrict file types** — `ALLOWED_EXTENSIONS=.pdf,.docx` and/or
   `ALLOWED_MIME_TYPES`. Empty = allow everything.
-- **Smaller stored files** — lower `PDF_QUALITY`, pick a heavier
-  `VIDEO_COMPRESSION_PROFILE`, or shrink `THUMBNAIL_SIZE_PX`.
+- **Smaller thumbnails** — shrink `THUMBNAIL_SIZE_PX` or lower
+  `THUMBNAIL_QUALITY`.
 - **Malware policy** — `MALWAREBAZAAR_FAIL_CLOSED=true` rejects uploads when the
-  MalwareBazaar API is unreachable; `false` lets YARA stay the gate. After
-  updating YARA rules, lower `CAS_MAX_AGE_SECONDS` so cached-clean files get
-  re-scanned. `MALWARE_SCAN_ENABLED=false` turns off both YARA and MalwareBazaar;
+  MalwareBazaar API is unreachable; `false` lets YARA stay the gate. New YARA
+  rules apply to every upload made after the workers restart, including files
+  that are already stored; existing materials are not scanned again.
+  `MALWARE_SCAN_ENABLED=false` turns off both YARA and MalwareBazaar;
   files accepted while it is off are not scanned later.
 
 ---
@@ -293,7 +294,7 @@ WORKER_SLOW_MAX_JOBS=2
 ```
 
 Replica counts are read from `WORKER_FAST_REPLICAS` / `WORKER_SLOW_REPLICAS` in
-`.env`. Keep slow-queue concurrency modest — video compression is CPU- and
+`.env`. Keep slow-queue concurrency modest — large video files are CPU- and
 memory-hungry, and the per-service resource limits in the compose file assume that.
 
 ---

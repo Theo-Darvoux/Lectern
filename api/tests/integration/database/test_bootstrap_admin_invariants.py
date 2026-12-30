@@ -118,7 +118,7 @@ async def test_stale_student_delete_cannot_remove_newly_promoted_final_admin() -
         await seed.commit()
         admin_a_id, user_b_id = admin_a.id, user_b.id
 
-    from app.services.user import hard_delete_user
+    from app.services.account_data import hard_delete_user
 
     async with sessions() as stale_delete:
         stale_b = await stale_delete.get(User, user_b_id)

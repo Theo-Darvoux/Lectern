@@ -12,7 +12,7 @@ from app.models.pull_request import PRStatus, PullRequest
 from app.models.user import User
 from app.services.notification import notify_user
 from app.services.pr.apply import apply_pr
-from app.services.pr.operations import _pr_directory_topics
+from app.services.pr.payload import pr_directory_topics
 from app.services.pr.resources import _cleanup_pr_resources, _lock_and_validate_pr_cas_files
 from app.services.pr.revert import revert_pr
 
@@ -46,7 +46,7 @@ async def approve_pr_service(db: AsyncSession, pr_id: uuid.UUID, reviewer: User)
 
     broadcasts = db.info.setdefault(PostCommitKey.SSE, [])
     event = {"type": "pr_closed", "id": str(pr.id)}
-    for topic in _pr_directory_topics(list(pr.payload)):
+    for topic in pr_directory_topics(list(pr.payload)):
         broadcasts.append((topic, event))
     if pr.author_id is not None:
         broadcasts.append((f"pr_updates:{pr.author_id}", event))
@@ -76,7 +76,7 @@ async def reject_pr_service(
 
     broadcasts = db.info.setdefault(PostCommitKey.SSE, [])
     event = {"type": "pr_closed", "id": str(pr.id)}
-    for topic in _pr_directory_topics(list(pr.payload)):
+    for topic in pr_directory_topics(list(pr.payload)):
         broadcasts.append((topic, event))
     if pr.author_id is not None:
         broadcasts.append((f"pr_updates:{pr.author_id}", event))
@@ -104,7 +104,7 @@ async def cancel_pr_service(db: AsyncSession, pr_id: uuid.UUID, current_user: Us
 
     broadcasts = db.info.setdefault(PostCommitKey.SSE, [])
     event = {"type": "pr_closed", "id": str(pr.id)}
-    for topic in _pr_directory_topics(list(pr.payload)):
+    for topic in pr_directory_topics(list(pr.payload)):
         broadcasts.append((topic, event))
     if pr.author_id is not None:
         broadcasts.append((f"pr_updates:{pr.author_id}", event))

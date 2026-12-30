@@ -166,8 +166,8 @@ async def test_upload_quota_race_condition(
     fake_redis = LocalFakeRedis(state)
 
     with (
-        patch("app.routers.upload.helpers.MAX_PENDING_UPLOADS", 2),
-        patch("app.routers.upload.direct._reserve_storage_limit", new_callable=AsyncMock),
+        patch("app.services.upload.admission.MAX_PENDING_UPLOADS", 2),
+        patch("app.routers.upload.direct.reserve_storage_limit", new_callable=AsyncMock),
     ):
         from app.core.database.redis import get_redis
         from app.main import app
@@ -208,8 +208,8 @@ async def test_presigned_upload_quota_reservation(
     fake_redis = LocalFakeRedis(state)
 
     with (
-        patch("app.routers.upload.helpers.MAX_PENDING_UPLOADS", 1),
-        patch("app.routers.upload.presigned._reserve_storage_limit", new_callable=AsyncMock),
+        patch("app.services.upload.admission.MAX_PENDING_UPLOADS", 1),
+        patch("app.routers.upload.presigned.reserve_storage_limit", new_callable=AsyncMock),
     ):
         from app.core.database.redis import get_redis
         from app.main import app
@@ -246,8 +246,8 @@ async def test_tus_create_quota_reservation(client: AsyncClient, db_session: Asy
     fake_redis = LocalFakeRedis(state)
 
     with (
-        patch("app.routers.upload.helpers.MAX_PENDING_UPLOADS", 1),
-        patch("app.routers.tus._reserve_storage_limit", new_callable=AsyncMock),
+        patch("app.services.upload.admission.MAX_PENDING_UPLOADS", 1),
+        patch("app.routers.tus.reserve_storage_limit", new_callable=AsyncMock),
         patch("app.routers.tus.create_multipart_upload", new_callable=AsyncMock) as mock_create,
     ):
         mock_create.return_value = "s3-upload-id"

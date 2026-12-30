@@ -1,4 +1,3 @@
-import logging
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -7,12 +6,8 @@ from typing import Any
 from app.core.common.upload_keys import UPLOAD_QUOTA_PREFIX
 from app.core.events.processing import ProcessingFile
 from app.core.media.mimetypes import MimeRegistry
-from app.core.security.cas import hmac_cas_key, increment_cas_ref
-from app.core.storage.capacity import release_storage_reservation
+from app.core.security.cas import hmac_cas_key
 from app.core.storage.facade import upload_file_multipart
-from app.workers.upload.constants import _SCAN_CACHE_PREFIX
-
-logger = logging.getLogger(__name__)
 
 
 @dataclass
@@ -34,7 +29,6 @@ class FinalizeResult:
     final_key: str
     final_size: int
     content_sha256: str
-    new_cas_ref: int
     db_cas_key: str
     safe_name: str
 
@@ -73,33 +67,6 @@ async def run_finalize_storage(
 
     final_size = input_data.pf.size
 
-    await redis_client.set(f"{_SCAN_CACHE_PREFIX}{cas_s3_key}", "CLEAN", ex=24 * 3600)
-
-    cas_data = {
-        "final_key": cas_s3_key,
-        "mime_type": input_data.final_mime,
-        "size": final_size,
-        "file_name": safe_name,
-        "scanned_at": time.time(),
-    }
-    new_cas_ref = await increment_cas_ref(
-        redis_client,
-        content_sha256,
-        initial_data=cas_data,
-        operation_id=f"upload-finalize:{input_data.upload_id}",
-    )
-    # The in-flight object is now represented by authoritative CAS usage.
-    try:
-        await release_storage_reservation(input_data.upload_id, redis_client)
-    except Exception as exc:
-        # Reservations expire and are reconciled by the next reservation attempt.
-        logger.warning(
-            "Failed to release storage reservation for upload %s: %s",
-            input_data.upload_id,
-            exc,
-        )
-    db_cas_key = content_cas_key
-
     # Quota tracking: use a synthetic staging key (no S3 object) so quota
     # cleanup doesn't interfere with shared CAS objects.
     staging_quota_key = f"staging:{input_data.user_id}:{input_data.upload_id}"
@@ -111,7 +78,6 @@ async def run_finalize_storage(
         final_key=cas_s3_key,
         final_size=final_size,
         content_sha256=content_sha256,
-        new_cas_ref=new_cas_ref,
-        db_cas_key=db_cas_key,
+        db_cas_key=content_cas_key,
         safe_name=safe_name,
     )

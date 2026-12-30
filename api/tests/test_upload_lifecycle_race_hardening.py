@@ -10,15 +10,17 @@ from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from arq import Retry
 from httpx import AsyncClient
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.database.redis import RedisSemaphoreTimeoutError, redis_semaphore
+from app.core.database.redis_locks import RedisSemaphoreTimeoutError, redis_semaphore
 from app.models.upload import Upload
 from app.models.user import User, UserRole
 from app.workers.upload.context import WorkerContext
 from app.workers.upload.repository import UploadWorkerRepository
+from tests.worker_sessions import idle_sessionmaker
 
 
 async def _create_user_and_upload(
@@ -208,10 +210,10 @@ async def test_tus_head_finalization_and_delete_are_serialized_cancellation_wins
         patch("app.routers.tus.redis_lock", shared_lock),
         patch("app.routers.tus._ensure_upload_active", new_callable=AsyncMock),
         patch("app.routers.tus.complete_multipart_verified", new_callable=AsyncMock),
-        patch("app.routers.tus._enqueue_processing", side_effect=blocked_enqueue),
+        patch("app.routers.tus.enqueue_processing", side_effect=blocked_enqueue),
         patch("app.routers.tus.abort_multipart_upload", new_callable=AsyncMock),
         patch("app.routers.tus.delete_object", new_callable=AsyncMock) as delete_object,
-        patch("app.routers.tus._release_storage_reservation", new_callable=AsyncMock),
+        patch("app.routers.tus.release_storage_reservation", new_callable=AsyncMock),
     ):
         head_task = asyncio.create_task(tus_head(uuid.UUID(tus_id), user, fake_redis_setup, db))
         await asyncio.wait_for(enqueue_entered.wait(), timeout=2)
@@ -308,10 +310,10 @@ async def test_presigned_completion_and_abort_are_serialized_cancellation_wins(
             return_value={"size": size},
         ),
         patch(
-            "app.routers.upload.presigned._reserve_storage_limit",
+            "app.routers.upload.presigned.reserve_storage_limit",
             new_callable=AsyncMock,
         ),
-        patch("app.routers.upload.presigned._enqueue_processing", side_effect=blocked_enqueue),
+        patch("app.routers.upload.presigned.enqueue_processing", side_effect=blocked_enqueue),
         patch(
             "app.routers.upload.presigned.abort_multipart_upload",
             new_callable=AsyncMock,
@@ -321,7 +323,7 @@ async def test_presigned_completion_and_abort_are_serialized_cancellation_wins(
             new_callable=AsyncMock,
         ) as delete_object,
         patch(
-            "app.routers.upload.presigned._release_storage_reservation",
+            "app.routers.upload.presigned.release_storage_reservation",
             new_callable=AsyncMock,
         ),
     ):
@@ -451,13 +453,11 @@ async def test_presigned_cleanup_failure_retains_cancelled_retry_state(
 
 
 @pytest.mark.asyncio
-async def test_shared_cancellation_releases_published_cas_exactly_once(
+async def test_shared_cancellation_ends_published_cas_ownership(
     db_session: AsyncSession,
     fake_redis_setup: Any,
 ) -> None:
-    from app.core.security.cas import decrement_cas_ref as real_decrement_cas_ref
-    from app.core.security.cas import hmac_cas_key
-    from app.routers.upload.cancellation import cancel_upload_lifecycle
+    from app.services.upload import cancel_upload_lifecycle
 
     upload_id = str(uuid.uuid4())
     user = await _create_user_and_upload(
@@ -480,30 +480,13 @@ async def test_shared_cancellation_releases_published_cas_exactly_once(
     row.status = "clean"
     await db_session.commit()
 
-    await fake_redis_setup.set(
-        hmac_cas_key(content_sha256),
-        json.dumps({"ref_count": 1, "final_key": row.final_key, "size": 128}),
-    )
     await fake_redis_setup.set(f"upload:status:{quarantine_key}", "clean")
 
     from app.core.common.exceptions import ServiceUnavailableError
 
     delete_object = AsyncMock(side_effect=[OSError("storage unavailable"), None])
     release_reservation = AsyncMock()
-    with patch(
-        "app.routers.upload.cancellation.decrement_cas_ref",
-        new=AsyncMock(wraps=real_decrement_cas_ref),
-    ) as decrement:
-        with pytest.raises(ServiceUnavailableError):
-            await cancel_upload_lifecycle(
-                upload_id=upload_id,
-                user_id=user_id,
-                redis=fake_redis_setup,
-                db=db_session,
-                reason="Cancelled by user",
-                delete_object_fn=delete_object,
-                release_reservation_fn=release_reservation,
-            )
+    with pytest.raises(ServiceUnavailableError):
         await cancel_upload_lifecycle(
             upload_id=upload_id,
             user_id=user_id,
@@ -513,13 +496,20 @@ async def test_shared_cancellation_releases_published_cas_exactly_once(
             delete_object_fn=delete_object,
             release_reservation_fn=release_reservation,
         )
+    await cancel_upload_lifecycle(
+        upload_id=upload_id,
+        user_id=user_id,
+        redis=fake_redis_setup,
+        db=db_session,
+        reason="Cancelled by user",
+        delete_object_fn=delete_object,
+        release_reservation_fn=release_reservation,
+    )
 
-    assert decrement.await_count == 1
     db_session.expire_all()
     await db_session.refresh(row)
     assert row.status == "cancelled"
     assert row.cas_ref_count == 0
-    assert await fake_redis_setup.get(hmac_cas_key(content_sha256)) is None
     assert await fake_redis_setup.get(f"upload:status:{quarantine_key}") is None
 
 
@@ -533,7 +523,7 @@ async def test_worker_cancellation_after_publish_blocks_clean_and_post_scan() ->
     from app.workers.upload.pipeline import UploadPipeline
 
     redis = AsyncMock()
-    ctx = WorkerContext(redis=redis, db_sessionmaker=AsyncMock(), job_try=1)
+    ctx = WorkerContext(redis=redis, db_sessionmaker=idle_sessionmaker(), job_try=1)
     pipeline = UploadPipeline(
         ctx,
         user_id=str(uuid.uuid4()),
@@ -543,12 +533,13 @@ async def test_worker_cancellation_after_publish_blocks_clean_and_post_scan() ->
         mime_type="application/pdf",
         expected_sha256=None,
     )
-    pipeline.pf = SimpleNamespace()
+    pipeline.pf = SimpleNamespace(sha256=AsyncMock(return_value="c" * 64))
     pipeline.tmp_path = Path("/tmp/not-used")
     pipeline.original_sha256 = "b" * 64
     pipeline.cas_key = "upload:cas:key"
     pipeline.initial_size = 128
     pipeline.repo.publish_clean_upload = AsyncMock(return_value=True)
+    pipeline.repo.is_upload_cancelled = AsyncMock(return_value=False)
     pipeline.repo.update_processing_status = AsyncMock()
     pipeline.cache.emit_event = AsyncMock()
     pipeline.cache.is_cancelled = AsyncMock(side_effect=[False, True])
@@ -560,7 +551,6 @@ async def test_worker_cancellation_after_publish_blocks_clean_and_post_scan() ->
         final_size=128,
         content_sha256="c" * 64,
         db_cas_key="upload:cas:key",
-        new_cas_ref=1,
     )
 
     @asynccontextmanager
@@ -569,12 +559,12 @@ async def test_worker_cancellation_after_publish_blocks_clean_and_post_scan() ->
 
     arq_pool = AsyncMock()
     with (
-        patch("app.workers.upload.pipeline.redis_lock", no_op_lock),
+        patch("app.workers.upload.lifecycle_lock.redis_lock", no_op_lock),
         patch(
             "app.workers.upload.pipeline.run_finalize_storage",
             new=AsyncMock(return_value=final_result),
         ),
-        patch.object(pipeline, "_check_bazaar_before_finalize", new=AsyncMock()),
+        patch("app.workers.upload.pipeline.run_bazaar_check", new=AsyncMock()),
         patch("app.core.database.redis.arq_pool", arq_pool),
         patch("app.config.settings.bazaar_async_enabled", False),
     ):
@@ -605,8 +595,6 @@ async def test_tus_delete_releases_cas_published_before_tombstone_expiry(
     db_session: AsyncSession,
     fake_redis_setup: Any,
 ) -> None:
-    from app.core.security.cas import hmac_cas_key
-
     upload_id = str(uuid.uuid4())
     tus_id = str(uuid.uuid4())
     user = await _create_user_and_upload(
@@ -626,10 +614,6 @@ async def test_tus_delete_releases_cas_published_before_tombstone_expiry(
     row.status = "clean"
     await db_session.commit()
 
-    await fake_redis_setup.set(
-        hmac_cas_key(content_sha256),
-        json.dumps({"ref_count": 1, "final_key": row.final_key, "size": 128}),
-    )
     await fake_redis_setup.hset(
         f"tus:state:{tus_id}",
         mapping={
@@ -661,7 +645,6 @@ async def test_tus_delete_releases_cas_published_before_tombstone_expiry(
     await db_session.refresh(row)
     assert row.status == "cancelled"
     assert row.cas_ref_count == 0
-    assert await fake_redis_setup.get(hmac_cas_key(content_sha256)) is None
 
 
 @pytest.mark.asyncio
@@ -670,8 +653,6 @@ async def test_presigned_abort_releases_cas_published_before_tombstone_expiry(
     db_session: AsyncSession,
     fake_redis_setup: Any,
 ) -> None:
-    from app.core.security.cas import hmac_cas_key
-
     upload_id = str(uuid.uuid4())
     user = await _create_user_and_upload(
         db_session,
@@ -690,10 +671,6 @@ async def test_presigned_abort_releases_cas_published_before_tombstone_expiry(
     row.status = "clean"
     await db_session.commit()
 
-    await fake_redis_setup.set(
-        hmac_cas_key(content_sha256),
-        json.dumps({"ref_count": 1, "final_key": row.final_key, "size": 128}),
-    )
     await fake_redis_setup.set(
         f"upload:intent:{upload_id}",
         json.dumps(
@@ -731,7 +708,6 @@ async def test_presigned_abort_releases_cas_published_before_tombstone_expiry(
     await db_session.refresh(row)
     assert row.status == "cancelled"
     assert row.cas_ref_count == 0
-    assert await fake_redis_setup.get(hmac_cas_key(content_sha256)) is None
 
 
 @pytest.mark.asyncio
@@ -837,7 +813,7 @@ async def test_post_scan_database_cancellation_without_marker_blocks_republicati
             new_callable=AsyncMock,
         ),
         patch(
-            "app.workers.process_upload_post_scan._post_scan_lifecycle_guard",
+            "app.workers.process_upload_post_scan.upload_lifecycle_guard",
             new=cancel_before_publish,
         ),
         patch(
@@ -853,7 +829,7 @@ async def test_post_scan_database_cancellation_without_marker_blocks_republicati
             new=webhook,
         ),
         patch(
-            "app.workers.process_upload_post_scan._trigger_pending_auto_merges",
+            "app.workers.process_upload_post_scan.trigger_pending_auto_merges",
             new=auto_merge,
         ),
         patch(
@@ -895,8 +871,7 @@ async def test_post_scan_holds_lifecycle_lock_through_clean_event_and_followups(
     from types import SimpleNamespace
 
     import app.core.database.database as database
-    from app.core.security.cas import hmac_cas_key
-    from app.routers.upload.cancellation import (
+    from app.services.upload import (
         cancel_upload_lifecycle,
         upload_lifecycle_lock_name,
     )
@@ -924,10 +899,6 @@ async def test_post_scan_holds_lifecycle_lock_through_clean_event_and_followups(
     row.processing_status = "pending"
     await db_session.commit()
 
-    await fake_redis_setup.set(
-        hmac_cas_key(content_sha256),
-        json.dumps({"ref_count": 1, "final_key": row.final_key, "size": 128}),
-    )
     status_key = f"upload:status:{quarantine_key}"
     await fake_redis_setup.set(
         status_key,
@@ -989,7 +960,7 @@ async def test_post_scan_holds_lifecycle_lock_through_clean_event_and_followups(
 
     with (
         patch(
-            "app.workers.process_upload_post_scan.redis_lock",
+            "app.workers.upload.lifecycle_lock.redis_lock",
             new=shared_lock,
         ),
         patch(
@@ -1013,7 +984,7 @@ async def test_post_scan_holds_lifecycle_lock_through_clean_event_and_followups(
             new=webhook,
         ),
         patch(
-            "app.workers.process_upload_post_scan._trigger_pending_auto_merges",
+            "app.workers.process_upload_post_scan.trigger_pending_auto_merges",
             new=auto_merge,
         ),
         patch(
@@ -1157,7 +1128,7 @@ async def test_cancellation_rejects_upload_claimed_by_open_pr(
     from app.core.common.exceptions import ConflictError
     from app.models.pull_request import PRFileClaim, PRStatus, PullRequest
     from app.models.security import VirusScanResult
-    from app.routers.upload.cancellation import cancel_upload_lifecycle
+    from app.services.upload import cancel_upload_lifecycle
 
     upload_id = str(uuid.uuid4())
     user = await _create_user_and_upload(
@@ -1353,174 +1324,6 @@ async def test_status_overrides_stale_clean_after_cancellation(
     assert status.result is None
 
 
-def test_thumbnail_keys_are_upload_specific() -> None:
-    from app.workers import retroactive_quarantine
-
-    assert retroactive_quarantine._thumbnail_owned_by_upload(
-        "thumbnails/cas-id/upload-123.webp", "upload-123"
-    )
-    assert not retroactive_quarantine._thumbnail_owned_by_upload(
-        "thumbnails/cas-id.webp", "upload-123"
-    )
-
-
-@pytest.mark.asyncio
-async def test_retroactive_quarantine_serializes_after_post_scan_clean_event(
-    db_session: AsyncSession,
-    fake_redis_setup: Any,
-) -> None:
-    from types import SimpleNamespace
-
-    import app.core.database.database as database
-    from app.workers.process_upload_post_scan import process_upload_post_scan
-    from app.workers.retroactive_quarantine import retroactive_quarantine
-    from app.workers.upload.cache_repo import UploadCacheRepository
-
-    upload_id = str(uuid.uuid4())
-    user = await _create_user_and_upload(
-        db_session,
-        upload_id=upload_id,
-        quarantine_key=f"quarantine/pending/{upload_id}/document.pdf",
-        size=128,
-    )
-    quarantine_key = f"quarantine/{user.id}/{upload_id}/document.pdf"
-    row = await db_session.scalar(select(Upload).where(Upload.upload_id == upload_id))
-    assert row is not None
-    row.quarantine_key = quarantine_key
-    row.final_key = "cas/retroactive-race"
-    row.sha256 = "3" * 64
-    row.content_sha256 = "4" * 64
-    row.cas_ref_count = 1
-    row.status = "clean"
-    row.processing_status = "pending"
-    await db_session.commit()
-
-    initial_clean = json.dumps(
-        {
-            "upload_id": upload_id,
-            "file_key": quarantine_key,
-            "status": "clean",
-            "detail": "File ready",
-            "result": {
-                "file_key": row.final_key,
-                "size": 128,
-                "original_size": 128,
-                "mime_type": "application/pdf",
-                "file_name": "document.pdf",
-            },
-        }
-    )
-    await fake_redis_setup.set(f"upload:status:{quarantine_key}", initial_clean)
-
-    pf = MagicMock()
-    pf.path = Path("/tmp/retroactive-race.pdf")
-    pf.cleanup = MagicMock()
-    download_result = SimpleNamespace(pf=pf, actual_mime="application/pdf")
-
-    _locks, shared_lock = _serialized_lock()
-    clean_emit_entered = asyncio.Event()
-    release_clean_emit = asyncio.Event()
-    original_emit = UploadCacheRepository.emit_event
-
-    async def blocked_clean_emit(
-        cache: UploadCacheRepository,
-        status_key: str,
-        user_id: str,
-        payload_json: str,
-    ) -> None:
-        if json.loads(payload_json).get("status") == "clean":
-            clean_emit_entered.set()
-            await release_clean_emit.wait()
-        await original_emit(cache, status_key, user_id, payload_json)
-
-    with (
-        patch("app.workers.process_upload_post_scan.redis_lock", new=shared_lock),
-        patch("app.workers.retroactive_quarantine.redis_lock", new=shared_lock),
-        patch(
-            "app.workers.process_upload_post_scan.run_download_and_validate",
-            new=AsyncMock(return_value=download_result),
-        ),
-        patch(
-            "app.workers.process_upload_post_scan.run_thumbnail_stage",
-            new=AsyncMock(return_value=None),
-        ),
-        patch(
-            "app.workers.process_upload_post_scan.UploadCacheRepository.emit_event",
-            new=blocked_clean_emit,
-        ),
-        patch(
-            "app.workers.upload.repository.UploadWorkerRepository.get_auth_config",
-            new=AsyncMock(return_value={}),
-        ),
-        patch(
-            "app.workers.upload.repository.UploadWorkerRepository.maybe_dispatch_webhook",
-            new_callable=AsyncMock,
-        ),
-        patch(
-            "app.workers.process_upload_post_scan._trigger_pending_auto_merges",
-            new_callable=AsyncMock,
-        ),
-        patch(
-            "app.workers.process_upload_post_scan.delete_object",
-            new_callable=AsyncMock,
-        ),
-        patch(
-            "app.workers.retroactive_quarantine.dispatch_post_commit_actions",
-            new_callable=AsyncMock,
-        ),
-        patch("app.workers.retroactive_quarantine.settings") as quarantine_settings,
-    ):
-        quarantine_settings.bazaar_retroactive_check_materials = False
-        post_scan_task = asyncio.create_task(
-            process_upload_post_scan(
-                {
-                    "redis": fake_redis_setup,
-                    "db_sessionmaker": database.async_session_factory,
-                    "job_try": 1,
-                },
-                upload_id=upload_id,
-                user_id=str(user.id),
-                quarantine_key=quarantine_key,
-                original_filename="document.pdf",
-                mime_type="application/pdf",
-                original_sha256="3" * 64,
-                cas_key="upload:cas:retroactive-race",
-                cas_s3_key=row.final_key,
-                initial_size=128,
-            )
-        )
-        await asyncio.wait_for(clean_emit_entered.wait(), timeout=2)
-
-        quarantine_task = asyncio.create_task(
-            retroactive_quarantine(
-                WorkerContext(
-                    redis=fake_redis_setup,
-                    db_sessionmaker=database.async_session_factory,
-                ),
-                upload_id=upload_id,
-                sha256="3" * 64,
-                cas_s3_key=row.final_key,
-                user_id=str(user.id),
-                threat="Race.Test.Malware",
-            )
-        )
-        await asyncio.sleep(0)
-        assert not quarantine_task.done()
-
-        release_clean_emit.set()
-        await asyncio.gather(post_scan_task, quarantine_task)
-
-    db_session.expire_all()
-    await db_session.refresh(row)
-    assert row.status == "malicious"
-    assert row.cas_ref_count == 0
-
-    cached = await fake_redis_setup.get(f"upload:status:{quarantine_key}")
-    assert cached is not None
-    cached_payload = json.loads(cached)
-    assert cached_payload["status"] == "malicious"
-
-
 @pytest.mark.asyncio
 async def test_auto_merge_revalidates_after_malware_transition(
     db_session: AsyncSession,
@@ -1529,7 +1332,7 @@ async def test_auto_merge_revalidates_after_malware_transition(
     import app.core.database.database as database
     from app.models.pull_request import PRFileClaim, PRStatus, PullRequest
     from app.models.security import VirusScanResult
-    from app.workers.process_upload_post_scan import _trigger_pending_auto_merges
+    from app.workers.upload.auto_merge import trigger_pending_auto_merges
 
     upload_id = str(uuid.uuid4())
     user = await _create_user_and_upload(
@@ -1591,16 +1394,16 @@ async def test_auto_merge_revalidates_after_malware_transition(
     cleanup = AsyncMock()
     with (
         patch(
-            "app.workers.process_upload_post_scan._post_scan_lifecycle_guard",
+            "app.workers.upload.auto_merge.upload_lifecycle_guard",
             new=malware_wins_before_validation,
         ),
-        patch("app.workers.process_upload_post_scan.apply_pr", new=apply_pr),
+        patch("app.workers.upload.auto_merge.apply_pr", new=apply_pr),
         patch(
-            "app.workers.process_upload_post_scan._cleanup_pr_resources",
+            "app.workers.upload.auto_merge._cleanup_pr_resources",
             new=cleanup,
         ),
     ):
-        await _trigger_pending_auto_merges(
+        await trigger_pending_auto_merges(
             WorkerContext(
                 redis=fake_redis_setup,
                 db_sessionmaker=database.async_session_factory,
@@ -1628,11 +1431,11 @@ async def test_auto_merge_holds_lifecycle_lock_through_apply_and_claim_transfer(
     from app.core.common.exceptions import ConflictError
     from app.models.pull_request import PRFileClaim, PRStatus, PullRequest
     from app.models.security import VirusScanResult
-    from app.routers.upload.cancellation import (
+    from app.services.upload import (
         cancel_upload_lifecycle,
         upload_lifecycle_lock_name,
     )
-    from app.workers.process_upload_post_scan import _trigger_pending_auto_merges
+    from app.workers.upload.auto_merge import trigger_pending_auto_merges
 
     upload_id = str(uuid.uuid4())
     user = await _create_user_and_upload(
@@ -1700,23 +1503,23 @@ async def test_auto_merge_holds_lifecycle_lock_through_apply_and_claim_transfer(
                 )
 
     with (
-        patch("app.workers.process_upload_post_scan.redis_lock", new=shared_lock),
-        patch("app.workers.process_upload_post_scan.apply_pr", new=blocked_apply),
+        patch("app.workers.upload.lifecycle_lock.redis_lock", new=shared_lock),
+        patch("app.workers.upload.auto_merge.apply_pr", new=blocked_apply),
         patch(
-            "app.workers.process_upload_post_scan.persist_post_commit_jobs",
+            "app.workers.upload.auto_merge.persist_post_commit_jobs",
             new_callable=AsyncMock,
         ),
         patch(
-            "app.workers.process_upload_post_scan.dispatch_post_commit_actions",
+            "app.workers.upload.auto_merge.dispatch_post_commit_actions",
             new_callable=AsyncMock,
         ),
         patch(
-            "app.workers.process_upload_post_scan.notify_user",
+            "app.workers.upload.auto_merge.notify_user",
             new_callable=AsyncMock,
         ),
     ):
         auto_merge_task = asyncio.create_task(
-            _trigger_pending_auto_merges(
+            trigger_pending_auto_merges(
                 WorkerContext(
                     redis=fake_redis_setup,
                     db_sessionmaker=database.async_session_factory,
@@ -1797,7 +1600,7 @@ async def test_cancellation_removes_upload_specific_thumbnail(
     db_session: AsyncSession,
     fake_redis_setup: Any,
 ) -> None:
-    from app.routers.upload.cancellation import cancel_upload_lifecycle
+    from app.services.upload import cancel_upload_lifecycle
 
     upload_id = str(uuid.uuid4())
     user = await _create_user_and_upload(
@@ -1838,78 +1641,14 @@ async def test_cancellation_removes_upload_specific_thumbnail(
 
 
 @pytest.mark.asyncio
-async def test_retroactive_quarantine_retry_repairs_malicious_cache(
-    db_session: AsyncSession,
-    fake_redis_setup: Any,
-) -> None:
-    """A retry after the DB commit must still replace stale CLEAN Redis state."""
-    import app.core.database.database as database
-    from app.workers.retroactive_quarantine import retroactive_quarantine
-
-    upload_id = str(uuid.uuid4())
-    user = await _create_user_and_upload(
-        db_session,
-        upload_id=upload_id,
-        quarantine_key=f"quarantine/pending/{upload_id}/document.pdf",
-        size=128,
-    )
-    quarantine_key = f"quarantine/{user.id}/{upload_id}/document.pdf"
-    row = await db_session.scalar(select(Upload).where(Upload.upload_id == upload_id))
-    assert row is not None
-    row.quarantine_key = quarantine_key
-    row.final_key = "cas/already-malicious"
-    row.status = "malicious"
-    row.error_detail = "MalwareBazaar retroactive hit: Retry.Test"
-    row.cas_ref_count = 0
-    await db_session.commit()
-
-    stale_clean = json.dumps(
-        {
-            "upload_id": upload_id,
-            "file_key": quarantine_key,
-            "status": "clean",
-            "detail": "File ready",
-            "result": {"file_key": row.final_key},
-        }
-    )
-    await fake_redis_setup.set(f"upload:status:{quarantine_key}", stale_clean)
-
-    @asynccontextmanager
-    async def no_op_lock(*_args: Any, **_kwargs: Any) -> AsyncIterator[None]:
-        yield
-
-    with (
-        patch("app.workers.retroactive_quarantine.redis_lock", new=no_op_lock),
-        patch("app.workers.retroactive_quarantine.settings") as quarantine_settings,
-    ):
-        quarantine_settings.bazaar_retroactive_check_materials = False
-        await retroactive_quarantine(
-            WorkerContext(
-                redis=fake_redis_setup,
-                db_sessionmaker=database.async_session_factory,
-            ),
-            upload_id=upload_id,
-            sha256="7" * 64,
-            cas_s3_key=row.final_key,
-            user_id=str(user.id),
-            threat="Retry.Test",
-        )
-
-    cached = await fake_redis_setup.get(f"upload:status:{quarantine_key}")
-    assert cached is not None
-    assert json.loads(cached)["status"] == "malicious"
-
-
-@pytest.mark.asyncio
 async def test_cancellation_winning_lifecycle_lock_suppresses_deferred_webhook(
     db_session: AsyncSession,
     fake_redis_setup: Any,
 ) -> None:
     """A queued webhook must revalidate only after cancellation releases the lock."""
     import app.core.database.database as database
-    from app.core.security.cas import hmac_cas_key
     from app.core.security.url_validation import ResolvedHttpsUrl
-    from app.routers.upload.cancellation import (
+    from app.services.upload import (
         cancel_upload_lifecycle,
         upload_lifecycle_lock_name,
     )
@@ -1934,10 +1673,6 @@ async def test_cancellation_winning_lifecycle_lock_suppresses_deferred_webhook(
     row.status = "clean"
     row.webhook_url = "https://example.com/hook"
     await db_session.commit()
-    await fake_redis_setup.set(
-        hmac_cas_key(content_sha256),
-        json.dumps({"ref_count": 1, "final_key": row.final_key, "size": 128}),
-    )
 
     _locks, shared_lock = _serialized_lock()
     delete_entered = asyncio.Event()
@@ -1970,7 +1705,7 @@ async def test_cancellation_winning_lifecycle_lock_suppresses_deferred_webhook(
         ("93.184.216.34",),
     )
     with (
-        patch("app.workers.webhook_dispatch.redis_lock", new=shared_lock),
+        patch("app.workers.upload.lifecycle_lock.redis_lock", new=shared_lock),
         patch(
             "app.workers.webhook_dispatch.resolve_safe_url_async",
             new=AsyncMock(return_value=target),
@@ -2051,13 +1786,13 @@ async def test_thumbnail_resolution_uses_contribution_owner_upload(
 
 @pytest.mark.asyncio
 async def test_auto_merge_infrastructure_failure_is_retryable() -> None:
-    from app.workers.process_upload_post_scan import _trigger_pending_auto_merges
+    from app.workers.upload.auto_merge import trigger_pending_auto_merges
 
     def unavailable_session_factory() -> Any:
         raise OSError("database unavailable")
 
     with pytest.raises(OSError, match="database unavailable"):
-        await _trigger_pending_auto_merges(
+        await trigger_pending_auto_merges(
             WorkerContext(
                 redis=AsyncMock(),
                 db_sessionmaker=unavailable_session_factory,
@@ -2073,6 +1808,10 @@ async def test_post_scan_start_database_failure_raises_for_arq_retry() -> None:
     download = AsyncMock()
     with (
         patch(
+            "app.workers.upload.repository.UploadWorkerRepository.get_processing_status",
+            new=AsyncMock(return_value="pending"),
+        ),
+        patch(
             "app.workers.upload.repository.UploadWorkerRepository.update_processing_status",
             new=AsyncMock(side_effect=OSError("database unavailable")),
         ),
@@ -2081,7 +1820,7 @@ async def test_post_scan_start_database_failure_raises_for_arq_retry() -> None:
             new=download,
         ),
     ):
-        with pytest.raises(OSError, match="database unavailable"):
+        with pytest.raises(Retry):
             await process_upload_post_scan(
                 {
                     "redis": AsyncMock(),

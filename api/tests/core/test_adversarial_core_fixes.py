@@ -43,12 +43,3 @@ def test_valid_appended_zip_is_still_rejected(tmp_path: Path) -> None:
 
     with pytest.raises(ValueError, match="valid ZIP End-of-Central-Directory"):
         check_polyglot(path, "image/jpeg")
-
-
-def test_cas_duplicate_marker_without_record_fails_closed() -> None:
-    script = Path("app/core/security/lua/cas_incr.lua").read_text(encoding="utf-8")
-    duplicate_branch = script.split("if operation_state then", 1)[1]
-    duplicate_branch = duplicate_branch.split("end\nif not raw then", 1)[0]
-
-    assert "if not raw then return -1 end" in duplicate_branch
-    assert "if not raw then return 0 end" not in duplicate_branch

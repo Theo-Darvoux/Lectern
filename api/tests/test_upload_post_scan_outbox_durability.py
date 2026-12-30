@@ -45,6 +45,7 @@ async def test_clean_publication_persists_post_scan_intent_atomically(
     }
 
     assert await repo.publish_clean_upload(
+        db_session,
         upload_id,
         sha256="a" * 64,
         content_sha256="c" * 64,
@@ -65,6 +66,7 @@ async def test_clean_publication_persists_post_scan_intent_atomically(
     # Retrying after an ambiguous outcome reuses the deterministic row instead of
     # creating a second continuation.
     assert await repo.publish_clean_upload(
+        db_session,
         upload_id,
         sha256="a" * 64,
         content_sha256="c" * 64,

@@ -2,9 +2,13 @@
 
 import json
 import uuid
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from arq import Retry
 
 from app.core.observability.metrics import (
     mime_category,
@@ -112,14 +116,24 @@ def _make_upload(webhook_url: str | None = "https://example.com/hook") -> Upload
     )
 
 
-def _make_ctx(upload: Upload) -> dict:
+def _make_ctx(upload: Upload | None) -> dict:
     session = AsyncMock()
     session.scalar = AsyncMock(return_value=upload)
     session.__aenter__ = AsyncMock(return_value=session)
     session.__aexit__ = AsyncMock(return_value=None)
 
     session_factory = MagicMock(return_value=session)
-    return {"db_sessionmaker": session_factory}
+    return {"db_sessionmaker": session_factory, "redis": AsyncMock()}
+
+
+@asynccontextmanager
+async def _no_lock(*_args: Any, **_kwargs: Any) -> AsyncIterator[None]:
+    yield
+
+
+@pytest.fixture(autouse=True)
+def _no_lifecycle_lock(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("app.workers.upload.lifecycle_lock.redis_lock", _no_lock)
 
 
 @pytest.fixture(autouse=True)
@@ -235,48 +249,34 @@ async def test_webhook_skipped_when_no_url() -> None:
 
 
 @pytest.mark.asyncio
-async def test_webhook_skipped_when_no_session_factory() -> None:
-    from app.workers.webhook_dispatch import dispatch_webhook
-
-    with patch(
-        "app.workers.webhook_dispatch.post_pinned_https", new_callable=AsyncMock
-    ) as mock_post:
-        await dispatch_webhook({}, upload_id="some-id")
-
-    mock_post.assert_not_called()
-
-
-@pytest.mark.asyncio
-async def test_webhook_retries_on_5xx() -> None:
+@pytest.mark.parametrize(("job_try", "delay"), [(1, 30), (2, 120)])
+async def test_webhook_retries_on_5xx(job_try: int, delay: int) -> None:
     from app.workers.webhook_dispatch import dispatch_webhook
 
     upload = _make_upload()
-    ctx = _make_ctx(upload)
+    ctx = {**_make_ctx(upload), "job_try": job_try}
 
-    async def fake_post(url, *, content, headers, **kwargs):
-        # Transient error on first attempt
-        r = MagicMock()
-        r.is_success = False
-        r.status_code = 503
-        return r
+    with (
+        patch(
+            "app.workers.webhook_dispatch.post_pinned_https",
+            AsyncMock(return_value=MagicMock(is_success=False, status_code=503)),
+        ),
+        pytest.raises(Retry) as raised,
+    ):
+        await dispatch_webhook(ctx, upload_id=upload.upload_id)
 
-    enqueue_called = []
+    assert raised.value.defer_score == delay * 1000
 
-    async def fake_enqueue(job_name, **kwargs):
-        enqueue_called.append((job_name, kwargs))
 
-    mock_arq = MagicMock()
-    mock_arq.enqueue_job = fake_enqueue
-    ctx["arq"] = mock_arq
+@pytest.mark.asyncio
+async def test_webhook_retries_after_a_database_failure() -> None:
+    from app.workers.webhook_dispatch import dispatch_webhook
 
-    with patch("app.workers.webhook_dispatch.post_pinned_https", side_effect=fake_post):
-        await dispatch_webhook(ctx, upload_id=upload.upload_id, attempt=1)
+    ctx = {**_make_ctx(None), "job_try": 1}
+    ctx["db_sessionmaker"] = MagicMock(side_effect=ConnectionError("database down"))
 
-    # On transient error, should enqueue retry
-    assert len(enqueue_called) == 1
-    assert enqueue_called[0][0] == "dispatch_webhook"
-    assert enqueue_called[0][1]["upload_id"] == upload.upload_id
-    assert enqueue_called[0][1]["attempt"] == 2
+    with pytest.raises(Retry):
+        await dispatch_webhook(ctx, upload_id="upload")
 
 
 @pytest.mark.asyncio
@@ -304,21 +304,29 @@ async def test_webhook_no_retry_on_4xx() -> None:
 
 
 @pytest.mark.asyncio
-async def test_webhook_no_raise_on_network_error() -> None:
+async def test_webhook_last_attempt_is_dead_lettered() -> None:
+    from app.core.security.url_validation import PinnedRequestError
     from app.workers.webhook_dispatch import dispatch_webhook
 
     upload = _make_upload()
-    ctx = _make_ctx(upload)
+    ctx = {**_make_ctx(upload), "job_try": 3}
 
-    from app.core.security.url_validation import PinnedRequestError
-
-    with patch(
-        "app.workers.webhook_dispatch.post_pinned_https",
-        side_effect=PinnedRequestError("refused"),
+    with (
+        patch(
+            "app.workers.webhook_dispatch.post_pinned_https",
+            side_effect=PinnedRequestError("refused"),
+        ),
+        patch(
+            "app.workers.webhook_dispatch.UploadWorkerRepository.insert_dead_letter",
+            new_callable=AsyncMock,
+        ) as insert,
     ):
-        with patch("asyncio.sleep", new_callable=AsyncMock):
-            # Must not raise even after all retries exhausted
-            await dispatch_webhook(ctx, upload_id=upload.upload_id)
+        # Jobs queued by an older version still pass ``attempt``.
+        await dispatch_webhook(ctx, upload_id=upload.upload_id, attempt=2)
+
+    assert insert.await_args is not None
+    assert insert.await_args.kwargs["payload"] == {"upload_id": upload.upload_id}
+    assert insert.await_args.kwargs["attempts"] == 3
 
 
 @pytest.mark.asyncio
@@ -338,11 +346,14 @@ async def test_webhook_credentials_never_reach_logs(caplog: pytest.LogCaptureFix
     ):
         await dispatch_webhook(ctx, upload_id=upload.upload_id)
 
-    with patch(
-        "app.workers.webhook_dispatch.post_pinned_https",
-        side_effect=PinnedRequestError(
-            f"request failed for https://example.com/hook?key={transport_secret}"
+    with (
+        patch(
+            "app.workers.webhook_dispatch.post_pinned_https",
+            side_effect=PinnedRequestError(
+                f"request failed for https://example.com/hook?key={transport_secret}"
+            ),
         ),
+        pytest.raises(Retry),
     ):
         await dispatch_webhook(ctx, upload_id=upload.upload_id)
 
