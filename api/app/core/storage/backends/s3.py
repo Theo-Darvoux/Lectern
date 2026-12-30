@@ -21,12 +21,11 @@ from aiobotocore.config import AioConfig
 from app.config import settings
 from app.core.common.constants import MAGIC_HEADER_SIZE
 from app.core.security.async_utils import shielded_await, shielded_to_thread
+from app.core.storage.contracts.object_storage import BackendQuirks
+from app.core.storage.delivery import get_delivery
 
 if TYPE_CHECKING:
     from types_aiobotocore_s3.client import S3Client
-
-from .base import BackendQuirks
-from .delivery import get_delivery
 
 logger = logging.getLogger(__name__)
 
@@ -38,9 +37,11 @@ _PRESIGN_CACHE_PREFIX = "presign:"
 
 _READ_FULL_OBJECT_MAX_BYTES = 50 * 1024 * 1024  # 50 MB safety
 
+_MISSING_OBJECT_CODES = ("404", "NoSuchKey", "NotFound")
+
 
 def dynamic_part_size(file_size: int) -> int:
-    """Return optimal S3 multipart part size for the given file size (4.8).
+    """Return optimal S3 multipart part size for the given file size.
 
     Keeps part count manageable for large files without over-splitting small ones.
     """
@@ -104,6 +105,45 @@ async def _finish_response_body(
         )
 
 
+async def _save_response_body(
+    body: Any,
+    file_key: str,
+    dest_path: str | Path,
+    *,
+    max_bytes: int | None,
+    hasher: Any | None = None,
+) -> int:
+    """Write an S3 body to ``dest_path``, close it, and return the number of bytes written.
+
+    A chunk that would exceed ``max_bytes`` is rejected before it is written.
+    """
+    try:
+        written = 0
+        with open(dest_path, "wb") as f:
+            while True:
+                chunk = await body.read(64 * 1024)
+                if not chunk:
+                    break
+                written += len(chunk)
+                if max_bytes is not None and written > max_bytes:
+                    raise ValueError(f"Object {file_key!r} exceeds download size limit")
+
+                if hasher is None:
+                    await shielded_to_thread(f.write, chunk, description="S3 download file write")
+                else:
+
+                    def _write_and_hash(c: bytes = chunk) -> None:
+                        f.write(c)
+                        hasher.update(c)
+
+                    await shielded_to_thread(
+                        _write_and_hash, description="S3 download write and hash"
+                    )
+        return written
+    finally:
+        await _finish_response_body(body, primary_error=sys.exception())
+
+
 class S3Backend:
     """aioboto3-backed object storage."""
 
@@ -140,14 +180,17 @@ class S3Backend:
 
     async def init_s3_client(self) -> None:
         cfg = self._cfg()
-        self._s3 = await self._session.client(
+        self._s3 = await self._new_client(cfg).__aenter__()
+
+    def _new_client(self, cfg: dict[str, Any]) -> Any:
+        return self._session.client(
             "s3",
             endpoint_url=f"{'https' if cfg['use_ssl'] else 'http'}://{cfg['endpoint']}",
             aws_access_key_id=cfg["access_key"],
             aws_secret_access_key=cfg["secret_key"],
             region_name=cfg["region"],
             config=self._s3_config,
-        ).__aenter__()
+        )
 
     async def close_s3_client(self) -> None:
         if self._s3:
@@ -173,37 +216,17 @@ class S3Backend:
             yield self._s3
             return
 
-        async with self._session.client(
-            "s3",
-            endpoint_url=f"{'https' if cfg['use_ssl'] else 'http'}://{cfg['endpoint']}",
-            aws_access_key_id=cfg["access_key"],
-            aws_secret_access_key=cfg["secret_key"],
-            region_name=cfg["region"],
-            config=self._s3_config,
-        ) as client:
+        async with self._new_client(cfg) as client:
             yield client
 
-    def _rewrite_host(
-        self, url: str, is_put: bool = False, cfg: dict[str, Any] | None = None
-    ) -> str:
+    def _rewrite_host(self, url: str, cfg: dict[str, Any]) -> str:
         """Rewrite the presigned URL host to the public endpoint."""
-        if cfg is None:
-            cfg = self._cfg()
         # SigV4 signs the request host. Replacing R2's signed host with a custom
         # delivery domain produces an invalid signature.
         if self.name == "r2":
             return url
         public_endpoint = cfg["public_endpoint"]
-        bucket = cfg["bucket"]
-
         if not public_endpoint:
-            return url
-
-        if (
-            is_put
-            and "localhost" not in public_endpoint
-            and self.quirks.presign_put_unsupported_on_custom_domain
-        ):
             return url
 
         if "://" in public_endpoint:
@@ -211,14 +234,7 @@ class S3Backend:
 
         parsed = urlparse(url)
         scheme = "http" if "localhost" in public_endpoint else "https"
-
-        path = parsed.path
-        if "localhost" not in public_endpoint and self.quirks.strip_bucket_prefix_on_custom_domain:
-            bucket_prefix = f"/{bucket}/"
-            if path.startswith(bucket_prefix):
-                path = path[len(bucket_prefix) - 1 :]
-
-        return urlunparse(parsed._replace(netloc=public_endpoint, scheme=scheme, path=path))
+        return urlunparse(parsed._replace(netloc=public_endpoint, scheme=scheme))
 
     # multipart
 
@@ -439,7 +455,7 @@ class S3Backend:
                 Params=params,
                 ExpiresIn=ttl,
             )
-        return self._rewrite_host(url, cfg=cfg)
+        return self._rewrite_host(url, cfg)
 
     # single-object upload / download
 
@@ -483,22 +499,7 @@ class S3Backend:
         cfg = self._cfg()
         async with self._client(cfg) as client:
             response = await client.get_object(Bucket=cfg["bucket"], Key=file_key)
-            body: Any = response["Body"]
-            try:
-                written = 0
-                with open(dest_path, "wb") as f:
-                    while True:
-                        chunk = await body.read(64 * 1024)
-                        if not chunk:
-                            break
-                        written += len(chunk)
-                        if max_bytes is not None and written > max_bytes:
-                            raise ValueError(f"Object {file_key!r} exceeds download size limit")
-                        await shielded_to_thread(
-                            f.write, chunk, description="S3 download file write"
-                        )
-            finally:
-                await _finish_response_body(body, primary_error=sys.exception())
+            await _save_response_body(response["Body"], file_key, dest_path, max_bytes=max_bytes)
 
             if decompress and response.get("ContentEncoding") == "gzip":
                 await shielded_to_thread(
@@ -514,22 +515,7 @@ class S3Backend:
         cfg = self._cfg()
         async with self._client(cfg) as client:
             response = await client.get_object(Bucket=cfg["bucket"], Key=file_key)
-            body: Any = response["Body"]
-            try:
-                written = 0
-                with open(dest_path, "wb") as f:
-                    while True:
-                        chunk = await body.read(64 * 1024)
-                        if not chunk:
-                            break
-                        written += len(chunk)
-                        if max_bytes is not None and written > max_bytes:
-                            raise ValueError(f"Object {file_key!r} exceeds download size limit")
-                        await shielded_to_thread(
-                            f.write, chunk, description="S3 download file write"
-                        )
-            finally:
-                await _finish_response_body(body, primary_error=sys.exception())
+            await _save_response_body(response["Body"], file_key, dest_path, max_bytes=max_bytes)
 
     async def get_object_headers(self, file_key: str) -> dict[str, str | None]:
         """Return the HTTP metadata headers stored on an S3 object."""
@@ -556,27 +542,9 @@ class S3Backend:
         cfg = self._cfg()
         async with self._client(cfg) as client:
             response = await client.get_object(Bucket=cfg["bucket"], Key=file_key)
-            body: Any = response["Body"]
-            try:
-                written = 0
-                with open(dest_path, "wb") as f:
-                    while True:
-                        chunk = await body.read(64 * 1024)
-                        if not chunk:
-                            break
-                        written += len(chunk)
-                        if max_bytes is not None and written > max_bytes:
-                            raise ValueError(f"Object {file_key!r} exceeds download size limit")
-
-                        def _write_and_hash(c: bytes = chunk) -> None:
-                            f.write(c)
-                            hasher.update(c)
-
-                        await shielded_to_thread(
-                            _write_and_hash, description="S3 download write and hash"
-                        )
-            finally:
-                await _finish_response_body(body, primary_error=sys.exception())
+            written = await _save_response_body(
+                response["Body"], file_key, dest_path, max_bytes=max_bytes, hasher=hasher
+            )
         if expected_size is not None and written != expected_size:
             raise ValueError(
                 f"Object {file_key!r} size changed during download ({written} != {expected_size})"
@@ -655,7 +623,7 @@ class S3Backend:
                     await _finish_response_body(body, primary_error=sys.exception())
             except client.exceptions.ClientError as e:
                 code = e.response["Error"]["Code"]
-                if code in ("404", "NoSuchKey", "NotFound"):
+                if code in _MISSING_OBJECT_CODES:
                     return b""
                 if code in ("416", "InvalidRange", "RequestedRangeNotSatisfiable"):
                     try:
@@ -665,7 +633,7 @@ class S3Backend:
                         )
                     except client.exceptions.ClientError as head_error:
                         head_code = head_error.response["Error"]["Code"]
-                        if head_code in ("404", "NoSuchKey", "NotFound"):
+                        if head_code in _MISSING_OBJECT_CODES:
                             return b""
                         raise
                     if int(metadata.get("ContentLength") or 0) == 0:
@@ -721,7 +689,7 @@ class S3Backend:
                 Params=params,
                 ExpiresIn=ttl,
             )
-            return self._rewrite_host(url, is_put=True, cfg=cfg)
+            return self._rewrite_host(url, cfg)
 
     async def generate_presigned_get(
         self,
@@ -772,7 +740,7 @@ class S3Backend:
                 Params=params,
                 ExpiresIn=ttl,
             )
-            return self._rewrite_host(url, is_put=False, cfg=cfg)
+            return self._rewrite_host(url, cfg)
 
     @staticmethod
     def _presign_cache_key(
@@ -840,16 +808,9 @@ class S3Backend:
                 await client.head_object(Bucket=cfg["bucket"], Key=file_key)
                 return True
             except client.exceptions.ClientError as e:
-                if e.response["Error"]["Code"] in ("404", "NoSuchKey", "NotFound"):
+                if e.response["Error"]["Code"] in _MISSING_OBJECT_CODES:
                     return False
                 raise
-
-    async def cas_object_exists(self, sha256: str) -> bool:
-        """Check if a file with the given SHA-256 exists in the CAS prefix."""
-        from app.core.security.cas import hmac_cas_key
-
-        cas_id = hmac_cas_key(sha256).split(":")[-1]
-        return await self.object_exists(f"cas/{cas_id}")
 
     async def get_object_info(self, file_key: str) -> dict[str, Any]:
         cfg = self._cfg()
@@ -860,43 +821,7 @@ class S3Backend:
                 "content_type": response["ContentType"],
             }
 
-    async def update_object_content_type(self, file_key: str, content_type: str) -> None:
-        cfg = self._cfg()
-        async with self._client(cfg) as client:
-            existing = await client.head_object(Bucket=cfg["bucket"], Key=file_key)
-            preserved = {
-                target: existing[source]
-                for source, target in (
-                    ("CacheControl", "CacheControl"),
-                    ("ContentDisposition", "ContentDisposition"),
-                    ("ContentEncoding", "ContentEncoding"),
-                    ("ContentLanguage", "ContentLanguage"),
-                    ("Expires", "Expires"),
-                    ("WebsiteRedirectLocation", "WebsiteRedirectLocation"),
-                    ("Metadata", "Metadata"),
-                )
-                if existing.get(source) is not None
-            }
-            await client.copy_object(
-                Bucket=cfg["bucket"],
-                CopySource={"Bucket": cfg["bucket"], "Key": file_key},
-                Key=file_key,
-                MetadataDirective="REPLACE",
-                ContentType=content_type,
-                **preserved,
-            )
-
-    # copy / move / delete
-
-    async def move_object(self, source_key: str, dest_key: str) -> None:
-        cfg = self._cfg()
-        async with self._client(cfg) as client:
-            await client.copy_object(
-                Bucket=cfg["bucket"],
-                CopySource={"Bucket": cfg["bucket"], "Key": source_key},
-                Key=dest_key,
-            )
-        await self.delete_object(source_key)
+    # copy / delete
 
     async def copy_object(self, source_key: str, dest_key: str) -> None:
         cfg = self._cfg()
@@ -939,28 +864,3 @@ class S3Backend:
                 contents: list[dict[str, Any]] = page.get("Contents", [])
                 for obj in contents:
                     yield obj
-
-    # public URL
-
-    async def get_public_url(self, file_key: str) -> str:
-        """Return the permanent public URL for an object readable without auth."""
-        worker_url = get_delivery().public_url(file_key)
-        if worker_url is not None:
-            return worker_url
-
-        cfg = self._cfg()
-        public_endpoint = cfg["public_endpoint"]
-        bucket = cfg["bucket"]
-        endpoint = cfg["endpoint"]
-        use_ssl = cfg["use_ssl"]
-
-        if public_endpoint:
-            if "://" in public_endpoint:
-                public_endpoint = urlparse(public_endpoint).netloc
-            scheme = "http" if "localhost" in public_endpoint else "https"
-            if "localhost" in public_endpoint:
-                return f"{scheme}://{public_endpoint}/{bucket}/{quote(file_key, safe='/')}"
-            return f"{scheme}://{public_endpoint}/{quote(file_key, safe='/')}"
-
-        scheme = "https" if use_ssl else "http"
-        return f"{scheme}://{endpoint}/{bucket}/{quote(file_key, safe='/')}"

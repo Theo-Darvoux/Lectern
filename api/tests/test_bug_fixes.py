@@ -114,7 +114,7 @@ async def test_webhook_dlq_uses_worker_context() -> None:
     }
 
     with (
-        patch("app.workers.webhook_dispatch.redis_lock", lambda *_a, **_kw: nullcontext()),
+        patch("app.workers.upload.lifecycle_lock.redis_lock", lambda *_a, **_kw: nullcontext()),
         patch(
             "app.workers.webhook_dispatch.resolve_safe_url_async",
             new_callable=AsyncMock,

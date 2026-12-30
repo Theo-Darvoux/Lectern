@@ -16,7 +16,7 @@ from app.config import settings
 from app.core.common.exceptions import BadRequestError
 from app.core.common.upload_errors import UploadErrorCode
 from app.core.storage import capacity, facade
-from app.core.storage.s3 import S3Backend
+from app.core.storage.backends.s3 import S3Backend
 from app.models.cas_staging_claim import CasStagingClaim
 from app.models.material import Material, MaterialVersion
 from app.models.upload import Upload
@@ -109,6 +109,27 @@ async def test_concurrent_reservations_respect_the_limit(fake_redis_setup, monke
         isinstance(error, BadRequestError) and error.code == UploadErrorCode.STORAGE_FULL
         for error in rejected
     )
+
+
+async def test_usage_is_summed_again_only_after_the_cache_expires(
+    fake_redis_setup, monkeypatch
+) -> None:
+    monkeypatch.setattr(settings, "max_storage_gb", 100 / 1024**3)
+    usage = AsyncMock(return_value=60)
+    monkeypatch.setattr(capacity, "get_storage_usage", usage)
+    clock = [1000.0]
+    monkeypatch.setattr(capacity.time, "monotonic", lambda: clock[0])
+
+    await capacity.reserve_storage_limit(10, "first", fake_redis_setup, AsyncMock())
+    usage.return_value = 95
+    clock[0] += capacity._USAGE_CACHE_SECONDS - 0.1
+    await capacity.reserve_storage_limit(10, "second", fake_redis_setup, AsyncMock())
+    assert usage.await_count == 1
+
+    clock[0] += 0.2
+    with pytest.raises(BadRequestError):
+        await capacity.reserve_storage_limit(10, "third", fake_redis_setup, AsyncMock())
+    assert usage.await_count == 2
 
 
 async def test_no_limit_means_no_reservation(monkeypatch) -> None:

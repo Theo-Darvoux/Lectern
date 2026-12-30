@@ -9,84 +9,26 @@ from typing import IO, TYPE_CHECKING, Any
 
 from app.config import settings
 from app.core.common.constants import MAGIC_HEADER_SIZE
+from app.core.storage.backends.vendors import BACKENDS
+from app.core.storage.contracts.object_storage import ObjectStorage
 
 if TYPE_CHECKING:
     from types_aiobotocore_s3.client import S3Client
 
-from .backends import GarageBackend, R2Backend, RustFSBackend, SeaweedFSBackend
-from .base import BackendQuirks, ObjectStorage
-from .delivery import Delivery, DirectDelivery, WorkerDelivery, get_delivery
-from .s3 import (
-    MULTIPART_THRESHOLD,
-    S3Backend,
-    dynamic_part_size,
-)
-
-__all__ = [
-    "MULTIPART_THRESHOLD",
-    "BackendQuirks",
-    "Delivery",
-    "DirectDelivery",
-    "ObjectStorage",
-    "S3Backend",
-    "WorkerDelivery",
-    "abort_multipart_upload",
-    "bust_presign_cache",
-    "cas_object_exists",
-    "close_s3_client",
-    "complete_multipart_upload",
-    "copy_object",
-    "create_multipart_upload",
-    "delete_object",
-    "download_file",
-    "download_file_raw",
-    "download_file_with_hash",
-    "dynamic_part_size",
-    "generate_presigned_get",
-    "generate_presigned_get_cached",
-    "generate_presigned_put",
-    "generate_presigned_upload_part",
-    "get_delivery",
-    "get_object_headers",
-    "get_object_info",
-    "get_public_url",
-    "get_s3_client",
-    "get_storage",
-    "init_s3_client",
-    "list_multipart_uploads",
-    "list_objects",
-    "move_object",
-    "object_exists",
-    "read_full_object",
-    "read_object_bytes",
-    "stream_object",
-    "update_object_content_type",
-    "upload_file",
-    "upload_file_multipart",
-    "upload_part",
-]
-
-_BACKENDS: dict[str, type[S3Backend]] = {
-    "r2": R2Backend,
-    "seaweedfs": SeaweedFSBackend,
-    "garage": GarageBackend,
-    "rustfs": RustFSBackend,
-}
-
-_storage: S3Backend | None = None
+_storage: ObjectStorage | None = None
 
 
-def get_storage() -> S3Backend:
+def get_storage() -> ObjectStorage:
     """Return the process-wide storage backend selected by ``settings.storage_backend``."""
     global _storage
     if _storage is None:
         key = settings.storage_backend.lower()
         try:
-            cls = _BACKENDS[key]
+            cls = BACKENDS[key]
         except KeyError:
             raise ValueError(
                 f"Unknown storage_backend {settings.storage_backend!r}. "
-                f"Expected one of: {', '.join(sorted(_BACKENDS))}."
+                f"Expected one of: {', '.join(sorted(BACKENDS))}."
             ) from None
         _storage = cls()
     return _storage
@@ -297,20 +239,8 @@ async def object_exists(file_key: str) -> bool:
     return await get_storage().object_exists(file_key)
 
 
-async def cas_object_exists(sha256: str) -> bool:
-    return await get_storage().cas_object_exists(sha256)
-
-
 async def get_object_info(file_key: str) -> dict[str, Any]:
     return await get_storage().get_object_info(file_key)
-
-
-async def update_object_content_type(file_key: str, content_type: str) -> None:
-    await get_storage().update_object_content_type(file_key, content_type)
-
-
-async def move_object(source_key: str, dest_key: str) -> None:
-    await get_storage().move_object(source_key, dest_key)
 
 
 async def copy_object(source_key: str, dest_key: str) -> None:
@@ -327,7 +257,3 @@ def list_multipart_uploads(prefix: str = "") -> AsyncIterator[dict[str, Any]]:
 
 def list_objects(prefix: str = "") -> AsyncIterator[dict[str, Any]]:
     return get_storage().list_objects(prefix)
-
-
-async def get_public_url(file_key: str) -> str:
-    return await get_storage().get_public_url(file_key)

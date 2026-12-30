@@ -558,13 +558,13 @@ async def test_worker_cancellation_after_publish_blocks_clean_and_post_scan() ->
 
     arq_pool = AsyncMock()
     with (
-        patch("app.workers.upload.pipeline.redis_lock", no_op_lock),
+        patch("app.workers.upload.lifecycle_lock.redis_lock", no_op_lock),
         patch("app.workers.upload.pipeline.storage_lifecycle_lock", no_op_lock),
         patch(
             "app.workers.upload.pipeline.run_finalize_storage",
             new=AsyncMock(return_value=final_result),
         ),
-        patch.object(pipeline, "_check_bazaar_before_finalize", new=AsyncMock()),
+        patch("app.workers.upload.pipeline.run_bazaar_check", new=AsyncMock()),
         patch("app.core.database.redis.arq_pool", arq_pool),
         patch("app.config.settings.bazaar_async_enabled", False),
     ):
@@ -813,7 +813,7 @@ async def test_post_scan_database_cancellation_without_marker_blocks_republicati
             new_callable=AsyncMock,
         ),
         patch(
-            "app.workers.process_upload_post_scan._post_scan_lifecycle_guard",
+            "app.workers.process_upload_post_scan.upload_lifecycle_guard",
             new=cancel_before_publish,
         ),
         patch(
@@ -829,7 +829,7 @@ async def test_post_scan_database_cancellation_without_marker_blocks_republicati
             new=webhook,
         ),
         patch(
-            "app.workers.process_upload_post_scan._trigger_pending_auto_merges",
+            "app.workers.process_upload_post_scan.trigger_pending_auto_merges",
             new=auto_merge,
         ),
         patch(
@@ -960,7 +960,7 @@ async def test_post_scan_holds_lifecycle_lock_through_clean_event_and_followups(
 
     with (
         patch(
-            "app.workers.process_upload_post_scan.redis_lock",
+            "app.workers.upload.lifecycle_lock.redis_lock",
             new=shared_lock,
         ),
         patch(
@@ -984,7 +984,7 @@ async def test_post_scan_holds_lifecycle_lock_through_clean_event_and_followups(
             new=webhook,
         ),
         patch(
-            "app.workers.process_upload_post_scan._trigger_pending_auto_merges",
+            "app.workers.process_upload_post_scan.trigger_pending_auto_merges",
             new=auto_merge,
         ),
         patch(
@@ -1332,7 +1332,7 @@ async def test_auto_merge_revalidates_after_malware_transition(
     import app.core.database.database as database
     from app.models.pull_request import PRFileClaim, PRStatus, PullRequest
     from app.models.security import VirusScanResult
-    from app.workers.process_upload_post_scan import _trigger_pending_auto_merges
+    from app.workers.upload.auto_merge import trigger_pending_auto_merges
 
     upload_id = str(uuid.uuid4())
     user = await _create_user_and_upload(
@@ -1394,16 +1394,16 @@ async def test_auto_merge_revalidates_after_malware_transition(
     cleanup = AsyncMock()
     with (
         patch(
-            "app.workers.process_upload_post_scan._post_scan_lifecycle_guard",
+            "app.workers.upload.auto_merge.upload_lifecycle_guard",
             new=malware_wins_before_validation,
         ),
-        patch("app.workers.process_upload_post_scan.apply_pr", new=apply_pr),
+        patch("app.workers.upload.auto_merge.apply_pr", new=apply_pr),
         patch(
-            "app.workers.process_upload_post_scan._cleanup_pr_resources",
+            "app.workers.upload.auto_merge._cleanup_pr_resources",
             new=cleanup,
         ),
     ):
-        await _trigger_pending_auto_merges(
+        await trigger_pending_auto_merges(
             WorkerContext(
                 redis=fake_redis_setup,
                 db_sessionmaker=database.async_session_factory,
@@ -1435,7 +1435,7 @@ async def test_auto_merge_holds_lifecycle_lock_through_apply_and_claim_transfer(
         cancel_upload_lifecycle,
         upload_lifecycle_lock_name,
     )
-    from app.workers.process_upload_post_scan import _trigger_pending_auto_merges
+    from app.workers.upload.auto_merge import trigger_pending_auto_merges
 
     upload_id = str(uuid.uuid4())
     user = await _create_user_and_upload(
@@ -1503,23 +1503,23 @@ async def test_auto_merge_holds_lifecycle_lock_through_apply_and_claim_transfer(
                 )
 
     with (
-        patch("app.workers.process_upload_post_scan.redis_lock", new=shared_lock),
-        patch("app.workers.process_upload_post_scan.apply_pr", new=blocked_apply),
+        patch("app.workers.upload.lifecycle_lock.redis_lock", new=shared_lock),
+        patch("app.workers.upload.auto_merge.apply_pr", new=blocked_apply),
         patch(
-            "app.workers.process_upload_post_scan.persist_post_commit_jobs",
+            "app.workers.upload.auto_merge.persist_post_commit_jobs",
             new_callable=AsyncMock,
         ),
         patch(
-            "app.workers.process_upload_post_scan.dispatch_post_commit_actions",
+            "app.workers.upload.auto_merge.dispatch_post_commit_actions",
             new_callable=AsyncMock,
         ),
         patch(
-            "app.workers.process_upload_post_scan.notify_user",
+            "app.workers.upload.auto_merge.notify_user",
             new_callable=AsyncMock,
         ),
     ):
         auto_merge_task = asyncio.create_task(
-            _trigger_pending_auto_merges(
+            trigger_pending_auto_merges(
                 WorkerContext(
                     redis=fake_redis_setup,
                     db_sessionmaker=database.async_session_factory,
@@ -1705,7 +1705,7 @@ async def test_cancellation_winning_lifecycle_lock_suppresses_deferred_webhook(
         ("93.184.216.34",),
     )
     with (
-        patch("app.workers.webhook_dispatch.redis_lock", new=shared_lock),
+        patch("app.workers.upload.lifecycle_lock.redis_lock", new=shared_lock),
         patch(
             "app.workers.webhook_dispatch.resolve_safe_url_async",
             new=AsyncMock(return_value=target),
@@ -1786,13 +1786,13 @@ async def test_thumbnail_resolution_uses_contribution_owner_upload(
 
 @pytest.mark.asyncio
 async def test_auto_merge_infrastructure_failure_is_retryable() -> None:
-    from app.workers.process_upload_post_scan import _trigger_pending_auto_merges
+    from app.workers.upload.auto_merge import trigger_pending_auto_merges
 
     def unavailable_session_factory() -> Any:
         raise OSError("database unavailable")
 
     with pytest.raises(OSError, match="database unavailable"):
-        await _trigger_pending_auto_merges(
+        await trigger_pending_auto_merges(
             WorkerContext(
                 redis=AsyncMock(),
                 db_sessionmaker=unavailable_session_factory,

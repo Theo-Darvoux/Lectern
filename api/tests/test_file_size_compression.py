@@ -55,14 +55,14 @@ async def test_post_scan_preserves_immutable_cas_metadata_in_db_and_cache():
             "app.workers.process_upload_post_scan.run_thumbnail_stage", AsyncMock(return_value=None)
         ),
         patch("app.workers.process_upload_post_scan.delete_object", AsyncMock()),
-        patch("app.workers.process_upload_post_scan._trigger_pending_auto_merges", AsyncMock()),
+        patch("app.workers.process_upload_post_scan.trigger_pending_auto_merges", AsyncMock()),
         patch(
             "app.workers.process_upload_post_scan.UploadWorkerRepository", autospec=True
         ) as mock_repo,
-        patch("app.workers.process_upload_post_scan.notify_user", AsyncMock()),
+        patch("app.workers.upload.auto_merge.notify_user", AsyncMock()),
         # The lock runs a Redis script, which this mock cannot execute.
         patch(
-            "app.workers.process_upload_post_scan.redis_lock",
+            "app.workers.upload.lifecycle_lock.redis_lock",
             lambda *_args, **_kwargs: nullcontext(),
         ),
     ):

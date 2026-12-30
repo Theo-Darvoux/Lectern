@@ -7,7 +7,7 @@ import httpx
 import pytest
 
 from app.core.storage import facade
-from app.core.storage.s3 import MULTIPART_THRESHOLD
+from app.core.storage.backends.s3 import MULTIPART_THRESHOLD
 
 pytestmark = pytest.mark.integration
 

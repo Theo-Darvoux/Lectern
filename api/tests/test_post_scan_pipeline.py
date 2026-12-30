@@ -18,8 +18,8 @@ Phase 2 (process_upload_post_scan):
 Auto-merge coordination:
   - PR created with pending files → auto_merge_pending=True.
   - PR created with settled files → auto-approved immediately.
-  - _trigger_pending_auto_merges merges PR when all files settle.
-  - _trigger_pending_auto_merges skips PR when some files still pending.
+  - trigger_pending_auto_merges merges PR when all files settle.
+  - trigger_pending_auto_merges skips PR when some files still pending.
 
 Model/migration smoke-tests:
   - Upload.processing_status field exists with correct default.
@@ -60,7 +60,7 @@ async def _no_lock(*_args: Any, **_kwargs: Any) -> AsyncIterator[None]:
 
 @pytest.fixture(autouse=True)
 def _no_lifecycle_lock(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr("app.workers.process_upload_post_scan.redis_lock", _no_lock)
+    monkeypatch.setattr("app.workers.upload.lifecycle_lock.redis_lock", _no_lock)
     monkeypatch.setattr("app.workers.process_upload_post_scan.storage_lifecycle_lock", _no_lock)
 
 
@@ -133,7 +133,7 @@ async def _run_failing_auto_merge(
         patch("app.workers.process_upload_post_scan.run_thumbnail_stage", render),
         patch("app.workers.process_upload_post_scan.delete_object", AsyncMock()),
         patch(
-            "app.workers.process_upload_post_scan._trigger_pending_auto_merges",
+            "app.workers.process_upload_post_scan.trigger_pending_auto_merges",
             AsyncMock(side_effect=ConnectionError("database down")),
         ),
         patch(
@@ -184,7 +184,7 @@ async def test_unexpected_post_scan_error_is_retried_then_degraded(job_try: int)
             "app.workers.process_upload_post_scan.run_download_and_validate",
             AsyncMock(return_value=_make_download_result()),
         ),
-        patch("app.workers.process_upload_post_scan._trigger_pending_auto_merges", merge),
+        patch("app.workers.process_upload_post_scan.trigger_pending_auto_merges", merge),
         patch(
             "app.workers.process_upload_post_scan.UploadWorkerRepository", autospec=True
         ) as mock_repo,
@@ -541,7 +541,7 @@ async def test_post_scan_happy_path_marks_complete() -> None:
             mock_upload_thumbnail,
         ),
         patch("app.workers.process_upload_post_scan.delete_object", AsyncMock()),
-        patch("app.workers.process_upload_post_scan._trigger_pending_auto_merges", AsyncMock()),
+        patch("app.workers.process_upload_post_scan.trigger_pending_auto_merges", AsyncMock()),
         patch(
             "app.workers.process_upload_post_scan.UploadWorkerRepository", autospec=True
         ) as mock_repo,
@@ -622,7 +622,7 @@ async def test_post_scan_holds_thumbnail_lifecycle_lock_through_publication() ->
             new=publish_thumbnail,
         ),
         patch("app.workers.process_upload_post_scan.delete_object", AsyncMock()),
-        patch("app.workers.process_upload_post_scan._trigger_pending_auto_merges", AsyncMock()),
+        patch("app.workers.process_upload_post_scan.trigger_pending_auto_merges", AsyncMock()),
         patch(
             "app.workers.process_upload_post_scan.UploadWorkerRepository", autospec=True
         ) as mock_repo,
@@ -657,7 +657,7 @@ async def test_post_scan_removes_thumbnail_if_upload_was_quarantined() -> None:
         ),
         patch("app.workers.process_upload_post_scan.upload_file_multipart", AsyncMock()),
         patch("app.workers.process_upload_post_scan.delete_object", delete),
-        patch("app.workers.process_upload_post_scan._trigger_pending_auto_merges", AsyncMock()),
+        patch("app.workers.process_upload_post_scan.trigger_pending_auto_merges", AsyncMock()),
         patch(
             "app.workers.process_upload_post_scan.UploadWorkerRepository", autospec=True
         ) as mock_repo,
@@ -690,7 +690,7 @@ async def test_post_scan_thumbnail_failure_yields_no_thumbnail() -> None:
             AsyncMock(side_effect=OSError("Pillow exploded")),
         ),
         patch("app.workers.process_upload_post_scan.delete_object", AsyncMock()),
-        patch("app.workers.process_upload_post_scan._trigger_pending_auto_merges", AsyncMock()),
+        patch("app.workers.process_upload_post_scan.trigger_pending_auto_merges", AsyncMock()),
         patch(
             "app.workers.process_upload_post_scan.UploadWorkerRepository", autospec=True
         ) as mock_repo,
@@ -729,7 +729,7 @@ async def test_post_scan_render_error_is_not_retried() -> None:
         ),
         patch("app.workers.process_upload_post_scan.run_thumbnail_stage", stage),
         patch("app.workers.process_upload_post_scan.delete_object", AsyncMock()),
-        patch("app.workers.process_upload_post_scan._trigger_pending_auto_merges", AsyncMock()),
+        patch("app.workers.process_upload_post_scan.trigger_pending_auto_merges", AsyncMock()),
         patch(
             "app.workers.process_upload_post_scan.UploadWorkerRepository", autospec=True
         ) as mock_repo,
@@ -777,7 +777,7 @@ async def test_post_scan_thumbnail_retried_once_then_succeeds() -> None:
         patch("app.workers.process_upload_post_scan.run_thumbnail_stage", _thumb_fail_once),
         patch("app.workers.process_upload_post_scan.upload_file_multipart", AsyncMock()),
         patch("app.workers.process_upload_post_scan.delete_object", AsyncMock()),
-        patch("app.workers.process_upload_post_scan._trigger_pending_auto_merges", AsyncMock()),
+        patch("app.workers.process_upload_post_scan.trigger_pending_auto_merges", AsyncMock()),
         patch(
             "app.workers.process_upload_post_scan.UploadWorkerRepository", autospec=True
         ) as mock_repo,
@@ -817,7 +817,7 @@ async def test_post_scan_thumbnail_skipped_for_unsupported_type() -> None:
             AsyncMock(return_value=None),
         ),
         patch("app.workers.process_upload_post_scan.delete_object", AsyncMock()),
-        patch("app.workers.process_upload_post_scan._trigger_pending_auto_merges", AsyncMock()),
+        patch("app.workers.process_upload_post_scan.trigger_pending_auto_merges", AsyncMock()),
         patch(
             "app.workers.process_upload_post_scan.UploadWorkerRepository", autospec=True
         ) as mock_repo,
@@ -850,7 +850,7 @@ async def test_post_scan_quarantine_missing_marks_degraded() -> None:
             "app.workers.process_upload_post_scan.run_download_and_validate",
             AsyncMock(side_effect=FileNotFoundError("S3 404")),
         ),
-        patch("app.workers.process_upload_post_scan._trigger_pending_auto_merges", mock_trigger),
+        patch("app.workers.process_upload_post_scan.trigger_pending_auto_merges", mock_trigger),
         patch(
             "app.workers.process_upload_post_scan.UploadWorkerRepository", autospec=True
         ) as mock_repo,
@@ -881,7 +881,7 @@ async def test_post_scan_temporary_input_uses_configured_processing_root(
     with (
         patch("app.workers.process_upload_post_scan.run_download_and_validate", download),
         patch(
-            "app.workers.process_upload_post_scan._trigger_pending_auto_merges",
+            "app.workers.process_upload_post_scan.trigger_pending_auto_merges",
             new_callable=AsyncMock,
         ),
         patch(
@@ -915,7 +915,7 @@ async def test_post_scan_deletes_quarantine_on_success() -> None:
             "app.workers.process_upload_post_scan.run_thumbnail_stage", AsyncMock(return_value=None)
         ),
         patch("app.workers.process_upload_post_scan.delete_object", mock_delete),
-        patch("app.workers.process_upload_post_scan._trigger_pending_auto_merges", AsyncMock()),
+        patch("app.workers.process_upload_post_scan.trigger_pending_auto_merges", AsyncMock()),
         patch(
             "app.workers.process_upload_post_scan.UploadWorkerRepository", autospec=True
         ) as mock_repo,
@@ -985,7 +985,7 @@ async def test_post_scan_dispatches_webhook_on_success() -> None:
             "app.workers.process_upload_post_scan.run_thumbnail_stage", AsyncMock(return_value=None)
         ),
         patch("app.workers.process_upload_post_scan.delete_object", AsyncMock()),
-        patch("app.workers.process_upload_post_scan._trigger_pending_auto_merges", AsyncMock()),
+        patch("app.workers.process_upload_post_scan.trigger_pending_auto_merges", AsyncMock()),
         patch(
             "app.workers.process_upload_post_scan.UploadWorkerRepository", autospec=True
         ) as mock_repo,
@@ -1162,8 +1162,8 @@ async def test_post_scan_result_is_refused(
 
 @pytest.mark.asyncio
 async def test_trigger_auto_merge_when_all_files_settled() -> None:
-    """_trigger_pending_auto_merges must apply and commit a PR when all files settled."""
-    from app.workers.process_upload_post_scan import _trigger_pending_auto_merges
+    """trigger_pending_auto_merges must apply and commit a PR when all files settled."""
+    from app.workers.upload.auto_merge import trigger_pending_auto_merges
     from app.workers.upload.context import WorkerContext
 
     cas_s3_key = "cas/" + "c" * 64
@@ -1198,20 +1198,18 @@ async def test_trigger_auto_merge_when_all_files_settled() -> None:
     mock_notify_db_factory = MagicMock(return_value=mock_session)
 
     with (
-        patch("app.workers.process_upload_post_scan.apply_pr", mock_apply),
-        patch("app.workers.process_upload_post_scan._cleanup_pr_resources", mock_cleanup),
-        patch("app.workers.process_upload_post_scan.persist_post_commit_jobs", AsyncMock()),
-        patch("app.workers.process_upload_post_scan.dispatch_post_commit_actions", AsyncMock()),
+        patch("app.workers.upload.auto_merge.apply_pr", mock_apply),
+        patch("app.workers.upload.auto_merge._cleanup_pr_resources", mock_cleanup),
+        patch("app.workers.upload.auto_merge.persist_post_commit_jobs", AsyncMock()),
+        patch("app.workers.upload.auto_merge.dispatch_post_commit_actions", AsyncMock()),
+        patch("app.workers.upload.auto_merge.get_pr_all_file_keys", return_value=[cas_s3_key]),
+        patch("app.workers.upload.auto_merge.notify_user", AsyncMock()),
         patch(
-            "app.workers.process_upload_post_scan.get_pr_all_file_keys", return_value=[cas_s3_key]
-        ),
-        patch("app.workers.process_upload_post_scan.notify_user", AsyncMock()),
-        patch(
-            "app.workers.process_upload_post_scan._lock_and_validate_pr_cas_files",
+            "app.workers.upload.auto_merge._lock_and_validate_pr_cas_files",
             AsyncMock(return_value=[]),
         ),
     ):
-        await _trigger_pending_auto_merges(ctx, cas_s3_key)
+        await trigger_pending_auto_merges(ctx, cas_s3_key)
 
     mock_apply.assert_awaited_once()
     mock_cleanup.assert_awaited_once()
@@ -1223,7 +1221,7 @@ async def test_trigger_auto_merge_when_all_files_settled() -> None:
 async def test_auto_merge_preserves_external_data_when_commit_outcome_is_unknown() -> None:
     """A lost COMMIT acknowledgement must not delete potentially referenced bytes."""
     from app.core.database.post_commit import register_transaction_callbacks
-    from app.workers.process_upload_post_scan import _trigger_pending_auto_merges
+    from app.workers.upload.auto_merge import trigger_pending_auto_merges
     from app.workers.upload.context import WorkerContext
 
     cas_s3_key = "cas/" + "e" * 64
@@ -1254,27 +1252,27 @@ async def test_auto_merge_preserves_external_data_when_commit_outcome_is_unknown
         )
 
     with (
-        patch("app.workers.process_upload_post_scan.apply_pr", apply_with_external_mutation),
+        patch("app.workers.upload.auto_merge.apply_pr", apply_with_external_mutation),
         patch(
-            "app.workers.process_upload_post_scan._cleanup_pr_resources",
+            "app.workers.upload.auto_merge._cleanup_pr_resources",
             new_callable=AsyncMock,
         ),
         patch(
-            "app.workers.process_upload_post_scan.persist_post_commit_jobs",
+            "app.workers.upload.auto_merge.persist_post_commit_jobs",
             new_callable=AsyncMock,
         ),
         patch(
-            "app.workers.process_upload_post_scan.get_pr_all_file_keys",
+            "app.workers.upload.auto_merge.get_pr_all_file_keys",
             return_value=[cas_s3_key],
         ),
         patch(
-            "app.workers.process_upload_post_scan._lock_and_validate_pr_cas_files",
+            "app.workers.upload.auto_merge._lock_and_validate_pr_cas_files",
             new_callable=AsyncMock,
             return_value=[],
         ),
     ):
         with pytest.raises(OSError, match="lost COMMIT acknowledgement"):
-            await _trigger_pending_auto_merges(
+            await trigger_pending_auto_merges(
                 WorkerContext(
                     redis=AsyncMock(),
                     db_sessionmaker=MagicMock(return_value=mock_session),
@@ -1289,8 +1287,8 @@ async def test_auto_merge_preserves_external_data_when_commit_outcome_is_unknown
 
 @pytest.mark.asyncio
 async def test_trigger_no_auto_merge_when_files_still_pending() -> None:
-    """_trigger_pending_auto_merges must NOT merge when some files are still processing."""
-    from app.workers.process_upload_post_scan import _trigger_pending_auto_merges
+    """trigger_pending_auto_merges must NOT merge when some files are still processing."""
+    from app.workers.upload.auto_merge import trigger_pending_auto_merges
     from app.workers.upload.context import WorkerContext
 
     cas_s3_key = "cas/" + "c" * 64
@@ -1317,25 +1315,25 @@ async def test_trigger_no_auto_merge_when_files_still_pending() -> None:
 
     mock_apply = AsyncMock()
     with (
-        patch("app.workers.process_upload_post_scan.apply_pr", mock_apply),
+        patch("app.workers.upload.auto_merge.apply_pr", mock_apply),
         patch(
-            "app.workers.process_upload_post_scan.get_pr_all_file_keys",
+            "app.workers.upload.auto_merge.get_pr_all_file_keys",
             return_value=[cas_s3_key, other_key],
         ),
         patch(
-            "app.workers.process_upload_post_scan._lock_and_validate_pr_cas_files",
+            "app.workers.upload.auto_merge._lock_and_validate_pr_cas_files",
             AsyncMock(side_effect=ConflictError("file still pending")),
         ),
     ):
-        await _trigger_pending_auto_merges(ctx, cas_s3_key)
+        await trigger_pending_auto_merges(ctx, cas_s3_key)
 
     mock_apply.assert_not_awaited()
 
 
 @pytest.mark.asyncio
 async def test_trigger_skips_when_no_pending_pr_found() -> None:
-    """_trigger_pending_auto_merges does nothing if no auto_merge_pending PR references the key."""
-    from app.workers.process_upload_post_scan import _trigger_pending_auto_merges
+    """trigger_pending_auto_merges does nothing if no auto_merge_pending PR references the key."""
+    from app.workers.upload.auto_merge import trigger_pending_auto_merges
     from app.workers.upload.context import WorkerContext
 
     mock_session = AsyncMock()
@@ -1350,8 +1348,8 @@ async def test_trigger_skips_when_no_pending_pr_found() -> None:
     )
 
     mock_apply = AsyncMock()
-    with patch("app.workers.process_upload_post_scan.apply_pr", mock_apply):
-        await _trigger_pending_auto_merges(ctx, "cas/" + "c" * 64)
+    with patch("app.workers.upload.auto_merge.apply_pr", mock_apply):
+        await trigger_pending_auto_merges(ctx, "cas/" + "c" * 64)
 
     mock_apply.assert_not_awaited()
 

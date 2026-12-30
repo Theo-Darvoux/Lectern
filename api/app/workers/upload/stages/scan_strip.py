@@ -21,7 +21,7 @@ from app.core.security.scanner import MalwareScanner
 from app.schemas.material import UploadStatus
 from app.workers.upload.context import WorkerContext
 from app.workers.upload.exceptions import MalwareError, UploadError
-from app.workers.upload.utils import parallel_tasks
+from app.workers.upload.scanner import get_fallback_scanner
 
 logger = logging.getLogger(__name__)
 
@@ -42,9 +42,7 @@ async def run_scan_and_strip(
     upload_id: str,
     tracer: Any,
 ) -> None:
-    from app.workers.upload.pipeline import _get_fallback_scanner
-
-    scanner: MalwareScanner = ctx.scanner or _get_fallback_scanner()
+    scanner: MalwareScanner = ctx.scanner or get_fallback_scanner()
     owns_scanner = ctx.scanner is None
     scan_start = time.monotonic()
 
@@ -90,8 +88,9 @@ async def run_scan_and_strip(
             )
 
     try:
-        results = await parallel_tasks(_run_scan(), _run_strip())
-        scan_res, strip_res = results[0], results[1]
+        scan_res, strip_res = await asyncio.gather(
+            _run_scan(), _run_strip(), return_exceptions=True
+        )
     finally:
         if owns_scanner:
             await shielded_await(scanner.close(), description="scanner close")
@@ -99,7 +98,6 @@ async def run_scan_and_strip(
     upload_scan_duration.labels(mime_category=mime_category).observe(time.monotonic() - scan_start)
 
     try:
-        # Error handling
         if isinstance(scan_res, TimeoutError):
             raise UploadError(UploadStatus.FAILED, "Malware scan timed out")
         if isinstance(scan_res, BadRequestError):

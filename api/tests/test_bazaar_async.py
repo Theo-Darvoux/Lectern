@@ -13,6 +13,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 
 from app.workers.upload.context import WorkerContext
+from app.workers.upload.stages.bazaar import run_bazaar_check
 
 # ── Helpers ───────────────────────────────────────────────────────────────────
 
@@ -77,6 +78,17 @@ async def test_scan_file_path_runs_local_yara_only(
     bazaar_spy.assert_not_called()
 
 
+async def _check_bazaar(pipeline: Any) -> None:
+    await run_bazaar_check(
+        pipeline.ctx,
+        upload_id=pipeline.upload_id,
+        original_filename=pipeline.original_filename,
+        original_sha256=pipeline.original_sha256,
+        emit_status=pipeline.emit_status,
+        remaining_seconds=pipeline._remaining_pipeline_seconds,
+    )
+
+
 # ── Pipeline: MalwareBazaar blocks CLEAN publication ─────────────────────────
 
 
@@ -129,7 +141,7 @@ async def test_pipeline_rejects_bazaar_hit_before_clean_even_when_async_enabled(
     finalize = AsyncMock(return_value=final_res_mock)
 
     with (
-        patch("app.workers.upload.pipeline.settings") as mock_settings,
+        patch("app.workers.upload.stages.bazaar.settings") as mock_settings,
         patch("app.workers.upload.pipeline.run_finalize_storage", finalize),
         patch("app.core.database.redis.arq_pool", arq_pool_mock),
     ):
@@ -201,7 +213,7 @@ async def test_pipeline_caches_clean_bazaar_verdict_without_background_enqueue(
     final_res_mock.db_cas_key = "upload:cas:abc"
 
     with (
-        patch("app.workers.upload.pipeline.settings") as mock_settings,
+        patch("app.workers.upload.stages.bazaar.settings") as mock_settings,
         patch(
             "app.workers.upload.pipeline.run_finalize_storage",
             AsyncMock(return_value=final_res_mock),
@@ -266,7 +278,7 @@ async def test_fail_closed_bazaar_error_prevents_publication(mock_redis: AsyncMo
     finalize = AsyncMock()
 
     with (
-        patch("app.workers.upload.pipeline.settings") as mock_settings,
+        patch("app.workers.upload.stages.bazaar.settings") as mock_settings,
         patch("app.workers.upload.pipeline.run_finalize_storage", finalize),
         pytest.raises(RuntimeError, match="Bazaar unavailable"),
     ):
@@ -309,13 +321,13 @@ async def test_fail_closed_bazaar_retries_transient_outage(mock_redis: AsyncMock
     mock_redis.get.return_value = None
 
     with (
-        patch("app.workers.upload.pipeline.settings") as mock_settings,
-        patch("app.workers.upload.pipeline.asyncio.sleep", new_callable=AsyncMock) as sleep,
+        patch("app.workers.upload.stages.bazaar.settings") as mock_settings,
+        patch("app.workers.upload.stages.bazaar.asyncio.sleep", new_callable=AsyncMock) as sleep,
     ):
         mock_settings.bazaar_async_enabled = True
         mock_settings.malwarebazaar_fail_closed = True
         mock_settings.upload_pipeline_max_seconds = 600
-        await pipeline._check_bazaar_before_finalize()
+        await _check_bazaar(pipeline)
 
     assert scanner.check_malwarebazaar.await_count == 3
     assert sleep.await_count == 2
@@ -347,14 +359,14 @@ async def test_fail_closed_bazaar_exhaustion_has_retryable_error(mock_redis: Asy
     mock_redis.get.return_value = None
 
     with (
-        patch("app.workers.upload.pipeline.settings") as mock_settings,
-        patch("app.workers.upload.pipeline.asyncio.sleep", new_callable=AsyncMock),
+        patch("app.workers.upload.stages.bazaar.settings") as mock_settings,
+        patch("app.workers.upload.stages.bazaar.asyncio.sleep", new_callable=AsyncMock),
         pytest.raises(UploadError, match="temporarily unavailable.*retry"),
     ):
         mock_settings.bazaar_async_enabled = True
         mock_settings.malwarebazaar_fail_closed = True
         mock_settings.upload_pipeline_max_seconds = 600
-        await pipeline._check_bazaar_before_finalize()
+        await _check_bazaar(pipeline)
 
     assert scanner.check_malwarebazaar.await_count == 3
 
@@ -385,12 +397,12 @@ async def test_fail_open_bazaar_outage_is_not_cached_as_clean(mock_redis: AsyncM
     mock_redis.set.reset_mock()
 
     with (
-        patch("app.workers.upload.pipeline.settings") as mock_settings,
-        patch("app.workers.upload.pipeline.asyncio.sleep", new_callable=AsyncMock),
+        patch("app.workers.upload.stages.bazaar.settings") as mock_settings,
+        patch("app.workers.upload.stages.bazaar.asyncio.sleep", new_callable=AsyncMock),
     ):
         mock_settings.malwarebazaar_fail_closed = False
         mock_settings.upload_pipeline_max_seconds = 600
-        await pipeline._check_bazaar_before_finalize()
+        await _check_bazaar(pipeline)
 
     assert scanner.check_malwarebazaar.await_count == 3
     assert not any(

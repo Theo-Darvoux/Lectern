@@ -2,31 +2,10 @@
 
 from __future__ import annotations
 
-from typing import Protocol, runtime_checkable
 from urllib.parse import quote
 
 from app.config import settings
-
-
-@runtime_checkable
-class Delivery(Protocol):
-    """How signed/public object URLs are produced for end users."""
-
-    def file_url(
-        self,
-        file_key: str,
-        *,
-        ttl: int,
-        force_download: bool,
-        filename: str | None,
-        content_type: str | None,
-    ) -> str | None:
-        """Signed single-file URL, or ``None`` to fall back to presigned S3."""
-        ...
-
-    def public_url(self, file_key: str) -> str | None:
-        """Unauthenticated public URL, or ``None`` to fall back to a direct URL."""
-        ...
+from app.core.storage.contracts.delivery import Delivery
 
 
 class DirectDelivery:
@@ -39,9 +18,6 @@ class DirectDelivery:
         filename: str | None,
         content_type: str | None,
     ) -> str | None:
-        return None
-
-    def public_url(self, file_key: str) -> str | None:
         return None
 
 
@@ -75,9 +51,6 @@ class WorkerDelivery:
         )
 
         return f"{self.base_url}/file/{quote(file_key)}?token={token}"
-
-    def public_url(self, file_key: str) -> str | None:
-        return f"{self.base_url}/{quote(file_key, safe='/')}"
 
 
 def get_delivery() -> Delivery:

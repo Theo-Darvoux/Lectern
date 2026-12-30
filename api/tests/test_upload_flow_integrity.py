@@ -20,6 +20,7 @@ from app.schemas.material import UploadStatus
 from app.workers.upload.context import WorkerContext
 from app.workers.upload.exceptions import UploadError
 from app.workers.upload.pipeline import UploadPipeline
+from app.workers.upload.stages.bazaar import run_bazaar_check
 from tests.test_tus import _auth_headers, _create_user
 
 _PART = 8 * 1024 * 1024
@@ -152,7 +153,6 @@ async def test_reservation_is_released_only_after_the_publication_commit(
 ) -> None:
     pipeline = _pipeline()
     pipeline.pf = MagicMock(sha256=AsyncMock(return_value="d" * 64))
-    pipeline._check_bazaar_before_finalize = AsyncMock()  # type: ignore[method-assign]
     release = AsyncMock()
 
     async def publish(*_args: Any, **_kwargs: Any) -> bool:
@@ -169,6 +169,7 @@ async def test_reservation_is_released_only_after_the_publication_commit(
     )
     with (
         patch("app.workers.upload.pipeline.release_storage_reservation", release),
+        patch("app.workers.upload.pipeline.run_bazaar_check", AsyncMock()),
         patch(
             "app.workers.upload.pipeline.run_finalize_storage", AsyncMock(return_value=finalized)
         ),
@@ -213,8 +214,12 @@ async def test_damaged_file_is_failed_not_reported_as_malware(tmp_path: Path) ->
 
     with (
         patch(
-            "app.workers.upload.stages.scan_strip.parallel_tasks",
-            AsyncMock(return_value=[None, UnreadableFileError("Failed to sanitize")]),
+            "app.workers.upload.stages.scan_strip.requires_isolated_sanitization",
+            return_value=False,
+        ),
+        patch(
+            "app.workers.upload.stages.scan_strip.strip_metadata_file",
+            AsyncMock(side_effect=UnreadableFileError("Failed to sanitize")),
         ),
         pytest.raises(UploadError) as raised,
     ):
@@ -241,10 +246,17 @@ async def test_bazaar_lookup_is_skipped_without_an_api_key() -> None:
     pipeline = _pipeline(scanner=scanner)
 
     with (
-        patch("app.workers.upload.pipeline.settings.malware_scan_enabled", True),
-        patch("app.workers.upload.pipeline.settings.malwarebazaar_api_key", None),
+        patch("app.workers.upload.stages.bazaar.settings.malware_scan_enabled", True),
+        patch("app.workers.upload.stages.bazaar.settings.malwarebazaar_api_key", None),
     ):
-        await pipeline._check_bazaar_before_finalize()
+        await run_bazaar_check(
+            pipeline.ctx,
+            upload_id=pipeline.upload_id,
+            original_filename=pipeline.original_filename,
+            original_sha256=pipeline.original_sha256,
+            emit_status=pipeline.emit_status,
+            remaining_seconds=pipeline._remaining_pipeline_seconds,
+        )
 
     scanner.check_malwarebazaar.assert_not_awaited()
     pipeline.redis.set.assert_not_awaited()

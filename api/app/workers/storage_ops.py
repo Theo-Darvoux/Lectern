@@ -1,11 +1,12 @@
 import logging
 
 from app.core.common.upload_keys import UPLOAD_QUOTA_PREFIX
-from app.core.database.post_commit import (
-    acknowledge_outbox_completion,
-    record_outbox_execution_failure,
-)
 from app.core.storage.facade import delete_object
+from app.workers.outbox_completion import (
+    acknowledge_completion,
+    completion_session_factory,
+    record_completion_failure,
+)
 from app.workers.retry import retry_unless_exhausted
 
 logger = logging.getLogger(__name__)
@@ -18,30 +19,6 @@ _RETRY_DELAYS = (10, 60)
 
 def _job_try(ctx: dict) -> int:  # type: ignore[type-arg]
     return int(ctx.get("job_try", 1))
-
-
-def _completion_session_factory(ctx: dict, outbox_id: str | None):  # type: ignore[type-arg]
-    if outbox_id is None:
-        return None
-    session_factory = ctx.get("db_sessionmaker")
-    if session_factory is None:
-        raise RuntimeError("Completion-tracked storage job has no DB session factory")
-    return session_factory
-
-
-async def _acknowledge_completion(session_factory: object, outbox_id: str) -> None:
-    acknowledged = await acknowledge_outbox_completion(session_factory, outbox_id)
-    if not acknowledged:
-        raise RuntimeError(f"Unable to acknowledge storage outbox row {outbox_id}")
-
-
-async def _record_completion_failure(
-    session_factory: object, outbox_id: str, exc: BaseException
-) -> None:
-    try:
-        await record_outbox_execution_failure(session_factory, outbox_id, exc)
-    except Exception:
-        logger.exception("Failed to persist storage worker failure for outbox %s", outbox_id)
 
 
 async def add_cas_references(ctx: dict, references: list[dict]) -> None:  # type: ignore[type-arg]
@@ -59,7 +36,7 @@ async def release_cas_references(
 ) -> None:
     """Acknowledge outbox rows from older versions, like :func:`add_cas_references`."""
     if outbox_id is not None:
-        await _acknowledge_completion(_completion_session_factory(ctx, outbox_id), outbox_id)
+        await acknowledge_completion(completion_session_factory(ctx, outbox_id), outbox_id)
 
 
 async def delete_storage_objects(
@@ -76,7 +53,7 @@ async def delete_storage_objects(
     object, so only the orphan cleanup deletes it, after checking its owners.
     ``promoted_legacy`` is ignored; outbox rows from older versions still pass it.
     """
-    session_factory = _completion_session_factory(ctx, outbox_id)
+    session_factory = completion_session_factory(ctx, outbox_id)
     try:
         errors: list[Exception] = []
         for key in keys:
@@ -97,10 +74,10 @@ async def delete_storage_objects(
 
         if outbox_id is not None:
             assert session_factory is not None
-            await _acknowledge_completion(session_factory, outbox_id)
+            await acknowledge_completion(session_factory, outbox_id)
     except Exception as exc:
         if outbox_id is not None and session_factory is not None:
-            await _record_completion_failure(session_factory, outbox_id, exc)
+            await record_completion_failure(session_factory, outbox_id, exc)
         raise
 
 

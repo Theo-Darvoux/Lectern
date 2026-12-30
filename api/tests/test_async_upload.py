@@ -121,7 +121,7 @@ async def test_worker_process_upload_logic():
             "app.workers.upload.stages.scan_strip.check_pdf_safety_isolated",
             new_callable=AsyncMock,
         ),
-        patch("app.workers.upload.pipeline.MalwareScanner") as mock_scanner_cls,
+        patch("app.workers.upload.scanner.MalwareScanner") as mock_scanner_cls,
         patch(
             "app.workers.upload.stages.scan_strip.sanitize_upload", new_callable=AsyncMock
         ) as mock_sanitize,

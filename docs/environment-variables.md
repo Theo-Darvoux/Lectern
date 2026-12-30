@@ -90,7 +90,7 @@ the API actually connects with. Keep them consistent.
 
 The platform is storage-backend-agnostic: every backend speaks S3, and per-backend
 quirks (checksum mode, presigned-PUT host rewriting) are handled automatically
-in `api/app/core/storage/backends.py`. Switching backends is env-only.
+in `api/app/core/storage/backends/vendors.py`. Switching backends is env-only.
 
 | Variable | Default | Description |
 |---|---|---|

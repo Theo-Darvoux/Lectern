@@ -32,19 +32,18 @@ import json
 import logging
 import uuid
 from datetime import UTC, datetime
-from typing import Any, cast
+from typing import Any
 
 from app.config import settings
-from app.core.database.redis import redis_lock
 from app.core.observability.metrics import upload_webhook_total
 from app.core.security.url_validation import (
     PinnedRequestError,
     post_pinned_https,
     resolve_safe_url_async,
 )
-from app.routers.upload.cancellation import upload_lifecycle_lock_name
 from app.workers.retry import retry_unless_exhausted
 from app.workers.upload.context import WorkerContext
+from app.workers.upload.lifecycle_lock import upload_lifecycle_guard
 from app.workers.upload.repository import UploadWorkerRepository
 
 logger = logging.getLogger(__name__)
@@ -193,12 +192,7 @@ async def dispatch_webhook(ctx: dict, *, upload_id: str, attempt: int | None = N
     job_try = int(ctx.get("job_try", 1))
     cause: Exception | None = None
     try:
-        async with redis_lock(
-            cast(Any, ctx["redis"]),
-            upload_lifecycle_lock_name(upload_id),
-            timeout=120.0,
-            expire=300.0,
-        ):
+        async with upload_lifecycle_guard(ctx["redis"], upload_id):
             failure = await _deliver_webhook_once(
                 session_factory, upload_id=upload_id, attempt=job_try
             )

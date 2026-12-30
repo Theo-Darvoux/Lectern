@@ -133,7 +133,7 @@ async def _no_lock(*_args: Any, **_kwargs: Any) -> AsyncIterator[None]:
 
 @pytest.fixture(autouse=True)
 def _no_lifecycle_lock(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr("app.workers.webhook_dispatch.redis_lock", _no_lock)
+    monkeypatch.setattr("app.workers.upload.lifecycle_lock.redis_lock", _no_lock)
 
 
 @pytest.fixture(autouse=True)

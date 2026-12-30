@@ -6,12 +6,12 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
-from app.core.storage.facade import download_file
-from app.core.storage.s3 import (
+from app.core.storage.backends.s3 import (
     MULTIPART_THRESHOLD,
     S3Backend,
     _decompress_gzip_file,
 )
+from app.core.storage.facade import download_file
 
 
 def test_backend_uses_its_own_configuration() -> None:
@@ -38,9 +38,11 @@ async def test_generic_storage_delete_has_no_upload_quota_side_effect() -> None:
     redis = AsyncMock()
 
     with (
-        patch("app.core.storage.s3.S3Backend._settings", return_value={"bucket": "bucket"}),
         patch(
-            "app.core.storage.s3.S3Backend.get_s3_client",
+            "app.core.storage.backends.s3.S3Backend._settings", return_value={"bucket": "bucket"}
+        ),
+        patch(
+            "app.core.storage.backends.s3.S3Backend.get_s3_client",
             return_value=client_context,
         ),
         patch("app.core.database.redis.redis_client", redis),
@@ -90,8 +92,13 @@ async def test_download_file_decompresses_gzip_when_explicitly_requested() -> No
     mock_client_context.__aexit__ = AsyncMock(return_value=False)
 
     with (
-        patch("app.core.storage.s3.S3Backend._settings", return_value={"bucket": "test-bucket"}),
-        patch("app.core.storage.s3.S3Backend.get_s3_client", return_value=mock_client_context),
+        patch(
+            "app.core.storage.backends.s3.S3Backend._settings",
+            return_value={"bucket": "test-bucket"},
+        ),
+        patch(
+            "app.core.storage.backends.s3.S3Backend.get_s3_client", return_value=mock_client_context
+        ),
     ):
         with tempfile.TemporaryDirectory() as tmpdir:
             dest_path = Path(tmpdir) / "downloaded.txt"
@@ -126,8 +133,10 @@ async def test_hashed_download_rejects_body_larger_than_limit(tmp_path: Path) ->
     destination = tmp_path / "download.bin"
 
     with (
-        patch("app.core.storage.s3.S3Backend._settings", return_value={"bucket": "bucket"}),
-        patch("app.core.storage.s3.S3Backend.get_s3_client", return_value=client_context),
+        patch(
+            "app.core.storage.backends.s3.S3Backend._settings", return_value={"bucket": "bucket"}
+        ),
+        patch("app.core.storage.backends.s3.S3Backend.get_s3_client", return_value=client_context),
         pytest.raises(ValueError, match="download size limit"),
     ):
         await S3Backend().download_file_with_hash("quarantine/object", destination, max_bytes=3)
@@ -149,8 +158,10 @@ async def test_hashed_download_rejects_head_size_mismatch(tmp_path: Path) -> Non
     destination = tmp_path / "download.bin"
 
     with (
-        patch("app.core.storage.s3.S3Backend._settings", return_value={"bucket": "bucket"}),
-        patch("app.core.storage.s3.S3Backend.get_s3_client", return_value=client_context),
+        patch(
+            "app.core.storage.backends.s3.S3Backend._settings", return_value={"bucket": "bucket"}
+        ),
+        patch("app.core.storage.backends.s3.S3Backend.get_s3_client", return_value=client_context),
         pytest.raises(ValueError, match="size changed during download"),
     ):
         await S3Backend().download_file_with_hash("quarantine/object", destination, expected_size=5)

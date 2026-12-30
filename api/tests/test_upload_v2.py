@@ -31,7 +31,7 @@ from app.core.security.scanner import MalwareScanner
 from app.models.upload import Upload
 from app.models.user import User, UserRole
 from app.schemas.material import UploadStatus, UploadStatusOut
-from app.workers.process_upload import _STAGES, _overall
+from app.workers.upload.constants import _STAGES, _overall
 
 # ── Shared helpers ────────────────────────────────────────────────────────────
 
@@ -115,11 +115,11 @@ def test_upload_status_out_backward_compatible() -> None:
 
 
 def test_fallback_scanner_created_when_ctx_empty() -> None:
-    """_get_fallback_scanner returns an initialised MalwareScanner."""
-    from app.workers.process_upload import _get_fallback_scanner
+    """get_fallback_scanner returns an initialised MalwareScanner."""
+    from app.workers.upload.scanner import get_fallback_scanner
 
     with patch.object(MalwareScanner, "initialize") as mock_init:
-        scanner = _get_fallback_scanner()
+        scanner = get_fallback_scanner()
         mock_init.assert_called_once()
     assert isinstance(scanner, MalwareScanner)
 

@@ -43,6 +43,13 @@ def _isolate_test_settings():
         settings.allow_all_domains = orig_allow_all
 
 
+@pytest.fixture(autouse=True)
+def _forget_cached_storage_usage(monkeypatch):
+    from app.core.storage import capacity
+
+    monkeypatch.setattr(capacity, "_cached_usage", None)
+
+
 @pytest.fixture(autouse=True, scope="session")
 def _fast_password_hashing():
     """bcrypt's production cost (12 rounds) costs ~250 ms per hash; tests don't need it."""

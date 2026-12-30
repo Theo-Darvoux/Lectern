@@ -8,8 +8,7 @@ from typing import Any
 import pytest
 from botocore.exceptions import ClientError
 
-from app.core.storage.backends import SeaweedFSBackend
-from app.core.storage.s3 import S3Backend
+from app.core.storage.backends.s3 import S3Backend
 
 
 class _ChunkedBody:
@@ -92,7 +91,7 @@ async def test_read_full_object_enforces_limit_across_short_reads(
 
     backend = S3Backend()
     monkeypatch.setattr(backend, "_client", lambda _cfg=None: _client_context(Client()))
-    monkeypatch.setattr("app.core.storage.s3._READ_FULL_OBJECT_MAX_BYTES", 8)
+    monkeypatch.setattr("app.core.storage.backends.s3._READ_FULL_OBJECT_MAX_BYTES", 8)
 
     with pytest.raises(ValueError, match="read_full_object limit"):
         await backend.read_full_object("key")
@@ -157,84 +156,3 @@ async def test_read_object_bytes_zero_count_avoids_storage(
     monkeypatch.setattr(backend, "_client", fail_client)
 
     assert await backend.read_object_bytes("key", 0) == b""
-
-
-@pytest.mark.asyncio
-async def test_seaweedfs_content_type_update_reuploads_raw_bytes(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    source_key = "files/example.bin"
-    payload = b"header-preservation"
-    body = _ChunkedBody([payload, b""])
-
-    class Client:
-        def __init__(self) -> None:
-            self.metadata: dict[str, Any] = {
-                "ContentLength": len(payload),
-                "ContentType": "application/octet-stream",
-                "ContentEncoding": "gzip",
-                "ContentDisposition": 'inline; filename="old.bin"',
-                "CacheControl": "public, max-age=86400",
-                "Metadata": {"owner": "lectern"},
-            }
-            self.uploaded = b""
-            self.pending_metadata: dict[str, Any] | None = None
-
-        async def head_object(self, **_kwargs: Any) -> dict[str, Any]:
-            return dict(self.metadata)
-
-        async def get_object(self, **_kwargs: Any) -> dict[str, Any]:
-            return {"Body": body}
-
-        async def create_multipart_upload(self, **kwargs: Any) -> dict[str, str]:
-            self.pending_metadata = {
-                "ContentLength": len(payload),
-                "ContentType": kwargs["ContentType"],
-                "ContentEncoding": kwargs.get("ContentEncoding"),
-                "ContentDisposition": kwargs.get("ContentDisposition"),
-                "CacheControl": kwargs.get("CacheControl"),
-                "Metadata": kwargs.get("Metadata", {}),
-            }
-            return {"UploadId": "rewrite-upload"}
-
-        async def upload_part(self, **kwargs: Any) -> dict[str, str]:
-            assert kwargs["UploadId"] == "rewrite-upload"
-            assert kwargs["PartNumber"] == 1
-            self.uploaded += bytes(kwargs["Body"])
-            return {"ETag": '"part-1"'}
-
-        async def complete_multipart_upload(self, **kwargs: Any) -> None:
-            assert kwargs["UploadId"] == "rewrite-upload"
-            assert kwargs["MultipartUpload"] == {"Parts": [{"PartNumber": 1, "ETag": '"part-1"'}]}
-            assert self.pending_metadata is not None
-            self.metadata = self.pending_metadata
-
-    client = Client()
-    backend = SeaweedFSBackend()
-    monkeypatch.setattr(backend, "_client", lambda _cfg=None: _client_context(client))
-    monkeypatch.setattr(
-        backend,
-        "_cfg",
-        lambda: {
-            "bucket": "test-bucket",
-            "endpoint": "localhost:8333",
-            "access_key": "key",
-            "secret_key": "secret",
-            "region": "us-east-1",
-            "use_ssl": False,
-            "public_endpoint": None,
-        },
-    )
-
-    await backend.update_object_content_type(source_key, "application/x-custom")
-
-    assert client.uploaded == payload
-    assert body.closed
-    assert client.metadata == {
-        "ContentLength": len(payload),
-        "ContentType": "application/x-custom",
-        "ContentEncoding": "gzip",
-        "ContentDisposition": 'inline; filename="old.bin"',
-        "CacheControl": "public, max-age=86400",
-        "Metadata": {"owner": "lectern"},
-    }

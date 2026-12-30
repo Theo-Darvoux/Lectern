@@ -33,7 +33,7 @@ from app.core.security.file_security._office import (
     _check_ole2_macros,
     _strip_ooxml_from_path,
 )
-from app.workers.process_upload import (
+from app.workers.upload.constants import (
     _overall,
 )
 from tests.image_helpers import strip_image_metadata

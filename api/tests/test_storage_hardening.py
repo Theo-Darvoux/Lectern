@@ -11,7 +11,7 @@ import pytest
 
 pytest.importorskip("aioboto3")
 
-from app.core.storage.s3 import MULTIPART_THRESHOLD, S3Backend
+from app.core.storage.backends.s3 import MULTIPART_THRESHOLD, S3Backend
 
 
 class _Body:

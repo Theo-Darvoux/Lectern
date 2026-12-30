@@ -13,9 +13,8 @@ import httpx
 import pytest
 from botocore.exceptions import ClientError
 
-from app.core.security.cas import hmac_cas_key
 from app.core.storage import facade
-from app.core.storage.s3 import MULTIPART_THRESHOLD
+from app.core.storage.backends.s3 import MULTIPART_THRESHOLD
 
 pytestmark = pytest.mark.integration
 
@@ -77,21 +76,13 @@ async def test_bytes_round_trip_metadata_and_info(storage_key: Any) -> None:
 
 
 @pytest.mark.asyncio
-async def test_direct_client_context_and_cas_existence(
+async def test_direct_client_context(
     seaweedfs_config: Any,
     storage_key: Any,
 ) -> None:
     async with facade.get_s3_client() as client:
         response = await client.head_bucket(Bucket=seaweedfs_config.bucket)
     assert response["ResponseMetadata"]["HTTPStatusCode"] == 200
-
-    payload = b"content-addressed-object"
-    sha256 = hashlib.sha256(payload).hexdigest()
-    cas_id = hmac_cas_key(sha256).split(":")[-1]
-    await facade.upload_file(payload, f"cas/{cas_id}")
-
-    assert await facade.cas_object_exists(sha256)
-    assert not await facade.cas_object_exists("0" * 64)
 
 
 @pytest.mark.asyncio
@@ -154,7 +145,7 @@ async def test_read_full_object_enforces_memory_bound(storage_key: Any) -> None:
     await facade.upload_file(_payload(4097), key)
 
     with (
-        patch("app.core.storage.s3._READ_FULL_OBJECT_MAX_BYTES", 4096),
+        patch("app.core.storage.backends.s3._READ_FULL_OBJECT_MAX_BYTES", 4096),
         pytest.raises(ValueError, match="read_full_object"),
     ):
         await facade.read_full_object(key)
@@ -195,45 +186,20 @@ async def test_streaming_body_reads_all_bytes(storage_key: Any) -> None:
 
 
 @pytest.mark.asyncio
-async def test_update_content_type_preserves_transport_headers(storage_key: Any) -> None:
-    key = storage_key("headers.bin")
-    await facade.upload_file(
-        b"header-preservation",
-        key,
-        content_type="application/octet-stream",
-        content_encoding="gzip",
-        content_disposition='inline; filename="old.bin"',
-    )
-
-    await facade.update_object_content_type(key, "application/x-custom")
-    headers = await facade.get_object_headers(key)
-
-    assert await facade.read_full_object(key) == b"header-preservation"
-    assert headers["content_type"] == "application/x-custom"
-    assert headers["content_encoding"] == "gzip"
-    assert headers["content_disposition"] == 'inline; filename="old.bin"'
-    assert headers["cache_control"] == "public, max-age=86400"
-
-
-@pytest.mark.asyncio
-async def test_copy_move_delete_and_existence(storage_key: Any) -> None:
+async def test_copy_delete_and_existence(storage_key: Any) -> None:
     source = storage_key("source.bin")
     copied = storage_key("copied.bin")
-    moved = storage_key("moved.bin")
-    payload = b"copy-and-move"
+    payload = b"copy-and-delete"
 
     await facade.upload_file(payload, source)
     await facade.copy_object(source, copied)
     assert await facade.read_full_object(source) == payload
     assert await facade.read_full_object(copied) == payload
 
-    await facade.move_object(copied, moved)
+    await facade.delete_object(copied)
+    await facade.delete_object(copied)
     assert not await facade.object_exists(copied)
-    assert await facade.read_full_object(moved) == payload
-
-    await facade.delete_object(moved)
-    await facade.delete_object(moved)
-    assert not await facade.object_exists(moved)
+    assert await facade.read_full_object(source) == payload
 
 
 @pytest.mark.asyncio
@@ -411,11 +377,11 @@ async def test_multipart_helper_rejects_small_part_size(
 
 
 @pytest.mark.asyncio
-async def test_cas_multipart_and_bidirectional_moves(
+async def test_cas_multipart_and_bidirectional_copies(
     tmp_path: Path,
     storage_key: Any,
 ) -> None:
-    """Exercise a multipart CAS write plus both move directions through real SeaweedFS."""
+    """Exercise a multipart CAS write plus copies out of and back into CAS through real SeaweedFS."""
     suffix = uuid.uuid4().hex
     payload = _payload(MULTIPART_THRESHOLD + 257_123)
     source = tmp_path / "cas-large.bin"
@@ -430,13 +396,15 @@ async def test_cas_multipart_and_bidirectional_moves(
     )
     assert await facade.read_full_object(cas_key) == payload
 
-    outside_key = storage_key("cas-move-out.bin")
-    await facade.move_object(cas_key, outside_key)
+    outside_key = storage_key("cas-copy-out.bin")
+    await facade.copy_object(cas_key, outside_key)
+    await facade.delete_object(cas_key)
     assert not await facade.object_exists(cas_key)
     assert await facade.read_full_object(outside_key) == payload
 
-    returned_cas_key = f"cas/cas-move-back-{suffix}"
-    await facade.move_object(outside_key, returned_cas_key)
+    returned_cas_key = f"cas/cas-copy-back-{suffix}"
+    await facade.copy_object(outside_key, returned_cas_key)
+    await facade.delete_object(outside_key)
     assert not await facade.object_exists(outside_key)
     assert await facade.read_full_object(returned_cas_key) == payload
 
@@ -550,15 +518,3 @@ async def test_invalid_credentials_are_rejected(
             await client.list_objects_v2(Bucket=seaweedfs_config.bucket)
 
     assert exc_info.value.response["ResponseMetadata"]["HTTPStatusCode"] in {401, 403}
-
-
-@pytest.mark.asyncio
-async def test_public_url_uses_path_style_endpoint(
-    seaweedfs_config: Any,
-    storage_key: Any,
-) -> None:
-    key = storage_key("public path/été.txt")
-    url = await facade.get_public_url(key)
-
-    assert url.startswith(f"{seaweedfs_config.endpoint_url}/{seaweedfs_config.bucket}/")
-    assert "public%20path/%C3%A9t%C3%A9.txt" in url

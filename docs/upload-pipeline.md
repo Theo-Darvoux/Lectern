@@ -42,7 +42,7 @@ A database `Upload` row is created with `status=pending` and a `quarantine_key` 
 
 `MAX_STORAGE_GB` limits the sum of two numbers:
 
-- **Stored bytes**, summed from PostgreSQL on each check. Each object key counts
+- **Stored bytes**, summed from PostgreSQL at most every 5 seconds per process. Each object key counts
   once, however many material versions, uploads or QCM drafts share it. Deleted
   versions count until cleanup removes their object. Thumbnails are not counted.
 - **Reservations**, held in Redis for uploads that are not stored yet. They are
@@ -51,8 +51,9 @@ A database `Upload` row is created with `status=pending` and a `quarantine_key` 
   deleted.
 
 An upload over the limit is rejected with the `STORAGE_FULL` error code. The limit
-is soft: an upload that finishes at the exact moment of another check can be missed
-by that one check, but the next check counts it.
+is soft: uploads that finish within the same 5 seconds can be missed, so it can be
+slightly exceeded. The next sum counts them. Space freed by a deletion is also seen
+after 5 seconds at most.
 
 ### 2. Transfer
 

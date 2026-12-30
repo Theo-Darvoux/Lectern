@@ -106,7 +106,7 @@ class Settings(BaseSettings):
 
     # Object-storage backend selector. All backends speak S3, but each carries a
     # few quirks (checksum handling, presigned-PUT host rewriting). Switching is
-    # env-only — see app/core/storage/backends.py.
+    # env-only — see app/core/storage/backends/vendors.py.
     #   r2        — Cloudflare R2 (default; current production)
     #   seaweedfs — self-hosted SeaweedFS
     #   garage    — self-hosted Garage

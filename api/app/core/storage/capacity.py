@@ -37,6 +37,9 @@ _STORAGE_RESERVATION_KEYS = [
     _STORAGE_RESERVATION_TOTAL,
 ]
 _STORAGE_RESERVATION_TTL = 3 * 3600
+# The sum takes about 70 ms with 50,000 versions, and a batch ZIP checks every file.
+_USAGE_CACHE_SECONDS = 5.0
+_cached_usage: tuple[float, int] | None = None  # (monotonic deadline, bytes)
 
 
 async def get_storage_usage(db: AsyncSession) -> int:
@@ -63,6 +66,14 @@ async def get_storage_usage(db: AsyncSession) -> int:
     return int(usage or 0)
 
 
+async def _recent_storage_usage(db: AsyncSession) -> int:
+    global _cached_usage
+    if _cached_usage is None or time.monotonic() >= _cached_usage[0]:
+        usage = await get_storage_usage(db)
+        _cached_usage = (time.monotonic() + _USAGE_CACHE_SECONDS, usage)
+    return _cached_usage[1]
+
+
 async def reserve_storage_limit(
     size_bytes: int,
     reservation_id: str,
@@ -73,16 +84,16 @@ async def reserve_storage_limit(
 ) -> None:
     """Atomically reserve global capacity for an in-flight upload.
 
-    An upload that commits and releases its reservation between the sum and the
-    script is missed by this one check. The next check sees it, so the overshoot
-    never accumulates.
+    Each process reuses its sum for a few seconds. Uploads that commit and release
+    their reservation meanwhile are missed, so the limit can be slightly exceeded.
+    The next sum counts them, so the overshoot never accumulates.
     """
     if ttl_seconds <= 0:
         raise ValueError("reservation TTL must be positive")
     if not settings.max_storage_gb:
         return
 
-    usage = await get_storage_usage(db)
+    usage = await _recent_storage_usage(db)
     max_bytes = int(settings.max_storage_gb * 1024 * 1024 * 1024)
     now = int(time.time())
     try:

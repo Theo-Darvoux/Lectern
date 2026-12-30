@@ -73,9 +73,11 @@ def effects() -> Iterator[dict[str, AsyncMock]]:
     with (
         patch("app.workers.upload.pipeline.UploadCacheRepository.emit_event", mocks["emit"]),
         patch("app.workers.upload.pipeline.release_storage_reservation", mocks["release"]),
-        patch(f"{module}._trigger_pending_auto_merges", mocks["merge"]),
+        patch(f"{module}.trigger_pending_auto_merges", mocks["merge"]),
         patch(f"{module}.UploadWorkerRepository.maybe_dispatch_webhook", mocks["webhook"]),
-        patch(f"{module}.redis_lock", lambda *_args, **_kwargs: nullcontext()),
+        patch(
+            "app.workers.upload.lifecycle_lock.redis_lock", lambda *_args, **_kwargs: nullcontext()
+        ),
     ):
         yield mocks
 

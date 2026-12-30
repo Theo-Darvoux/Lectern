@@ -19,7 +19,7 @@ from redis.asyncio import Redis
 import app.core.database.redis as redis_core
 from app.config import settings
 from app.core.storage import facade
-from app.core.storage.backends import SeaweedFSBackend
+from app.core.storage.backends.vendors import SeaweedFSBackend
 
 
 @dataclass(frozen=True)

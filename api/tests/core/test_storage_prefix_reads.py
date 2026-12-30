@@ -10,7 +10,7 @@ import pytest
 from aiohttp import ClientSession, web
 from botocore.exceptions import ClientError
 
-from app.core.storage.s3 import S3Backend
+from app.core.storage.backends.s3 import S3Backend
 
 
 class _AiohttpBody:

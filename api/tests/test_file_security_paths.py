@@ -847,14 +847,13 @@ class TestTempFileLeakProtection:
         strip_res_path.write_bytes(b"stripped data")
 
         ctx = MagicMock()
-        ctx.scanner = MagicMock()
+        ctx.scanner = MagicMock(scan_file_path=AsyncMock(side_effect=scan_res_exc))
 
-        # Parallel tasks return (scan_res_exc, strip_res_path)
+        # The scan fails while sanitization succeeds.
         with patch(
-            "app.workers.upload.stages.scan_strip.parallel_tasks", new_callable=AsyncMock
-        ) as mock_tasks:
-            mock_tasks.return_value = [scan_res_exc, strip_res_path]
-
+            "app.workers.upload.stages.scan_strip.strip_metadata_file",
+            AsyncMock(return_value=strip_res_path),
+        ):
             # Make sure strip_res_path exists
             assert strip_res_path.exists()
 

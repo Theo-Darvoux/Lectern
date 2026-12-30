@@ -106,7 +106,7 @@ async def test_download_file_with_hash_optimization(fake_redis_setup, tmp_path):
     mock_s3 = AsyncMock()
     mock_s3.get_object.return_value = {"Body": mock_body}
 
-    with patch("app.core.storage.s3.S3Backend.get_s3_client") as m_get_client:
+    with patch("app.core.storage.backends.s3.S3Backend.get_s3_client") as m_get_client:
         m_get_client.return_value.__aenter__.return_value = mock_s3
 
         sha256 = await download_file_with_hash("some-key", dest)

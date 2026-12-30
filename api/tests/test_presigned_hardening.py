@@ -107,7 +107,7 @@ async def test_generate_presigned_put_includes_content_length():
 
     from app.core.storage.facade import generate_presigned_put
 
-    with patch("app.core.storage.s3.S3Backend.get_s3_client") as mock_ctx:
+    with patch("app.core.storage.backends.s3.S3Backend.get_s3_client") as mock_ctx:
         mock_ctx.return_value.__aenter__ = AsyncMock(return_value=mock_client)
         mock_ctx.return_value.__aexit__ = AsyncMock(return_value=False)
         await generate_presigned_put(
