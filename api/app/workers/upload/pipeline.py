@@ -32,7 +32,7 @@ from app.workers.retry import retry_unless_exhausted
 from app.workers.upload.cache_repo import UploadCacheRepository
 from app.workers.upload.constants import _STAGE_TOTAL, _STAGES, UPLOAD_RETRY_DELAYS, _overall
 from app.workers.upload.context import WorkerContext
-from app.workers.upload.exceptions import UploadError
+from app.workers.upload.exceptions import UploadCancelledError, UploadError
 from app.workers.upload.lifecycle_lock import upload_lifecycle_guard
 from app.workers.upload.post_scan_job import post_scan_job_kwargs
 from app.workers.upload.repository import UploadWorkerRepository
@@ -292,8 +292,7 @@ class UploadPipeline:
         redis_cancelled = await self.cache.is_cancelled(cancel_key)
         if redis_cancelled or await self.repo.is_upload_cancelled(self.upload_id):
             await self._cancel_current_upload(where)
-            # We raise a special error to stop execution but it's handled gracefully
-            raise UploadError(UploadStatus.FAILED, "Upload cancelled by user")
+            raise UploadCancelledError
 
     async def _fast_finalize_and_enqueue_post_scan(self) -> None:
         """Publish CLEAN and schedule follow-up work without losing cancellation."""
@@ -380,7 +379,7 @@ class UploadPipeline:
                 f"{UPLOAD_QUOTA_PREFIX}{self.user_id}",
                 f"staging:{self.user_id}:{self.upload_id}",
             )
-            raise UploadError(UploadStatus.FAILED, "Upload cancelled by user")
+            raise UploadCancelledError
 
         return {
             "file_key": final_res.final_key,
@@ -485,9 +484,9 @@ class UploadPipeline:
             )
             await self._run_stages()
 
+        except UploadCancelledError:
+            return
         except UploadError as exc:
-            if "cancelled" in exc.detail:
-                return  # Already handled
             self._record_pipeline_metrics(
                 "malicious" if exc.status == UploadStatus.MALICIOUS else "failed"
             )

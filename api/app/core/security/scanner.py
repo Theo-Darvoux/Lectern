@@ -8,7 +8,7 @@ import yara
 from app.config import settings
 from app.core.common.exceptions import BadRequestError, ServiceUnavailableError
 from app.core.security.isolated_parser import scan_yara_isolated
-from app.core.security.processing_paths import make_processing_temp_path
+from app.core.security.processing_paths import COMPILED_RULES_PREFIX, make_processing_temp_path
 
 logger = logging.getLogger(__name__)
 
@@ -44,7 +44,7 @@ class MalwareScanner:
             raise RuntimeError(f"No YARA rule files (*.yar, *.yara) found in {rules_dir}")
 
         self.rules = yara.compile(filepaths=rule_files)
-        compiled_path = make_processing_temp_path(suffix=".yarac", prefix="yara-rules-")
+        compiled_path = make_processing_temp_path(suffix=".yarac", prefix=COMPILED_RULES_PREFIX)
         try:
             self.rules.save(str(compiled_path))
         except BaseException:

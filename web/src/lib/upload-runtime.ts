@@ -6,7 +6,7 @@
  * independent of which component started them.
  */
 
-import { apiRequest } from "@/lib/api-client";
+import { cancelServerUpload } from "@/lib/upload-cancel";
 import { logicalFileSize, trackExistingUpload, uploadFile } from "@/lib/upload-client";
 import { isMalwareUploadErrorMessage, localizeUploadError } from "@/lib/upload-errors";
 import { titleFromFilename, useUploadQueue, type QueueItem } from "@/lib/upload-queue";
@@ -32,7 +32,6 @@ const controllers = new Map<string, AbortController>();
 const speeds = new Map<string, SpeedEntry>();
 let waiting: string[] = [];
 let activeTransfers = 0;
-let processingResumed = false;
 
 const queue = () => useUploadQueue.getState();
 const findItem = (clientId: string) => queue().items.find((item) => item.clientId === clientId);
@@ -96,6 +95,7 @@ function completeItem(clientId: string, result: Awaited<ReturnType<typeof upload
         mimeType: result.mime_type,
         wasCompressed,
         quarantineKey: undefined,
+        upload: { id: result.uploadId, uploadedAt: current?.transferredAt ?? Date.now() },
         // A title the user never edited follows the server-corrected name.
         title: current?.title === titleFromFilename(current?.fileName ?? "")
             ? titleFromFilename(result.correctedName)
@@ -147,7 +147,7 @@ async function runTransfer(item: QueueItem, file: File, t: Translate): Promise<v
             onTusUrlAvailable: (tusUrl) => queue().updateItem(clientId, { tusUrl }),
             onMultipartStarted: (multipartUploadId) => queue().updateItem(clientId, { multipartUploadId }),
             onTransferred: (quarantineKey) => {
-                queue().updateItem(clientId, { quarantineKey });
+                queue().updateItem(clientId, { quarantineKey, transferredAt: Date.now() });
                 updateUploadTelemetry(clientId, { bps: undefined, etaSec: undefined });
                 releaseSlot();
             },
@@ -175,7 +175,7 @@ async function followProcessing(item: QueueItem, t: Translate): Promise<void> {
     const controller = new AbortController();
     controllers.set(clientId, controller);
     try {
-        const result = await trackExistingUpload(quarantineKey, {
+        const result = await trackExistingUpload(quarantineKey, item.uploadId, {
             onProgress: (progress) => updateUploadTelemetry(clientId, { progress }),
             onStatusUpdate: (processingStatus, stageIndex, stageTotal) =>
                 updateUploadTelemetry(clientId, { processingStatus, stageIndex, stageTotal }),
@@ -190,12 +190,12 @@ async function followProcessing(item: QueueItem, t: Translate): Promise<void> {
     }
 }
 
-/** Reconnect rows whose bytes were stored before a page reload. Runs once per page. */
+/** Reconnect rows whose bytes were stored before a page reload. */
 export function resumeProcessingAfterReload(t: Translate): void {
-    if (processingResumed) return;
-    processingResumed = true;
     for (const item of queue().items) {
-        if (item.status === "uploading" && item.quarantineKey) void followProcessing(item, t);
+        if (item.status === "uploading" && item.quarantineKey && !controllers.has(item.clientId)) {
+            void followProcessing(item, t);
+        }
     }
 }
 
@@ -230,16 +230,6 @@ export function pauseUpload(clientId: string): void {
     controllers.get(clientId)?.abort();
 }
 
-function cancelOnServer(item: QueueItem): void {
-    const cancel = item.tusUrl
-        ? apiRequest(item.tusUrl, { method: "DELETE", headers: { "Tus-Resumable": "1.0.0" } })
-        : item.multipartUploadId
-          ? apiRequest(`/upload/presigned-multipart/${encodeURIComponent(item.multipartUploadId)}`, { method: "DELETE" })
-          : apiRequest(`/upload/${encodeURIComponent(item.uploadId)}`, { method: "DELETE" });
-    // Cleanup jobs reclaim anything this best-effort request does not reach.
-    cancel.catch(() => { });
-}
-
 /** Remove a row the user no longer wants, releasing its server resources. */
 export function removeUpload(clientId: string): void {
     const item = findItem(clientId);
@@ -249,7 +239,7 @@ export function removeUpload(clientId: string): void {
     clearUploadTelemetry(clientId);
     queue().removeItem(clientId);
     const reachedServer = item && (item.status !== "pending" || item.tusUrl || item.multipartUploadId);
-    if (item && !item.folderName && reachedServer) cancelOnServer(item);
+    if (item && !item.folderName && reachedServer) cancelServerUpload(item);
 }
 
 /** Drop a row whose upload now belongs to the draft. */
@@ -267,7 +257,7 @@ if (typeof window !== "undefined") {
         }
     });
 
-    // An emptied queue (logout, or the last row leaving) has nothing left to run.
+    // An emptied queue (logout, another account, or the last row leaving) has nothing left to run.
     useUploadQueue.subscribe((state, previous) => {
         if (previous.items.length === 0 || state.items.length > 0) return;
         controllers.forEach((controller) => controller.abort());

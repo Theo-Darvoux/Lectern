@@ -1,5 +1,8 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { cancelServerUpload } from "./upload-cancel";
 import { isExpired, useStagingStore, type Operation } from "./staging-store";
+
+vi.mock("./upload-cancel", () => ({ cancelServerUpload: vi.fn() }));
 
 const store = () => useStagingStore.getState();
 const ops = () => store().operations.map((entry) => entry.operation);
@@ -18,8 +21,16 @@ const createMat = (temp_id: string, directory_id: string | null = null): Operati
   type: "document",
 });
 
+const createFile = (temp_id: string, uploadId: string, uploadedAt = Date.now()): Operation => ({
+  ...(createMat(temp_id) as Extract<Operation, { op: "create_material" }>),
+  file_key: `cas/${uploadId}`,
+  upload: { id: uploadId, uploadedAt },
+});
+const cancelled = () => vi.mocked(cancelServerUpload).mock.calls.map(([upload]) => upload.uploadId);
+
 describe("staging store", () => {
   beforeEach(() => {
+    vi.mocked(cancelServerUpload).mockClear();
     useStagingStore.setState({ operations: [], ownerId: null, _tempCounter: 0 });
   });
 
@@ -110,6 +121,36 @@ describe("staging store", () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it("counts the expiry from the upload, not from the addition to the draft", () => {
+    store().addOperation(createFile("$mat-1", "u1", Date.now() - 49 * 60 * 60 * 1000));
+    expect(isExpired(store().operations[0])).toBe(true);
+  });
+
+  it("cancels the uploads of a discarded draft", () => {
+    store().addOperations([
+      createFile("$mat-1", "u1"),
+      { op: "edit_material", material_id: "m", file_key: "uploads/user/u2/notes.txt" },
+      createDir("$dir-1"),
+    ]);
+    store().clearOperations();
+    expect(cancelled()).toEqual(["u1", "u2"]);
+  });
+
+  it("cancels the upload of a removed or replaced file only", () => {
+    store().addOperations([createFile("$mat-1", "u1"), createFile("$mat-2", "u2"), createFile("$mat-3", "u3")]);
+    const [first, second] = store().operations;
+    store().removeOperation(first.id);
+    store().updateOperation(second.id, createFile("$mat-2", "u4"));
+    expect(cancelled()).toEqual(["u1", "u2"]);
+  });
+
+  it("keeps the uploads of submitted entries", () => {
+    store().addOperation(createFile("$mat-1", "u1"));
+    store().settleOperations(store().operations.map((entry) => entry.id));
+    expect(ops()).toEqual([]);
+    expect(cancelServerUpload).not.toHaveBeenCalled();
   });
 
   it("reports an update of an entry that no longer exists", () => {

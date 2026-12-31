@@ -116,6 +116,7 @@ def test_python_runtime_mount_does_not_expose_the_project_root(
         "PATH",
         "PYTHONPATH",
         "LD_LIBRARY_PATH",
+        "ALLOW_EXTERNAL_DOCUMENT_LINKS",
     }
     assert python_environment["PYTHONPATH"].split(":")[0] == "/opt/lectern-python"
     _reset_bwrap_cache()

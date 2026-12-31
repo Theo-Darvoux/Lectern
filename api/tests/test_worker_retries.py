@@ -23,14 +23,13 @@ def test_retry_helper_uses_each_delay_once_then_returns() -> None:
 def test_retried_jobs_stay_within_the_arq_attempt_limit() -> None:
     from arq.worker import Worker
 
-    from app.workers import process_upload_post_scan, webhook_dispatch
+    from app.workers import process_upload_post_scan
     from app.workers.upload.constants import UPLOAD_RETRY_DELAYS
 
     limit = Worker.__init__.__kwdefaults__["max_tries"]
     for delays in (
         UPLOAD_RETRY_DELAYS,
         process_upload_post_scan._RETRY_DELAYS,
-        webhook_dispatch._RETRY_DELAYS,
         storage_ops._RETRY_DELAYS,
     ):
         assert len(delays) + 1 <= limit

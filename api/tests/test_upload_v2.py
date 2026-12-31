@@ -132,7 +132,6 @@ async def test_worker_startup_initialises_scanner() -> None:
     ctx: dict = {}
     with (
         patch("shutil.which", return_value="/usr/bin/bwrap"),
-        patch.dict("sys.modules", {"oletools": MagicMock(), "oletools.olevba": MagicMock()}),
         patch.object(MalwareScanner, "initialize"),
         patch("app.workers.settings.init_arq_pool", new_callable=AsyncMock),
     ):
@@ -151,7 +150,6 @@ async def test_worker_startup_initialises_arq_pool() -> None:
     mock_init_arq = AsyncMock()
     with (
         patch("shutil.which", return_value="/usr/bin/bwrap"),
-        patch.dict("sys.modules", {"oletools": MagicMock(), "oletools.olevba": MagicMock()}),
         patch.object(MalwareScanner, "initialize"),
         patch("app.workers.settings.init_arq_pool", mock_init_arq),
     ):
@@ -168,7 +166,6 @@ async def test_worker_startup_arq_pool_failure_is_soft() -> None:
     ctx: dict = {}
     with (
         patch("shutil.which", return_value="/usr/bin/bwrap"),
-        patch.dict("sys.modules", {"oletools": MagicMock(), "oletools.olevba": MagicMock()}),
         patch.object(MalwareScanner, "initialize"),
         patch("app.workers.settings.init_arq_pool", side_effect=ConnectionError("redis down")),
     ):

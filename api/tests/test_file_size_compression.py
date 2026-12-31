@@ -69,7 +69,6 @@ async def test_post_scan_preserves_immutable_cas_metadata_in_db_and_cache():
         repo_instance = mock_repo.return_value
         repo_instance.update_processing_status = AsyncMock()
         repo_instance.get_auth_config = AsyncMock(return_value={})
-        repo_instance.maybe_dispatch_webhook = AsyncMock()
 
         await process_upload_post_scan(
             ctx,

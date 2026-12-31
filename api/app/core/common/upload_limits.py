@@ -73,7 +73,6 @@ def upload_size_limit(
         "application/epub+zip": document_limit,
         "image/vnd.djvu": document_limit,
         "application/vnd.anki": document_limit,
-        "application/msword": office_limit,
     }
     if normalized in exact_limits:
         return exact_limits[normalized], False
@@ -84,7 +83,6 @@ def upload_size_limit(
         ("video/", _configured_bytes("max_video_size_mb", settings.max_video_size_mb, config)),
         ("text/", text_limit),
         ("application/vnd.openxmlformats", office_limit),
-        ("application/vnd.ms-", office_limit),
     )
 
     for prefix, limit in prefix_limits:

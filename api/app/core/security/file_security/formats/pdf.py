@@ -150,6 +150,15 @@ def _walk_form_fields(fields: pikepdf.Array, depth: int = 0) -> None:
             _walk_form_fields(kids, depth + 1)
 
 
+def _outline_link(node: pikepdf.Dictionary, key: str) -> pikepdf.Dictionary | None:
+    target = node.get(key)
+    if target is None:
+        return None
+    if not isinstance(target, pikepdf.Dictionary):
+        raise ValueError(f"PDF contains a malformed outline link: {key}")
+    return cast(pikepdf.Dictionary, target)
+
+
 def _walk_outline_actions(
     node: pikepdf.Dictionary,
     *,
@@ -157,48 +166,46 @@ def _walk_outline_actions(
     depth: int = 0,
     seen: set[tuple[int, int]] | None = None,
 ) -> None:
-    """Validate or strip actions from the linked outline tree."""
+    """Validate or strip actions from ``node``, its following siblings and their children.
+
+    Siblings are followed in a loop: only nesting counts towards the maximum depth.
+    """
     if depth > MAX_OUTLINE_DEPTH:
         raise ValueError("PDF outline tree exceeds the maximum safe depth")
     if seen is None:
         seen = set()
 
-    if getattr(node, "is_indirect", False):
-        try:
-            objgen = (int(node.objgen[0]), int(node.objgen[1]))
-            if objgen != (0, 0):
-                if objgen in seen:
-                    return
-                seen.add(objgen)
-        except (ValueError, TypeError, AttributeError):
-            pass
-
-    if strip:
-        if "/AA" in node:
-            del node["/AA"]
-        action = node.get("/A")
-        if isinstance(action, pikepdf.Dictionary):
+    current: pikepdf.Dictionary | None = node
+    while current is not None:
+        if getattr(current, "is_indirect", False):
             try:
-                _validate_interactive_action(action, context="outline")
-            except ValueError:
-                del node["/A"]
-        elif action is not None:
-            del node["/A"]
-    else:
-        _check_interactive_actions(node, context="outline")
+                objgen = (int(current.objgen[0]), int(current.objgen[1]))
+                if objgen != (0, 0):
+                    if objgen in seen:
+                        return
+                    seen.add(objgen)
+            except (ValueError, TypeError, AttributeError):
+                pass
 
-    for key in ("/First", "/Next", "/Last"):
-        child = node.get(key)
-        if child is None:
-            continue
-        if not isinstance(child, pikepdf.Dictionary):
-            raise ValueError(f"PDF contains a malformed outline link: {key}")
-        _walk_outline_actions(
-            cast(pikepdf.Dictionary, child),
-            strip=strip,
-            depth=depth + 1,
-            seen=seen,
-        )
+        if strip:
+            if "/AA" in current:
+                del current["/AA"]
+            action = current.get("/A")
+            if isinstance(action, pikepdf.Dictionary):
+                try:
+                    _validate_interactive_action(action, context="outline")
+                except ValueError:
+                    del current["/A"]
+            elif action is not None:
+                del current["/A"]
+        else:
+            _check_interactive_actions(current, context="outline")
+
+        for key in ("/First", "/Last"):
+            child = _outline_link(current, key)
+            if child is not None:
+                _walk_outline_actions(child, strip=strip, depth=depth + 1, seen=seen)
+        current = _outline_link(current, "/Next")
 
 
 def _strip_interactive_actions(node: pikepdf.Dictionary, depth: int = 0) -> None:
@@ -292,6 +299,11 @@ def _uses_dct_filter(stream_filter: object) -> bool:
 def _strip_pdf_object_metadata(pdf: pikepdf.Pdf) -> None:
     """Remove metadata references and scrub every indirect JPEG stream."""
     for raw_object in pdf.objects:
+        if isinstance(raw_object, pikepdf.Dictionary | pikepdf.Stream):
+            # Attached files. Their streams often have no /Type, so drop the references.
+            for key in ("/AF", "/EF"):
+                if key in raw_object:
+                    del raw_object[key]
         if isinstance(raw_object, pikepdf.Stream):
             if "/Metadata" in raw_object:
                 del raw_object["/Metadata"]

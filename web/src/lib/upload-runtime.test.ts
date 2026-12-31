@@ -33,6 +33,7 @@ vi.mock("@/lib/upload-client", () => ({
 const t = (key: string) => key;
 
 const RESULT = {
+  uploadId: "server-a",
   file_key: "cas/a",
   size: 10,
   original_size: 10,
@@ -200,12 +201,29 @@ describe("upload runtime", () => {
 
   it("reconnects to processing after a reload without the file", async () => {
     vi.mocked(trackExistingUpload).mockResolvedValueOnce(RESULT);
-    useUploadQueue.getState().addItems([row("a", { status: "uploading", quarantineKey: "quarantine/a" })]);
+    useUploadQueue.getState().addItems([
+      row("a", { status: "uploading", quarantineKey: "quarantine/a", transferredAt: 5 }),
+    ]);
 
+    resumeProcessingAfterReload(t);
     resumeProcessingAfterReload(t);
     await flush();
 
-    expect(trackExistingUpload).toHaveBeenCalledWith("quarantine/a", expect.anything());
-    expect(statusOf("a")).toBe("done");
+    expect(trackExistingUpload).toHaveBeenCalledOnce();
+    expect(trackExistingUpload).toHaveBeenCalledWith("quarantine/a", "upload-a", expect.anything());
+    expect(useUploadQueue.getState().items[0]).toMatchObject({
+      status: "done",
+      upload: { id: "server-a", uploadedAt: 5 },
+    });
+  });
+
+  it("stops the transfers of an account when another one signs in", () => {
+    useUploadQueue.getState().activateOwner("alice");
+    enqueue(["a", "b", "c", "d", "e"]);
+
+    useUploadQueue.getState().activateOwner("bob");
+
+    expect([...running.values()].every(({ options }) => options.signal?.aborted)).toBe(true);
+    expect(running.has("e")).toBe(false);
   });
 });

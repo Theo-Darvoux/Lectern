@@ -293,3 +293,63 @@ async def test_consumed_claim_outlives_its_expiry_while_its_contribution_is_open
 
     kept = set(await db_session.scalars(select(CasStagingClaim.file_key)))
     assert kept == {"cas/recent", "cas/open"}
+
+
+async def test_thumbnail_of_an_open_contribution_is_neither_reported_nor_pruned(
+    db_session: AsyncSession,
+) -> None:
+    from app.services import storage_reconciliation
+
+    db_session.add_all(
+        [
+            _upload(status="clean", thumbnail_key="thumbnails/held.webp", cas_ref_count=1),
+            _upload(status="failed", thumbnail_key="thumbnails/released.webp", cas_ref_count=0),
+        ]
+    )
+    await db_session.commit()
+    keys = ["thumbnails/held.webp", "thumbnails/released.webp"]
+
+    async def objects() -> AsyncIterator[dict[str, Any]]:
+        for key in keys:
+            yield {"Key": key, "Size": 1}
+
+    delete = AsyncMock()
+    with (
+        patch.object(storage_reconciliation, "list_objects", objects),
+        patch.object(storage_reconciliation, "delete_object", delete),
+    ):
+        drift = await storage_reconciliation.find_storage_drift(db_session)
+        await storage_reconciliation.prune_orphaned_keys(db_session, keys)
+
+    assert [orphan["key"] for orphan in drift["orphans"]["thumbnails"]] == [
+        "thumbnails/released.webp"
+    ]
+    delete.assert_awaited_once_with("thumbnails/released.webp")
+
+
+async def test_contributions_expire_after_the_configured_delay(
+    storage: dict[str, Any],
+    db_session: AsyncSession,
+    fake_redis_setup: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from app.models.pull_request import PRStatus, PullRequest
+    from tests.test_materials import _create_user
+
+    user = await _create_user(db_session)
+    now = datetime.now(UTC)
+    recent, stale = (
+        PullRequest(
+            title="open", author_id=user.id, payload=[], updated_at=now - timedelta(days=days)
+        )
+        for days in (10, 20)
+    )
+    db_session.add_all([recent, stale])
+    await db_session.commit()
+    monkeypatch.setattr(cleanup.settings, "pr_expiry_days", 14)
+
+    await cleanup.cleanup_uploads({"redis": fake_redis_setup})
+
+    await db_session.refresh(recent)
+    await db_session.refresh(stale)
+    assert (recent.status, stale.status) == (PRStatus.OPEN, PRStatus.REJECTED)

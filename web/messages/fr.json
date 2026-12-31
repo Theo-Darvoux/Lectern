@@ -759,6 +759,11 @@
     "folderEmpty": "Le dossier est vide ou ne contient aucun fichier supporté.",
     "noValidFiles": "Aucun fichier valide dans le dossier.",
     "filesSkipped": "{count, plural, =1 {# fichier ignoré} other {# fichiers ignorés}} — {errors}",
+    "skipReasons": {
+      "tooDeep": "trop de dossiers imbriqués",
+      "fileUnreadable": "fichier illisible",
+      "folderUnreadable": "dossier illisible"
+    },
     "maxFilesPerBatch": "Maximum {count} fichiers par lot",
     "onlyAddingCapped": "Ajout de seulement {count} fichier(s) — la limite par lot est de {limit}",
     "failedToReadDropped": "Échec de la lecture des éléments déposés",
@@ -796,6 +801,7 @@
       "network": "Connexion perdue. Vérifiez votre réseau et réessayez.",
       "rateLimited": "Trop de téléversements pour le moment. Patientez puis réessayez.",
       "notAllowed": "Vous n'êtes pas autorisé à téléverser ce fichier. Reconnectez-vous et réessayez.",
+      "rejected": "Le serveur a refusé ce téléversement. Réessayez ou choisissez un autre fichier.",
       "server": "Le serveur n'a pas pu terminer ce téléversement. Réessayez dans un instant.",
       "ERR_FILE_TOO_LARGE": "Ce fichier dépasse la taille maximale pour son type.",
       "ERR_FILENAME_TOO_LONG": "Ce nom de fichier est trop long. Renommez le fichier et réessayez.",
@@ -804,13 +810,13 @@
       "ERR_SVG_UNSAFE": "Ce SVG contient du contenu dangereux et a été rejeté.",
       "ERR_SCAN_UNAVAILABLE": "L'analyse de sécurité est temporairement indisponible. Réessayez dans quelques minutes.",
       "ERR_QUOTA_EXCEEDED": "Vous avez trop de téléversements récents. Ils se libèrent lorsque vos contributions sont traitées, ou après 25 heures.",
+      "ERR_DAILY_LIMIT": "Vous avez atteint la limite quotidienne de téléversements. Réessayez demain.",
       "ERR_STORAGE_FULL": "L'espace de stockage est plein. Contactez un administrateur.",
       "ERR_PROCESSING_FAILED": "Le traitement a échoué. Réessayez, et contactez le support si le problème persiste.",
       "ERR_FILE_UNREADABLE": "Ce fichier est endommagé et n'a pas pu être lu.",
       "ERR_PROCESSING_TIMEOUT": "Le traitement prend trop de temps. Consultez l'historique des envois pour connaître son état."
     },
-    "reAttachMismatch": "Ce n'est pas le même fichier. Choisissez le fichier d'origine.",
-    "uploadFailed": "Échec de l'envoi"
+    "reAttachMismatch": "Ce n'est pas le même fichier. Choisissez le fichier d'origine."
   },
   "PRWizard": {
     "createDirectory": "Créer un dossier",

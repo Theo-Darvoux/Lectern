@@ -11,20 +11,35 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from app.core.common.upload_limits import maximum_upload_size_bytes
-from app.core.media.mimetypes import OLE2_MIME_TYPES, ZIP_MIME_TYPES
+from app.core.media.mimetypes import DJVU_MIME_TYPE, ZIP_MIME_TYPES
 from app.core.security.file_security._concurrency import (
     DEFAULT_GUARD_ACQUIRE_SECONDS,
     image_guard,
     run_managed_subprocess,
 )
-from app.core.security.file_security.errors import EXIT_UNREADABLE_FILE, UnreadableFileError
+from app.core.security.file_security.errors import (
+    EXIT_OUT_OF_MEMORY,
+    EXIT_UNREADABLE_FILE,
+    UnreadableFileError,
+)
 from app.core.security.processing_paths import make_processing_temp_dir, make_processing_temp_path
+from app.core.security.sandbox import rewrite_size_limit
 
 
 def _child_error_detail(stderr: bytes) -> str:
     """Return the child's error message without its log lines, which name temp paths."""
     lines = stderr.decode(errors="replace").strip().splitlines()
     return lines[-1][:2000].strip() if lines else ""
+
+
+def _raise_if_interrupted(returncode: int) -> None:
+    """Raise RuntimeError when the child was stopped before it could judge the file.
+
+    Bubblewrap reports a child killed by a signal as 128 plus the signal number. A
+    negative status means Bubblewrap itself was killed.
+    """
+    if returncode < 0 or returncode >= 128 or returncode == EXIT_OUT_OF_MEMORY:
+        raise RuntimeError(f"Isolated parser was interrupted (status {returncode})")
 
 
 @dataclass(frozen=True)
@@ -45,9 +60,8 @@ class IsolatedZipEntry:
 
 def requires_isolated_sanitization(mime_type: str) -> bool:
     return (
-        (mime_type.startswith("image/") and mime_type != "image/svg+xml")
+        (mime_type.startswith("image/") and mime_type not in {"image/svg+xml", DJVU_MIME_TYPE})
         or mime_type == "application/pdf"
-        or mime_type in OLE2_MIME_TYPES
         or mime_type in ZIP_MIME_TYPES
     )
 
@@ -77,6 +91,7 @@ async def inspect_upload(
         python_runtime=True,
         check=False,
     )
+    _raise_if_interrupted(result.returncode)
     if result.returncode != 0:
         detail = _child_error_detail(result.stderr)
         raise ValueError(detail or "Isolated upload inspection failed")
@@ -101,7 +116,7 @@ async def sanitize_upload(
     *,
     mime_type: str,
     timeout: int = 60,
-    queue_timeout: float = 0.0,
+    queue_timeout: float = DEFAULT_GUARD_ACQUIRE_SECONDS,
 ) -> Path:
     """Sanitize hostile structured bytes and return a parent-owned output file.
 
@@ -111,7 +126,7 @@ async def sanitize_upload(
     work_dir = make_processing_temp_dir(prefix="parser-sanitize-")
     output_path = make_processing_temp_path(suffix=file_path.suffix, prefix="sanitized-")
     try:
-        async with image_guard(acquire_timeout=max(DEFAULT_GUARD_ACQUIRE_SECONDS, queue_timeout)):
+        async with image_guard(acquire_timeout=queue_timeout):
             result = await run_managed_subprocess(
                 [
                     str(Path(sys.executable).resolve()),
@@ -128,8 +143,10 @@ async def sanitize_upload(
                 timeout=timeout,
                 queue_timeout=queue_timeout,
                 python_runtime=True,
+                file_size_limit_bytes=rewrite_size_limit(file_path),
                 check=False,
             )
+        _raise_if_interrupted(result.returncode)
         if result.returncode == EXIT_UNREADABLE_FILE:
             raise UnreadableFileError(_child_error_detail(result.stderr))
         if result.returncode != 0:
@@ -159,6 +176,7 @@ async def check_pdf_safety_isolated(file_path: Path, *, timeout: int = 30) -> No
         python_runtime=True,
         check=False,
     )
+    _raise_if_interrupted(result.returncode)
     if result.returncode != 0:
         detail = _child_error_detail(result.stderr)
         raise ValueError(detail or "Isolated PDF safety validation failed")

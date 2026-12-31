@@ -8,7 +8,6 @@ from typing import Any
 from sqlalchemy import or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
-import app.core.database.redis as redis_core
 from app.core.database.post_commit import dispatch_pending_outbox, outbox_kwargs
 from app.models.dead_letter import DeadLetterJob
 from app.models.outbox import OutboxJob
@@ -276,9 +275,8 @@ class UploadWorkerRepository:
         """Return published uploads whose thumbnail job left no result since ``cutoff``.
 
         Text edits staged by the API are also ``clean``/``pending`` but never get such a
-        job; they own no CAS reference. Approval also drops the reference, but the job of an
-        ``applied`` upload still owes its webhook. Jobs the outbox still has to enqueue are
-        skipped.
+        job; they own no CAS reference. Approval also drops the reference, so ``applied``
+        uploads are matched by status. Jobs the outbox still has to enqueue are skipped.
         """
         async with self._ctx.db_sessionmaker() as session:
             uploads = list(
@@ -366,37 +364,3 @@ class UploadWorkerRepository:
             )
         except Exception:
             pass
-
-    async def maybe_dispatch_webhook(self, upload_id: str) -> None:
-        """Enqueue webhook dispatch if the upload row has a webhook_url."""
-
-        async def _check_webhook() -> str | None:
-            async with self._ctx.db_sessionmaker() as session:
-                row = await session.scalar(select(Upload).where(Upload.upload_id == upload_id))
-                if (
-                    row is None
-                    or row.status not in ("clean", "applied")
-                    or not row.final_key
-                    or (
-                        row.status == "clean"
-                        and row.final_key.startswith("cas/")
-                        and int(row.cas_ref_count or 0) <= 0
-                    )
-                ):
-                    return None
-                return row.webhook_url
-
-        try:
-            webhook_url = await _retry_db(
-                _check_webhook, context=f"maybe_dispatch_webhook for {upload_id}"
-            )
-            if not webhook_url:
-                return
-
-            if redis_core.arq_pool is None:
-                logger.warning("arq_pool unavailable - webhook for upload %s skipped", upload_id)
-                return
-
-            await redis_core.arq_pool.enqueue_job("dispatch_webhook", upload_id=upload_id)
-        except Exception as exc:
-            logger.warning("Failed to enqueue webhook for upload %s: %s", upload_id, exc)

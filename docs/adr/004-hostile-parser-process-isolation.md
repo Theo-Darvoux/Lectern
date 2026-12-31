@@ -10,7 +10,7 @@ Uploaded bytes are adversarial. External converters such as ffmpeg,
 LibreOffice, and rsvg run through Bubblewrap with namespaces,
 resource limits, bounded output capture, and cancellation-safe process cleanup.
 Native parsing of hostile upload inputs now runs in a short-lived Bubblewrap
-child: YARA, MIME signature/archive inspection, Pillow, pikepdf/qpdf, oletools, and
+child: YARA, MIME signature/archive inspection, Pillow, pikepdf/qpdf, and
 batch ZIP extraction. The child receives only the selected input, a bounded
 writable processing directory, a minimal non-secret environment, no network,
 and inherited CPU/memory/PID/file-size limits. Parent code validates the child

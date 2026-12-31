@@ -144,6 +144,11 @@ async def _save_response_body(
         await _finish_response_body(body, primary_error=sys.exception())
 
 
+# A streamed download holds its connection until the client has read everything. With the
+# library default (10), a few slow downloads block every other storage call.
+_MAX_POOL_CONNECTIONS = 100
+
+
 class S3Backend:
     """aioboto3-backed object storage."""
 
@@ -155,6 +160,7 @@ class S3Backend:
         self._s3: S3Client | None = None
         self._s3_config = AioConfig(
             signature_version="s3v4",
+            max_pool_connections=_MAX_POOL_CONNECTIONS,
             s3={"use_accelerate_endpoint": settings.s3_use_accelerate_endpoint},
             request_checksum_calculation=self.quirks.request_checksum_calculation,
             response_checksum_validation=self.quirks.response_checksum_validation,
@@ -704,6 +710,11 @@ class S3Backend:
             raise ValueError(
                 f"Refusing to generate presigned GET for unscanned quarantine key: {file_key}"
             )
+
+        # Opened as a page, an SVG runs its scripts. <img> ignores the disposition, so
+        # previews still work.
+        if content_type and content_type.split(";")[0].strip().lower() == "image/svg+xml":
+            force_download = True
 
         worker_url = get_delivery().file_url(
             file_key,

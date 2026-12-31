@@ -126,6 +126,7 @@ function MissingImageUploadDialog({
                         file_name: expectedFileName, // hard-locked — cannot be changed by user
                         file_size: logicalFileSize(result),
                         file_mime_type: result.mime_type,
+                        upload: { id: result.uploadId, uploadedAt: Date.now() },
                         parent_material_id: material.id as string, // locked to this material
                     },
                 ]);

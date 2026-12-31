@@ -1,4 +1,5 @@
 import mimetypes as _stdlib_mimetypes
+import re
 from pathlib import Path
 from typing import Final
 
@@ -29,13 +30,10 @@ ALLOWED_FORMAT_REGISTRY: Final[dict[str, list[str]]] = {
     # Video
     ".mp4": ["video/mp4"],
     ".webm": ["video/webm", "audio/webm"],
-    # Office (modern + legacy + ODF)
+    # Office (OOXML + ODF)
     ".docx": ["application/vnd.openxmlformats-officedocument.wordprocessingml.document"],
     ".xlsx": ["application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"],
     ".pptx": ["application/vnd.openxmlformats-officedocument.presentationml.presentation"],
-    ".doc": ["application/msword"],
-    ".xls": ["application/vnd.ms-excel"],
-    ".ppt": ["application/vnd.ms-powerpoint"],
     ".odt": ["application/vnd.oasis.opendocument.text"],
     ".ods": ["application/vnd.oasis.opendocument.spreadsheet"],
     ".odp": ["application/vnd.oasis.opendocument.presentation"],
@@ -202,6 +200,8 @@ MIME_TO_EXTENSION: Final[dict[str, str]] = _build_mime_to_ext()
 # Canonical MIME type for QCM (Multiple Choice Questions) files.
 QCM_MIME_TYPE: Final[str] = "application/vnd.lectern.qcm+json"
 
+DJVU_MIME_TYPE: Final[str] = "image/vnd.djvu"
+
 # MIME types safe for gzip with Content-Encoding header
 GZIP_MIME_TYPES: Final[frozenset[str]] = frozenset(
     {
@@ -226,19 +226,18 @@ ZIP_MIME_TYPES: Final[frozenset[str]] = frozenset(
     }
 )
 
-# Legacy Office MIME types (OLE2)
-OLE2_MIME_TYPES: Final[frozenset[str]] = frozenset(
-    {
-        "application/msword",
-        "application/vnd.ms-excel",
-        "application/vnd.ms-powerpoint",
-    }
-)
-
 # Flattened set of all allowed MIME types for strict server-side rejection.
 ALLOWED_MIME_TYPES: Final[frozenset[str]] = frozenset(
     mime for mimes in ALLOWED_FORMAT_REGISTRY.values() for mime in mimes
 ) | {"text/plain"}
+
+
+# The first element must be <svg>: HTML and Markdown files often contain one further down.
+_SVG_ROOT_RE: Final = re.compile(
+    rb"(?:\xef\xbb\xbf)?(?:\s+|<\?.*?\?>|<!--.*?-->|<!doctype\s+svg[^>\[]*(?:\[.*?\]\s*)?>)*"
+    rb"<(?:[\w.-]+:)?svg[\s>/]",
+    re.IGNORECASE | re.DOTALL,
+)
 
 
 def guess_mime_from_bytes(data: bytes, default: str = "application/octet-stream") -> str:
@@ -255,7 +254,8 @@ def guess_mime_from_bytes(data: bytes, default: str = "application/octet-stream"
     if data.startswith(b"%PDF-"):
         return "application/pdf"
 
-    # Legacy Microsoft Office files share the generic OLE compound container.
+    # OLE compound container: .doc, .xls, .ppt, .msg, password-protected OOXML. None is an
+    # allowed upload MIME, so these bytes behind a text extension fail closed.
     if data.startswith(b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"):
         return "application/x-ole-storage"
 
@@ -270,9 +270,7 @@ def guess_mime_from_bytes(data: bytes, default: str = "application/octet-stream"
         return "image/webp"
 
     # SVG
-    _stripped = data[:1024].lstrip()
-    _lower = _stripped.lower()
-    if b"<svg" in _lower and _lower.startswith((b"<svg", b"<?xml", b"<!--", b"<!doctype")):
+    if _SVG_ROOT_RE.match(data[:1024]):
         return "image/svg+xml"
 
     # DjVu
@@ -321,6 +319,14 @@ def guess_mime_from_bytes(data: bytes, default: str = "application/octet-stream"
         return "text/x-tex"
 
     return default
+
+
+def detect_upload_mime(filename: str, head: bytes) -> str:
+    """Detect the MIME type of an upload, or application/octet-stream when bytes say nothing."""
+    detected = guess_mime_from_bytes(head)
+    if detected == "application/octet-stream":
+        return detected
+    return MimeRegistry.get_authoritative_mime(filename, detected)
 
 
 def guess_mime_from_file_path(path: Path) -> str:
@@ -383,19 +389,20 @@ class MimeRegistry:
         ext = MimeRegistry.get_extension(filename)
         extension_mimes = EXTENSION_MAPPING.get(ext, [])
 
-        if magic_mime == "application/x-ole-storage":
-            for candidate in extension_mimes:
-                if candidate in OLE2_MIME_TYPES:
-                    return candidate
-            return magic_mime
-
         if magic_mime == "video/mp4" and "audio/mp4" in extension_mimes:
             return "audio/mp4"
 
-        if magic_mime != "application/octet-stream":
+        # Component and HTML files may start with <svg>. XML is left out: a browser that
+        # opens it renders the drawing, so it must pass the SVG checks.
+        is_text_with_svg = (
+            magic_mime == "image/svg+xml"
+            and ext != ".xml"
+            and "text/plain" in ALLOWED_FORMAT_REGISTRY.get(ext, [])
+        )
+        if magic_mime != "application/octet-stream" and not is_text_with_svg:
             return magic_mime
 
-        return MimeRegistry.resolve_upload_mime(filename, magic_mime)
+        return MimeRegistry.resolve_upload_mime(filename, "application/octet-stream")
 
     @staticmethod
     def get_extension(filename: str) -> str:

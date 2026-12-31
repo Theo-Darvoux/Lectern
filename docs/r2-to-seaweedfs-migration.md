@@ -79,7 +79,11 @@ S3_SECRET_KEY=<prod-secret>
 S3_BUCKET=lectern
 ```
 
-Redeploy the API and worker containers (they now point at SeaweedFS).
+The production nginx forwards `/s3/` to `seaweedfs-s3:8333`. The browser uses it for uploads
+of 10 MiB and more, so your outer reverse proxy must accept `PUT` requests there. Keep
+`S3_ENDPOINT` at the value above: signatures are computed for that address.
+
+Redeploy the API and worker containers (they now point at SeaweedFS), and restart nginx.
 
 ### Step 5 — Restore the Backup to SeaweedFS
 

@@ -186,21 +186,21 @@ async def test_init_upload_stores_and_signs_canonical_mime(
         response = await client.post(
             "/api/upload/init",
             json={
-                "filename": "document.doc",
+                "filename": "document.pdf",
                 "size": 1024,
-                "mime_type": "Application/MSWord; charset=binary",
+                "mime_type": "Application/PDF; charset=binary",
             },
             headers=_auth_headers(user),
         )
 
     assert response.status_code == 200
-    assert generate.await_args.kwargs["content_type"] == "application/msword"
+    assert generate.await_args.kwargs["content_type"] == "application/pdf"
     intent_call = next(
         call
         for call in mock_redis.set.call_args_list
         if call.args and str(call.args[0]).startswith("upload:intent:")
     )
-    assert json.loads(intent_call.args[1])["mime_type"] == "application/msword"
+    assert json.loads(intent_call.args[1])["mime_type"] == "application/pdf"
 
 
 # ── 1.3: MIME re-validation on presigned complete ────────────────────────────

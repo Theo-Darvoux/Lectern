@@ -45,7 +45,7 @@ describe("traverseFolder", () => {
     const result = await traverseFolder(folderEntry([good, unreadable]));
 
     expect(result.files.map((entry) => entry.file.name)).toEqual(["good.pdf"]);
-    expect(result.skipped).toEqual(["folder/locked.pdf: permission denied"]);
+    expect(result.skipped).toEqual([{ path: "folder/locked.pdf", reason: "fileUnreadable" }]);
   });
 });
 

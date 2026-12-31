@@ -23,6 +23,19 @@ http {
         default "no-store";
     }
 
+    # Stops scripts in a stored file opened as a page. Chrome cannot show a
+    # sandboxed PDF, so PDFs get no policy (an empty value sends no header).
+    map $upstream_http_content_type $s3_content_security_policy {
+        ~^application/pdf "";
+        default           "sandbox";
+    }
+
+    # The signature covers the exact path the browser sent, so forward it undecoded.
+    map $request_uri $s3_request_uri {
+        ~^/s3(?<s3_path>/.*)$ $s3_path;
+        default               /;
+    }
+
     map $request_uri $loggable {
         /api/health 0;
         default 1;
@@ -102,6 +115,27 @@ http {
             proxy_read_timeout 300s;
             proxy_buffering off;
             proxy_cache off;
+        }
+
+        # Browser access to the bundled SeaweedFS, for S3_PUBLIC_ENDPOINT=<domain>/s3.
+        location /s3/ {
+            set $s3_backend seaweedfs-s3;
+            proxy_pass http://$s3_backend:8333$s3_request_uri;
+            # The API signs URLs for S3_ENDPOINT. SeaweedFS checks the signature
+            # against X-Forwarded-Host and its variants first, so drop them.
+            proxy_set_header Host "seaweedfs-s3:8333";
+            proxy_set_header X-Forwarded-Host "";
+            proxy_set_header X-Forwarded-Port "";
+            proxy_set_header X-Forwarded-Prefix "";
+            proxy_http_version 1.1;
+            proxy_set_header Connection '';
+            proxy_request_buffering off;
+            proxy_buffering off;
+            proxy_read_timeout 300s;
+            proxy_send_timeout 300s;
+            add_header X-Content-Type-Options "nosniff" always;
+            add_header Referrer-Policy "no-referrer" always;
+            add_header Content-Security-Policy $s3_content_security_policy always;
         }
 
         # The Next server renders every page with the live branding and page

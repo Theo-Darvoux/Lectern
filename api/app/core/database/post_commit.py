@@ -37,7 +37,6 @@ _ALLOWED_JOB_NAMES = frozenset(
     {
         "delete_indexed_item",
         "delete_storage_objects",
-        "dispatch_webhook",
         "index_directories_batch",
         "index_directory",
         "index_material",

@@ -1,9 +1,12 @@
 """Tests for core/mimetypes.py — MIME detection and registry."""
 
+import pytest
+
 from app.core.media.mimetypes import (
     ALLOWED_EXTENSIONS,
     ALLOWED_MIME_TYPES,
     MimeRegistry,
+    detect_upload_mime,
     guess_mime_from_bytes,
 )
 
@@ -259,15 +262,22 @@ class TestMimeRegistry:
 
     def test_resolve_upload_mime_canonicalizes_parameters_and_case(self):
         assert (
-            MimeRegistry.resolve_upload_mime("test.doc", " Application/MSWord ; charset=binary ")
-            == "application/msword"
+            MimeRegistry.resolve_upload_mime("test.pdf", " Application/PDF ; charset=binary ")
+            == "application/pdf"
         )
 
-    def test_authoritative_mime_preserves_specific_ole_type(self):
-        assert (
-            MimeRegistry.get_authoritative_mime("test.doc", "application/x-ole-storage")
-            == "application/msword"
-        )
+    @pytest.mark.parametrize("extension", [".doc", ".xls", ".ppt"])
+    def test_legacy_office_is_not_supported(self, extension):
+        ole_head = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1" + b"\x00" * 20
+        assert not MimeRegistry.is_supported_extension(extension)
+        for filename in (f"report{extension}", "report.txt", "report.docx"):
+            detected = detect_upload_mime(filename, ole_head)
+            assert not MimeRegistry.is_allowed_mime(detected)
+
+    def test_upload_mime_accepts_m4a_with_generic_mp4_brand(self):
+        head = b"\x00\x00\x00\x20ftypmp42" + b"\x00" * 20
+        assert detect_upload_mime("track.m4a", head) == "audio/mp4"
+        assert detect_upload_mime("clip.mp4", head) == "video/mp4"
 
     def test_authoritative_mime_uses_m4a_extension_for_generic_mp4(self):
         assert MimeRegistry.get_authoritative_mime("track.m4a", "video/mp4") == "audio/mp4"

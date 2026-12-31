@@ -144,22 +144,6 @@ class TestStripMetadataFile:
         assert result == clean_path
 
     @pytest.mark.asyncio
-    async def test_strips_ole2(self, tmp_path):
-        """strip_metadata_file for OLE2 calls _strip_ole2_from_path."""
-        doc_path = tmp_path / "doc.doc"
-        doc_path.write_bytes(b"\xd0\xcf\x11\xe0" + b"\x00" * 100)
-        clean_path = tmp_path / "clean.doc"
-        clean_path.write_bytes(b"\xd0\xcf\x11\xe0" + b"\x00" * 80)
-
-        with patch(
-            "app.core.security.file_security.formats.office._strip_ole2_from_path",
-            new_callable=AsyncMock,
-            return_value=clean_path,
-        ):
-            result = await strip_metadata_file(doc_path, "application/msword")
-        assert result == clean_path
-
-    @pytest.mark.asyncio
     async def test_strips_ooxml(self, tmp_path):
         """strip_metadata_file for OOXML/ZIP calls _strip_ooxml_from_path."""
         docx_mime = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
@@ -218,19 +202,22 @@ class TestStripMetadataFile:
 
     @pytest.mark.asyncio
     async def test_value_error_propagates(self, tmp_path):
-        """ValueError from OLE2 macro check must propagate (no fail-open)."""
-        doc_path = tmp_path / "macro.doc"
-        doc_path.write_bytes(b"\xd0\xcf\x11\xe0" + b"\x00" * 100)
+        """ValueError from a sanitizer must propagate (no fail-open)."""
+        doc_path = tmp_path / "macro.docx"
+        doc_path.write_bytes(b"PK\x03\x04" + b"\x00" * 100)
 
         with (
             patch(
-                "app.core.security.file_security.formats.office._strip_ole2_from_path",
+                "app.core.security.file_security.formats.office._strip_ooxml_from_path",
                 new_callable=AsyncMock,
                 side_effect=ValueError("Auto-exec macro"),
             ),
             pytest.raises(ValueError, match="Auto-exec macro"),
         ):
-            await strip_metadata_file(doc_path, "application/msword")
+            await strip_metadata_file(
+                doc_path,
+                "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            )
 
 
 # ── _strip_pdf_from_path (real pikepdf) ──────────────────────────────────────

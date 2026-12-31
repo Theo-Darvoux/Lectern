@@ -200,6 +200,8 @@ export function GlobalDropZone() {
         const onDrop = (e: DragEvent) => {
             dragCounterRef.current = 0;
             setIsDragOver(false);
+            // A drop zone of the page already took the file.
+            if (e.defaultPrevented) return;
             e.preventDefault();
             if (e.dataTransfer?.items?.length) {
                 collectDroppedItems(e.dataTransfer.items).then((dropped) => {

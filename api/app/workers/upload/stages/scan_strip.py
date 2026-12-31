@@ -7,11 +7,13 @@ from typing import Any
 
 from app.core.common.exceptions import BadRequestError
 from app.core.common.upload_errors import UploadErrorCode
+from app.core.database.redis_locks import RedisSemaphoreUnavailableError
 from app.core.events.processing import ProcessingFile
 from app.core.observability.metrics import upload_scan_duration
 from app.core.security.async_utils import shielded_await, shielded_to_thread
 from app.core.security.contracts.malware_scanner import MalwareScannerContract
 from app.core.security.file_security import strip_metadata_file
+from app.core.security.file_security._concurrency import DEFAULT_GUARD_ACQUIRE_SECONDS
 from app.core.security.file_security.errors import UnreadableFileError
 from app.core.security.isolated_parser import (
     check_pdf_safety_isolated,
@@ -25,7 +27,7 @@ from app.workers.upload.scanner import get_fallback_scanner
 
 logger = logging.getLogger(__name__)
 
-_SCAN_TIMEOUT_SECONDS = 120
+_SCAN_TIMEOUT_SECONDS = 120 + int(DEFAULT_GUARD_ACQUIRE_SECONDS)
 _SANITIZE_WORK_TIMEOUT_SECONDS = 60
 # Sanitizers share a cluster-wide slot, so a batch queues. Waiting for a turn must
 # not consume the time allowed for the work itself.
@@ -46,13 +48,26 @@ async def run_scan_and_strip(
     scanner: MalwareScannerContract = ctx.scanner or get_fallback_scanner()
     scan_start = time.monotonic()
     scan_copy = tmp_path.with_suffix(".scan")
+    strip_task: asyncio.Task[Path] | None = None
     try:
         await shielded_to_thread(shutil.copyfile, tmp_path, scan_copy)
+        strip_task = asyncio.create_task(_strip(tmp_path, mime_type, tracer))
         scan_res, strip_res = await asyncio.gather(
             _scan(scanner, scan_copy, original_filename, mime_category, upload_id, tracer),
-            _strip(tmp_path, mime_type, tracer),
+            strip_task,
             return_exceptions=True,
         )
+    except BaseException:
+        # The job was cancelled during the scan, with the sanitized file already written.
+        if (
+            strip_task is not None
+            and strip_task.done()
+            and not strip_task.cancelled()
+            and strip_task.exception() is None
+            and strip_task.result() != tmp_path
+        ):
+            strip_task.result().unlink(missing_ok=True)
+        raise
     finally:
         scan_copy.unlink(missing_ok=True)
         if ctx.scanner is None:
@@ -113,11 +128,14 @@ async def _strip(tmp_path: Path, mime_type: str, tracer: Any) -> Path:
             )
         return await asyncio.wait_for(
             strip_metadata_file(tmp_path, mime_type),
-            timeout=_SANITIZE_WORK_TIMEOUT_SECONDS,
+            timeout=_SANITIZE_WORK_TIMEOUT_SECONDS + DEFAULT_GUARD_ACQUIRE_SECONDS,
         )
 
 
 def _scan_failure(exc: BaseException) -> BaseException:
+    # A TimeoutError by inheritance, but Redis is down: the job must be retried.
+    if isinstance(exc, RedisSemaphoreUnavailableError):
+        return exc
     if isinstance(exc, TimeoutError):
         return UploadError(UploadStatus.FAILED, "Malware scan timed out")
     if isinstance(exc, BadRequestError):
@@ -126,6 +144,9 @@ def _scan_failure(exc: BaseException) -> BaseException:
 
 
 def _strip_failure(exc: BaseException) -> BaseException:
+    # A TimeoutError by inheritance, but Redis is down: the job must be retried.
+    if isinstance(exc, RedisSemaphoreUnavailableError):
+        return exc
     if isinstance(exc, TimeoutError):
         return UploadError(UploadStatus.FAILED, "Metadata stripping timed out")
     if isinstance(exc, UnreadableFileError):

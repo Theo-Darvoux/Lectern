@@ -1,6 +1,7 @@
 import { create } from "zustand";
 import { persist, createJSONStorage } from "zustand/middleware";
 import { safeLocalStorage } from "./safe-storage";
+import { cancelServerUpload } from "./upload-cancel";
 
 // ---------------------------------------------------------------------------
 // Upload expiry
@@ -19,6 +20,13 @@ const UPLOAD_WARNING_MS = 6 * 60 * 60 * 1000;
 // Operation types (mirrors backend schemas)
 // ---------------------------------------------------------------------------
 
+/** The upload behind an operation's file. The server ignores this field. */
+export interface StagedUpload {
+    id: string;
+    /** Unix epoch ms when its bytes were stored. */
+    uploadedAt: number;
+}
+
 export interface CreateMaterialOp {
     op: "create_material";
     temp_id?: string;
@@ -32,6 +40,7 @@ export interface CreateMaterialOp {
     file_size?: number | null;
     file_mime_type?: string | null;
     content_sha256?: string | null;
+    upload?: StagedUpload;
     metadata?: Record<string, unknown>;
     parent_material_id?: string | null;
     attachments?: Record<string, unknown>[];
@@ -51,6 +60,7 @@ export interface EditMaterialOp {
     file_size?: number | null;
     file_mime_type?: string | null;
     content_sha256?: string | null;
+    upload?: StagedUpload;
     diff_summary?: string | null;
     metadata?: Record<string, unknown> | null;
     version_lock?: number;
@@ -116,7 +126,7 @@ export type Operation =
 export interface StagedOperation {
     id: string;
     operation: Operation;
-    /** Unix epoch ms when the operation's file was staged. */
+    /** Unix epoch ms when the operation's file was uploaded, or else when it was staged. */
     stagedAt: number;
 }
 
@@ -194,8 +204,12 @@ function newEntryId(): string {
     return `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
 }
 
-function newEntry(operation: Operation, stagedAt: number): StagedOperation {
-    return { id: newEntryId(), operation, stagedAt };
+function newEntry(operation: Operation, now: number): StagedOperation {
+    return { id: newEntryId(), operation, stagedAt: uploadOf(operation)?.uploadedAt ?? now };
+}
+
+function uploadOf(op: Operation): StagedUpload | undefined {
+    return op.op === "create_material" || op.op === "edit_material" ? op.upload : undefined;
 }
 
 function fileKeyOf(op: Operation): string | null | undefined {
@@ -204,8 +218,30 @@ function fileKeyOf(op: Operation): string | null | undefined {
 
 /** Replace an entry's operation. A new file restarts the expiry clock. */
 function revise(entry: StagedOperation, operation: Operation, now: number): StagedOperation {
-    const fileChanged = fileKeyOf(operation) !== fileKeyOf(entry.operation);
-    return { ...entry, operation, stagedAt: fileChanged ? now : entry.stagedAt };
+    const fileChanged =
+        fileKeyOf(operation) !== fileKeyOf(entry.operation) ||
+        serverUploadId(operation) !== serverUploadId(entry.operation);
+    const stagedAt = fileChanged ? (uploadOf(operation)?.uploadedAt ?? now) : entry.stagedAt;
+    return { ...entry, operation, stagedAt };
+}
+
+function serverUploadId(op: Operation): string | undefined {
+    const key = fileKeyOf(op);
+    // Text edited in the browser is stored under `uploads/{user}/{uploadId}/`.
+    return key?.startsWith("uploads/") ? key.split("/")[2] : uploadOf(op)?.id;
+}
+
+/**
+ * Change the draft and cancel the uploads that leave it: each one would otherwise count
+ * against the user's pending uploads for 25 hours.
+ */
+function replaceOperations(operations: StagedOperation[]): void {
+    const kept = new Set(operations.map((entry) => serverUploadId(entry.operation)));
+    for (const { operation } of useStagingStore.getState().operations) {
+        const uploadId = serverUploadId(operation);
+        if (uploadId && !kept.has(uploadId)) cancelServerUpload({ uploadId });
+    }
+    useStagingStore.setState({ operations });
 }
 
 function isDelete(op: Operation): op is DeleteMaterialOp | DeleteDirectoryOp {
@@ -312,7 +348,12 @@ function stage(
     const existing = entries.find((entry) => sameTarget(entry) && entry.operation.op === op.op);
     if (!existing) return [...entries, newEntry(op, now)];
 
-    const merged = { ...existing.operation, ...definedFields(op) } as Operation;
+    const merged = {
+        ...existing.operation,
+        // The previous file's upload does not describe the new file.
+        ...(fileKeyOf(op) ? { upload: undefined } : {}),
+        ...definedFields(op),
+    } as Operation;
     return entries.map((entry) => (entry === existing ? revise(entry, merged, now) : entry));
 }
 
@@ -365,9 +406,11 @@ interface StagingState extends PersistedStaging {
 
     addOperation: (op: Operation) => void;
     addOperations: (ops: Operation[]) => void;
-    /** Remove an entry and everything that depends on it. */
+    /** Discard an entry and everything that depends on it. */
     removeOperation: (id: string) => void;
     removeOperations: (ids: string[]) => void;
+    /** Take out entries that were submitted: their uploads now belong to the contribution. */
+    settleOperations: (ids: string[]) => void;
     /** Drop everything pending on items that no longer need it, e.g. once deleted. */
     forgetItems: (items: { type: "directory" | "material"; id: string }[]) => void;
     /** Replace an entry's operation. Returns false if the entry no longer exists. */
@@ -395,35 +438,36 @@ export const useStagingStore = create<StagingState>()(
             addOperation: (op) => get().addOperations([op]),
 
             addOperations: (ops) =>
-                set((s) => ({ operations: ops.reduce((all, op) => stage(all, op), s.operations) })),
+                replaceOperations(ops.reduce((all, op) => stage(all, op), get().operations)),
 
             removeOperation: (id) => get().removeOperations([id]),
 
-            removeOperations: (ids) =>
+            removeOperations: (ids) => replaceOperations(removeWithDependents(get().operations, ids)),
+
+            settleOperations: (ids) =>
                 set((s) => ({ operations: removeWithDependents(s.operations, ids) })),
 
             forgetItems: (items) => {
                 const keys = new Set(items.map((item) => `${item.type}:${item.id}`));
-                set((s) => ({
-                    operations: s.operations.filter((entry) => {
+                replaceOperations(
+                    get().operations.filter((entry) => {
                         const key = targetKey(entry.operation);
                         return key === null || !keys.has(key);
                     }),
-                }));
+                );
             },
 
             updateOperation: (id, op) => {
-                if (!get().operations.some((entry) => entry.id === id)) return false;
+                const { operations } = get();
+                if (!operations.some((entry) => entry.id === id)) return false;
                 const now = Date.now();
-                set((s) => ({
-                    operations: s.operations.map((entry) =>
-                        entry.id === id ? revise(entry, op, now) : entry,
-                    ),
-                }));
+                replaceOperations(
+                    operations.map((entry) => (entry.id === id ? revise(entry, op, now) : entry)),
+                );
                 return true;
             },
 
-            clearOperations: () => set({ operations: [] }),
+            clearOperations: () => replaceOperations([]),
 
             purgeExpired: () => {
                 const before = get().operations;
@@ -431,7 +475,7 @@ export const useStagingStore = create<StagingState>()(
                     before,
                     before.filter(isExpired).map((entry) => entry.id),
                 );
-                if (after.length !== before.length) set({ operations: after });
+                if (after.length !== before.length) replaceOperations(after);
                 return before.length - after.length;
             },
 

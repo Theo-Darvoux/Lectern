@@ -7,7 +7,7 @@ Phase 1 (process_upload / UploadPipeline):
   - Does NOT compress or thumbnail.
 
 Phase 2 (process_upload_post_scan):
-  - Happy path: thumbnail → DB update → webhook → auto-merge.
+  - Happy path: thumbnail → DB update → auto-merge.
   - The sanitized CAS object is immutable and is never overwritten.
   - Soft failure: thumbnail fails → no thumbnail → processing_status=complete.
   - Strip failure: preserve CAS and mark processing_status=degraded.
@@ -162,7 +162,6 @@ async def test_failed_auto_merge_is_retried_without_undoing_the_result() -> None
     assert isinstance(error, Retry)
     render.assert_not_awaited()
     repo.update_processing_status.assert_not_awaited()
-    repo.maybe_dispatch_webhook.assert_not_awaited()
 
 
 async def test_auto_merge_is_dead_lettered_after_its_last_attempt() -> None:
@@ -206,7 +205,6 @@ async def test_unexpected_post_scan_error_is_retried_then_degraded(job_try: int)
         merge.assert_not_awaited()
     else:
         assert statuses == ["running", "degraded"]
-        repo.maybe_dispatch_webhook.assert_awaited_once_with("uid-1")
         repo.insert_dead_letter.assert_awaited_once()
         merge.assert_awaited_once()
 
@@ -552,7 +550,6 @@ async def test_post_scan_happy_path_marks_complete() -> None:
         repo.update_processing_status = AsyncMock()
         repo.update_upload_status = AsyncMock()
         repo.get_auth_config = AsyncMock(return_value={})
-        repo.maybe_dispatch_webhook = AsyncMock()
         repo.insert_dead_letter = AsyncMock()
 
         await process_upload_post_scan(ctx, **_post_scan_kwargs())
@@ -627,7 +624,6 @@ async def test_post_scan_publishes_the_thumbnail_in_the_transaction_that_holds_i
         repo = mock_repo.return_value
         repo.update_processing_status = AsyncMock(return_value=True)
         repo.get_auth_config = AsyncMock(return_value={})
-        repo.maybe_dispatch_webhook = AsyncMock()
         await process_upload_post_scan(ctx, **_post_scan_kwargs())
 
     assert [name for name, _db in calls] == ["lock", "write", "publish"]
@@ -697,7 +693,6 @@ async def test_post_scan_thumbnail_failure_yields_no_thumbnail() -> None:
         repo.update_processing_status = AsyncMock()
         repo.update_upload_status = AsyncMock()
         repo.get_auth_config = AsyncMock(return_value={})
-        repo.maybe_dispatch_webhook = AsyncMock()
         repo.insert_dead_letter = AsyncMock()
 
         await process_upload_post_scan(ctx, **_post_scan_kwargs())
@@ -736,7 +731,6 @@ async def test_post_scan_render_error_is_not_retried() -> None:
         repo.update_processing_status = AsyncMock()
         repo.update_upload_status = AsyncMock()
         repo.get_auth_config = AsyncMock(return_value={})
-        repo.maybe_dispatch_webhook = AsyncMock()
         repo.insert_dead_letter = AsyncMock()
 
         await process_upload_post_scan(ctx, **_post_scan_kwargs())
@@ -785,7 +779,6 @@ async def test_post_scan_thumbnail_retried_once_then_succeeds() -> None:
         repo.update_processing_status = AsyncMock()
         repo.update_upload_status = AsyncMock()
         repo.get_auth_config = AsyncMock(return_value={})
-        repo.maybe_dispatch_webhook = AsyncMock()
         repo.insert_dead_letter = AsyncMock()
 
         await process_upload_post_scan(ctx, **_post_scan_kwargs())
@@ -823,7 +816,6 @@ async def test_post_scan_thumbnail_skipped_for_unsupported_type() -> None:
         repo.update_processing_status = AsyncMock()
         repo.update_upload_status = AsyncMock()
         repo.get_auth_config = AsyncMock(return_value={})
-        repo.maybe_dispatch_webhook = AsyncMock()
         repo.insert_dead_letter = AsyncMock()
 
         await process_upload_post_scan(ctx, **_post_scan_kwargs(mime_type="audio/mpeg"))
@@ -921,7 +913,6 @@ async def test_post_scan_deletes_quarantine_on_success() -> None:
         repo.update_processing_status = AsyncMock()
         repo.update_upload_status = AsyncMock()
         repo.get_auth_config = AsyncMock(return_value={})
-        repo.maybe_dispatch_webhook = AsyncMock()
         repo.insert_dead_letter = AsyncMock()
 
         kw = _post_scan_kwargs(
@@ -964,41 +955,6 @@ async def test_pipeline_cancellation_releases_quarantine_quota() -> None:
     )
 
 
-@pytest.mark.asyncio
-async def test_post_scan_dispatches_webhook_on_success() -> None:
-    """Webhook must be dispatched after successful post-scan processing."""
-    from app.workers.process_upload_post_scan import process_upload_post_scan
-
-    ctx = _make_ctx()
-    pf = _make_pf()
-    dr = _make_download_result(pf=pf)
-
-    with (
-        patch(
-            "app.workers.process_upload_post_scan.run_download_and_validate",
-            AsyncMock(return_value=dr),
-        ),
-        patch(
-            "app.workers.process_upload_post_scan.run_thumbnail_stage", AsyncMock(return_value=None)
-        ),
-        patch("app.workers.process_upload_post_scan.delete_object", AsyncMock()),
-        patch("app.workers.process_upload_post_scan.trigger_pending_auto_merges", AsyncMock()),
-        patch(
-            "app.workers.process_upload_post_scan.UploadWorkerRepository", autospec=True
-        ) as mock_repo,
-    ):
-        repo = mock_repo.return_value
-        repo.update_processing_status = AsyncMock()
-        repo.update_upload_status = AsyncMock()
-        repo.get_auth_config = AsyncMock(return_value={})
-        repo.maybe_dispatch_webhook = AsyncMock()
-        repo.insert_dead_letter = AsyncMock()
-
-        await process_upload_post_scan(ctx, **_post_scan_kwargs())
-
-    repo.maybe_dispatch_webhook.assert_awaited_once_with("uid-1")
-
-
 # ── Approval before the job has finished ──────────────────────────────────────
 
 
@@ -1027,7 +983,7 @@ async def _approve_before_post_scan(db: AsyncSession) -> Upload:
     """Approve a contribution while the post-scan job of its only file is running."""
     author = await _create_user(db)
     directory = await _create_directory(db, author)
-    upload = await _add_upload(db, author.id, webhook_url="https://example.com/hook")
+    upload = await _add_upload(db, author.id)
     pr = PullRequest(
         title="Early approval",
         author_id=author.id,
@@ -1083,10 +1039,7 @@ async def test_early_approval_still_gets_its_thumbnail(
     version = (await db_session.scalars(select(MaterialVersion))).one()
     assert (version.thumbnail_key, version.thumbnail_status) == (None, None)
 
-    with patch("app.core.database.redis.arq_pool", AsyncMock()) as pool:
-        delete = await _run_post_scan(
-            upload, tmp_path, AsyncMock(return_value=_make_download_result())
-        )
+    delete = await _run_post_scan(upload, tmp_path, AsyncMock(return_value=_make_download_result()))
 
     thumbnail_key = f"thumbnails/{'c' * 64}/{upload.upload_id}.webp"
     await db_session.refresh(version)
@@ -1095,7 +1048,6 @@ async def test_early_approval_still_gets_its_thumbnail(
     assert (upload.status, upload.processing_status) == ("applied", "complete")
     assert upload.cas_ref_count == 0
     delete.assert_awaited_once_with(_post_scan_kwargs()["quarantine_key"])
-    pool.enqueue_job.assert_awaited_once_with("dispatch_webhook", upload_id=upload.upload_id)
 
     # The version alone keeps both objects once the upload row is old.
     later = upload.updated_at + timedelta(days=30)
@@ -1108,13 +1060,11 @@ async def test_early_approval_is_degraded_when_the_job_cannot_finish(
 ) -> None:
     upload = await _approve_before_post_scan(db_session)
 
-    with patch("app.core.database.redis.arq_pool", AsyncMock()) as pool:
-        await _run_post_scan(upload, tmp_path, AsyncMock(side_effect=OSError("storage down")))
+    await _run_post_scan(upload, tmp_path, AsyncMock(side_effect=OSError("storage down")))
 
     await db_session.refresh(upload)
     assert (upload.status, upload.processing_status) == ("applied", "degraded")
     assert upload.cas_ref_count == 0
-    pool.enqueue_job.assert_awaited_once_with("dispatch_webhook", upload_id=upload.upload_id)
 
 
 @pytest.mark.parametrize(

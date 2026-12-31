@@ -225,10 +225,6 @@ class Settings(BaseSettings):
     # Comma-separated allowed MIME types. Empty = allow all.
     allowed_mime_types: str | None = None
 
-    # Webhook signing secret (HMAC-SHA256).  Defaults to a derivative of secret_key.
-    # Set explicitly to rotate independently of the JWT secret.
-    webhook_secret: str = ""
-
     # Cloudflare Worker ZIP endpoint.  When set, directory downloads are offloaded to
     # the Worker (which reads R2 directly via binding) instead of streaming through
     # the API server.  Leave empty to fall back to server-side streaming.
@@ -343,9 +339,6 @@ class Settings(BaseSettings):
                 "WORKER_ZIP_HMAC_SECRET must contain at least 32 bytes when worker delivery "
                 "is enabled in production."
             )
-
-        if self.webhook_secret and len(self.webhook_secret.encode()) < 32:
-            raise ValueError("WEBHOOK_SECRET must contain at least 32 bytes in production.")
 
         return self
 

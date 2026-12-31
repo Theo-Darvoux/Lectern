@@ -25,6 +25,7 @@ class UploadErrorCode(StrEnum):
 
     # Quota / rate limiting
     QUOTA_EXCEEDED = "ERR_QUOTA_EXCEEDED"
+    DAILY_LIMIT = "ERR_DAILY_LIMIT"
 
     # Intent / idempotency
     INTENT_EXPIRED = "ERR_INTENT_EXPIRED"

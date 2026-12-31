@@ -14,8 +14,8 @@ export const ACCEPTED_FILE_TYPES = [
     ".mp3", ".wav", ".ogg", ".flac", ".aac", ".m4a",
     // Video
     ".mp4", ".webm",
-    // Office (modern + legacy + ODF)
-    ".docx", ".xlsx", ".pptx", ".doc", ".xls", ".ppt", ".odt", ".ods", ".odp",
+    // Office (OOXML + ODF)
+    ".docx", ".xlsx", ".pptx", ".odt", ".ods", ".odp",
     // Text / markup
     ".md", ".markdown", ".rst", ".adoc",
     ".txt", ".csv", ".log", ".env",

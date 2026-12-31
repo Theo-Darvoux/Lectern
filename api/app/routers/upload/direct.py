@@ -12,19 +12,19 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import settings
 from app.core.common.constants import MAGIC_HEADER_SIZE
-from app.core.common.exceptions import BadRequestError, ForbiddenError
+from app.core.common.exceptions import BadRequestError, ConflictError, ForbiddenError
 from app.core.common.upload_errors import UploadErrorCode
 from app.core.common.upload_keys import UPLOAD_QUOTA_PREFIX
 from app.core.common.upload_limits import configured_allowed_extensions, configured_allowed_mimes
-from app.core.database.database import get_db
 from app.core.database.post_commit import register_transaction_callbacks
 from app.core.database.redis import RedisClient, get_redis
 from app.core.events.processing import ProcessingFile
-from app.core.media.mimetypes import MimeRegistry, guess_mime_from_bytes
+from app.core.media.mimetypes import MimeRegistry, detect_upload_mime
 from app.core.security.file_security import SvgSecurityError, check_svg_safety_stream
 from app.core.storage.capacity import release_storage_reservation, reserve_storage_limit
 from app.core.storage.facade import delete_object, get_s3_client
 from app.dependencies.auth import CurrentUser
+from app.dependencies.database import CommittedDb
 from app.dependencies.rate_limit import rate_limit_uploads
 from app.models.upload import Upload
 from app.models.user import MODERATOR_ROLES
@@ -39,6 +39,7 @@ from app.services.upload import (
     IDEM_TTL,
     check_pending_cap,
     create_upload_row,
+    direct_upload_cancel_key,
     queue_processing_after_commit,
 )
 
@@ -164,7 +165,7 @@ async def upload_file(
     file: UploadFile,
     user: CurrentUser,
     redis: Annotated[RedisClient, Depends(get_redis)],
-    db: Annotated[AsyncSession, Depends(get_db)],
+    db: CommittedDb,
     request: Request,
     _: Annotated[None, Depends(rate_limit_uploads)],
 ) -> UploadPendingOut:
@@ -221,7 +222,7 @@ async def upload_file(
             if authoritative := await _authoritative_upload_result(db, user_id, upload_id):
                 return authoritative
 
-        real_mime = guess_mime_from_bytes(head)
+        real_mime = detect_upload_mime(safe_name, head)
 
         if real_mime != "application/octet-stream":
             safe_name, ext = _apply_mime_correction(
@@ -284,6 +285,9 @@ async def upload_file(
                 ExtraArgs={"ContentType": mime_type},
             )
         object_uploaded = True
+
+        if await redis.get(direct_upload_cancel_key(str(user_id), upload_id)):
+            raise ConflictError("This upload was cancelled")
 
         await create_upload_row(
             upload_id=upload_id,

@@ -7,6 +7,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import settings
 from app.core.common.exceptions import BadRequestError, ForbiddenError, RateLimitError
+from app.core.common.upload_errors import UploadErrorCode
 from app.core.database.database import get_db
 from app.core.database.redis import RedisClient, get_redis
 from app.core.security.security import BROWSER_READ_COOKIE, decode_token
@@ -143,7 +144,9 @@ _UPLOAD_LIMITS: dict[str, tuple[int, int]] = {
 }
 
 UPLOAD_GROUP_KEY_PREFIX = "upload:group:"
-_UPLOAD_GROUP_SEEN_PREFIX = "upload:group:seen:"
+_UPLOAD_GROUP_USES_PREFIX = "upload:group:uses:"
+# A file may start several sessions: a retry, or a fallback to another transport.
+_UPLOAD_GROUP_SESSIONS_PER_FILE = 5
 _UPLOAD_GROUP_ELIGIBLE_PATHS = frozenset(
     {
         "/api/upload",
@@ -158,9 +161,10 @@ local raw = redis.call('GET', KEYS[1])
 if not raw then return -1 end
 local ok, group = pcall(cjson.decode, raw)
 if not ok or tostring(group.user_id) ~= ARGV[1] then return -2 end
-if redis.call('SISMEMBER', KEYS[2], ARGV[2]) == 1 then return 1 end
-if redis.call('SCARD', KEYS[2]) >= tonumber(group.max_files) then return 0 end
-redis.call('SADD', KEYS[2], ARGV[2])
+local uses = tonumber(redis.call('HGET', KEYS[2], ARGV[2]) or '0')
+if uses >= tonumber(ARGV[3]) then return 2 end
+if uses == 0 and redis.call('HLEN', KEYS[2]) >= tonumber(group.max_files) then return 0 end
+redis.call('HINCRBY', KEYS[2], ARGV[2], 1)
 local ttl = redis.call('TTL', KEYS[1])
 if ttl > 0 then redis.call('EXPIRE', KEYS[2], ttl) end
 return 1
@@ -190,13 +194,16 @@ async def _consume_upload_group(request: Request, user: User, redis: RedisClient
     script = redis.register_script(_CONSUME_UPLOAD_GROUP_LUA)
     result = int(
         await script(
-            keys=[f"{UPLOAD_GROUP_KEY_PREFIX}{group_id}", f"{_UPLOAD_GROUP_SEEN_PREFIX}{group_id}"],
-            args=[str(user.id), upload_id],
+            keys=[f"{UPLOAD_GROUP_KEY_PREFIX}{group_id}", f"{_UPLOAD_GROUP_USES_PREFIX}{group_id}"],
+            args=[str(user.id), upload_id, _UPLOAD_GROUP_SESSIONS_PER_FILE],
             client=redis,
         )
     )
     if result == 1:
         return True
+    if result == 2:
+        # Further sessions for this file count against the account's own limits.
+        return False
     if result == -1:
         raise BadRequestError("Upload folder admission expired; please select the folder again")
     if result == -2:
@@ -241,7 +248,8 @@ async def rate_limit_uploads(
             )
             await db.commit()
         raise RateLimitError(
-            f"Daily upload limit reached ({daily_limit} files). Please try again tomorrow."
+            f"Daily upload limit reached ({daily_limit} files). Please try again tomorrow.",
+            code=UploadErrorCode.DAILY_LIMIT,
         )
 
 

@@ -93,3 +93,18 @@ async def test_generate_presigned_get_uses_worker(monkeypatch: pytest.MonkeyPatc
 async def test_generate_presigned_get_rejects_quarantine() -> None:
     with pytest.raises(ValueError, match="quarantine"):
         await generate_presigned_get("quarantine/u/1/evil.exe")
+
+
+@pytest.mark.parametrize(
+    ("content_type", "forced"),
+    [("image/svg+xml", True), ("image/SVG+xml; charset=utf-8", True), ("image/png", False)],
+)
+@pytest.mark.asyncio
+async def test_svg_is_always_sent_as_an_attachment(
+    monkeypatch: pytest.MonkeyPatch, content_type: str, forced: bool
+) -> None:
+    monkeypatch.setattr(settings, "worker_zip_url", "https://cdn.example.com")
+    monkeypatch.setattr(settings, "worker_zip_hmac_secret", SECRET)
+    url = await generate_presigned_get("cas/a", force_download=False, content_type=content_type)
+    token = parse_qs(urlparse(url).query)["token"][0]
+    assert _verify_token(token, SECRET)["force_download"] is forced

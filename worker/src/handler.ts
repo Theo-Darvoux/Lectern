@@ -101,6 +101,10 @@ function applyFileResponseOverrides(headers: Headers, payload: TokenPayload): vo
   headers.set("Cache-Control", "private, no-store");
   headers.set("Referrer-Policy", "no-referrer");
   headers.set("X-Content-Type-Options", "nosniff");
+  // Stops scripts in a file opened as a page. Chrome cannot show a sandboxed PDF.
+  if (!headers.get("Content-Type")?.startsWith("application/pdf")) {
+    headers.set("Content-Security-Policy", "sandbox");
+  }
 }
 
 function validSingleByteRange(value: string): boolean {
@@ -315,7 +319,10 @@ export async function handleRequest(
       headers.set("Access-Control-Allow-Origin", "*");
       if (rangeHeader && object.contentRange) {
         headers.set("Content-Range", object.contentRange);
-        if (object.size !== undefined) headers.set("Content-Length", String(object.size));
+      }
+      // pdf.js needs the total size to read by ranges instead of downloading it all.
+      if (object.size !== undefined && !isGzip) {
+        headers.set("Content-Length", String(object.size));
       }
 
       response = new Response(body, { status: rangeHeader ? 206 : 200, headers });

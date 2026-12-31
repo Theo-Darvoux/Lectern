@@ -116,7 +116,7 @@ async def run_managed_subprocess(
     ro_paths: list[Path | str] | None = None,
     python_runtime: bool = False,
     file_size_limit_bytes: int | None = None,
-    queue_timeout: float = 0.0,
+    queue_timeout: float = DEFAULT_GUARD_ACQUIRE_SECONDS,
 ) -> subprocess.CompletedProcess[Any]:
     """Run a cancellation-safe sandboxed subprocess under the global limit with an end-to-end deadline.
 
@@ -126,9 +126,7 @@ async def run_managed_subprocess(
     start_time = asyncio.get_running_loop().time()
     deadline = timeout + queue_timeout
     async with asyncio.timeout(deadline):
-        async with subprocess_guard(
-            acquire_timeout=max(DEFAULT_GUARD_ACQUIRE_SECONDS, queue_timeout)
-        ):
+        async with subprocess_guard(acquire_timeout=queue_timeout):
             elapsed = asyncio.get_running_loop().time() - start_time
             remaining_timeout = min(timeout, max(1.0, deadline - elapsed))
             result = await async_sandboxed_run(

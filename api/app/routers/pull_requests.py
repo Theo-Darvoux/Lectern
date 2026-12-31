@@ -17,6 +17,7 @@ from app.dependencies.auth import (
     require_not_guest,
     require_role,
 )
+from app.dependencies.database import CommittedDb
 from app.dependencies.pagination import set_pagination_headers
 from app.models.pull_request import PRComment, PullRequest
 from app.models.user import User, UserRole
@@ -48,11 +49,6 @@ from app.services.pr_visibility import project_pr_for_viewer
 logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/api/pull-requests", tags=["pull-requests"])
-
-# A session committed before the response is sent. The default request-scoped
-# ``get_db`` commits after the body has gone out, so a client that refetches as
-# soon as it reads "approved" could read the tree from before the merge.
-CommittedDb = Annotated[AsyncSession, Depends(get_db, scope="function")]
 
 
 @router.post("", response_model=PullRequestOut, status_code=201)

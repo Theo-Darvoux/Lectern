@@ -14,28 +14,49 @@ const base: QueueItem = {
   targetDirPath: "",
 };
 
-async function reloadWith(items: QueueItem[]) {
+function reloadWith(items: QueueItem[], ownerId: string | undefined = "alice", signedIn = "alice") {
   sessionStorage.setItem(
     "lectern_upload_queue",
-    JSON.stringify({ state: { items, dirTempIds: { k: "dir-1" } }, version: 0 }),
+    JSON.stringify({ state: { ownerId, items, dirTempIds: { k: "dir-1" } }, version: 0 }),
   );
-  await useUploadQueue.persist.rehydrate();
+  useUploadQueue.getState().activateOwner(signedIn);
   return useUploadQueue.getState();
 }
 
 describe("queue restore after reload", () => {
   beforeEach(() => {
-    useUploadQueue.getState().clearAll();
+    useUploadQueue.setState({ ownerId: null, items: [], dirTempIds: {} });
     sessionStorage.clear();
   });
 
-  it("flags interrupted direct uploads so re-dropping recovers them", async () => {
-    const [item] = (await reloadWith([base])).items;
+  it("does not show or keep the rows of another account", () => {
+    expect(reloadWith([base], "bob")).toMatchObject({ ownerId: "alice", items: [], dirTempIds: {} });
+  });
+
+  it("does not show rows stored without an owner", () => {
+    sessionStorage.setItem(
+      "lectern_upload_queue",
+      JSON.stringify({ state: { items: [base], dirTempIds: {} }, version: 0 }),
+    );
+    useUploadQueue.getState().activateOwner("alice");
+    expect(useUploadQueue.getState().items).toEqual([]);
+  });
+
+  it("drops the rows in memory when another account signs in, not when the session ends", () => {
+    reloadWith([base]);
+    useUploadQueue.getState().activateOwner(null);
+    expect(useUploadQueue.getState().items).toHaveLength(1);
+    useUploadQueue.getState().activateOwner("bob");
+    expect(useUploadQueue.getState().items).toEqual([]);
+  });
+
+  it("flags interrupted direct uploads so re-dropping recovers them", () => {
+    const [item] = reloadWith([base]).items;
     expect(item).toMatchObject({ status: "error", referenceLost: true, progress: 0 });
   });
 
-  it("keeps resumable transfers paused", async () => {
-    const state = await reloadWith([
+  it("keeps resumable transfers paused", () => {
+    const state = reloadWith([
       { ...base, clientId: "t", tusUrl: "http://t" },
       { ...base, clientId: "m", multipartUploadId: "m" },
     ]);
@@ -43,14 +64,14 @@ describe("queue restore after reload", () => {
     expect(state.items.every((i) => i.referenceLost)).toBe(true);
   });
 
-  it("keeps watching files whose bytes were already stored", async () => {
-    const [item] = (await reloadWith([{ ...base, quarantineKey: "q" }])).items;
+  it("keeps watching files whose bytes were already stored", () => {
+    const [item] = reloadWith([{ ...base, quarantineKey: "q" }]).items;
     expect(item).toMatchObject({ status: "uploading", quarantineKey: "q" });
     expect(item.referenceLost).toBeUndefined();
   });
 
-  it("leaves finished rows alone and drops folder scans in progress", async () => {
-    const state = await reloadWith([
+  it("leaves finished rows alone and drops folder scans in progress", () => {
+    const state = reloadWith([
       { ...base, clientId: "done", status: "done" },
       { ...base, clientId: "virus", status: "virus" },
       { ...base, clientId: "scan", folderName: "F" },
@@ -59,8 +80,8 @@ describe("queue restore after reload", () => {
     expect(state.items[0].referenceLost).toBeUndefined();
   });
 
-  it("restores the temp ids of folders still to create", async () => {
-    expect((await reloadWith([base])).dirTempIds).toEqual({ k: "dir-1" });
+  it("restores the temp ids of folders still to create", () => {
+    expect(reloadWith([base]).dirTempIds).toEqual({ k: "dir-1" });
   });
 });
 

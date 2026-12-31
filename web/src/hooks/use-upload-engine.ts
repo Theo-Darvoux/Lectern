@@ -49,12 +49,16 @@ function isSameFile(item: QueueItem, file: File): boolean {
     );
 }
 
-export function isInterruptedQueueMatch(item: QueueItem, scanned: ScannedFile): boolean {
-    const itemPath = item.targetDirPath ? `${item.targetDirPath}/${item.fileName}` : item.fileName;
+export function isInterruptedQueueMatch(
+    item: QueueItem,
+    scanned: ScannedFile,
+    destination: Pick<QueueItem, "directoryId" | "parentMaterialId">,
+): boolean {
     return (
         (item.status === "error" || item.status === "paused") &&
         item.referenceLost === true &&
-        itemPath === scanned.relativePath &&
+        item.sourcePath === scanned.relativePath &&
+        dirKey(item, "") === dirKey(destination, "") &&
         isSameFile(item, scanned.file)
     );
 }
@@ -105,6 +109,7 @@ export function useUploadEngine({
 
     const durableFiles = useUploadQueue((s) => s.items);
     const dirTempIds = useUploadQueue((s) => s.dirTempIds);
+    const queueOwnerId = useUploadQueue((s) => s.ownerId);
     const { addItems, updateItem, removeItem, setDirTempIds, renameDirectory } = useUploadQueue.getState();
 
     const telemetryById = useUploadTelemetry((state) => state.byId);
@@ -147,8 +152,10 @@ export function useUploadEngine({
 
     useEffect(() => {
         void loadUploadConfig().then(setConfig);
-        resumeProcessingAfterReload(t);
-    }, [t]);
+    }, []);
+
+    // Rows come back only once their owner is known.
+    useEffect(() => resumeProcessingAfterReload(t), [t, queueOwnerId]);
 
     const handleReAttach = useCallback((e: React.ChangeEvent<HTMLInputElement>) => {
         const file = e.target.files?.[0];
@@ -158,12 +165,16 @@ export function useUploadEngine({
         setReAttachingClientId(null);
         if (!file || !item) return;
 
-        if (file.name !== item.fileName || !isSameFile(item, file)) {
+        if (!isSameFile(item, file)) {
             toast.error(t("reAttachMismatch"));
             return;
         }
 
-        attachUploadFile(item.clientId, file);
+        // The row may carry a corrected name and type, which the server relies on.
+        attachUploadFile(item.clientId, new File([file], item.fileName, {
+            type: item.fileMimeType,
+            lastModified: file.lastModified,
+        }));
         restartUpload(item.clientId, t);
     }, [t, reAttachingClientId]);
 
@@ -228,13 +239,14 @@ export function useUploadEngine({
             if (needsMime.length > 0) setPendingMimeFiles((prev) => [...prev, ...needsMime]);
             valid = toProcess;
 
+            const destination = { directoryId, directoryName, parentMaterialId };
             const queueItems = useUploadQueue.getState().items;
             const recovered: Array<{ item: QueueItem; file: File }> = [];
             const newFiles: ScannedFile[] = [];
             for (const scannedFile of valid) {
                 const interrupted = queueItems.find(
                     (item) =>
-                        isInterruptedQueueMatch(item, scannedFile) &&
+                        isInterruptedQueueMatch(item, scannedFile, destination) &&
                         !hasUploadFile(item.clientId) &&
                         !recovered.some((entry) => entry.item.clientId === item.clientId),
                 );
@@ -257,7 +269,6 @@ export function useUploadEngine({
             const admittedCount = newFiles.length + recovered.length;
             const group = admittedCount > 1 ? await beginUploadGroup(admittedCount).catch(() => null) : null;
 
-            const destination = { directoryId, directoryName, parentMaterialId };
             const newDirIds: Record<string, string> = {};
             const knownDirIds = useUploadQueue.getState().dirTempIds;
             for (const path of extractDirPaths(newFiles)) {
@@ -273,6 +284,7 @@ export function useUploadEngine({
                     clientId,
                     uploadId: crypto.randomUUID(),
                     uploadGroupId: group?.group_id,
+                    sourcePath: relativePath,
                     fileName: file.name,
                     fileSize: file.size,
                     fileLastModified: file.lastModified,
@@ -335,9 +347,12 @@ export function useUploadEngine({
                 if (!stillWanted()) return;
 
                 if (scanResult.skipped.length > 0) {
+                    const shown = scanResult.skipped
+                        .slice(0, 2)
+                        .map(({ path, reason }) => `${path} (${t(`skipReasons.${reason}`)})`);
                     toast.warning(`${folderName}: ${t("filesSkipped", {
                         count: scanResult.skipped.length,
-                        errors: scanResult.skipped.slice(0, 2).join(", ") + (scanResult.skipped.length > 2 ? "…" : ""),
+                        errors: shown.join(", ") + (scanResult.skipped.length > 2 ? "…" : ""),
                     })}`);
                 }
                 if (scanResult.files.length === 0) {
@@ -506,6 +521,7 @@ export function useUploadEngine({
                 file_name: f.correctedName ?? f.fileName,
                 file_size: f.serverSize ?? f.fileSize,
                 file_mime_type: f.mimeType || f.fileMimeType || "application/octet-stream",
+                upload: f.upload,
                 ...(materialParent ? { parent_material_id: materialParent } : {}),
                 tags: batchTags.length > 0 ? batchTags : undefined,
             };

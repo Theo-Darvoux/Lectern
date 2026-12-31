@@ -18,7 +18,7 @@ from app.config import settings
 from app.core.common.exceptions import BadRequestError
 from app.core.common.upload_errors import UploadErrorCode
 from app.core.database.redis import RedisClient
-from app.core.storage.liveness import upload_holds_cas_object
+from app.core.storage.liveness import upload_holds_objects
 from app.models.cas_staging_claim import CasStagingClaim
 from app.models.material import MaterialVersion
 from app.models.upload import Upload
@@ -55,7 +55,7 @@ async def get_storage_usage(db: AsyncSession) -> int:
         ).where(MaterialVersion.file_key.is_not(None)),
         select(Upload.final_key, Upload.size_bytes).where(
             Upload.final_key.like("cas/%"),
-            upload_holds_cas_object(datetime.now(UTC)),
+            upload_holds_objects(datetime.now(UTC)),
         ),
         select(CasStagingClaim.file_key, CasStagingClaim.size_bytes),
     ).subquery()

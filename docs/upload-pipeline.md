@@ -78,8 +78,17 @@ Transfers survive interruptions:
   Resume and completion answer `409` once the upload is cancelled, failed, malicious,
   or applied; the client then starts a new session.
 - tus sessions last 24 hours and retry busy-server (`429`) responses.
+- Direct uploads and the start of a multipart session wait out the per-minute upload
+  limit (`429`) for up to 80 seconds before they fail. The daily limit is also a `429`,
+  with `error_code` set to `ERR_DAILY_LIMIT`; the client does not retry it.
 
-The queue is kept per browser tab. After a reload, files already stored continue
+The client reports a processing timeout after 15 minutes without progress, counted from
+the moment a worker starts the file. Time spent waiting in the queue does not count.
+
+The queue is kept per browser tab and per account. Files discarded from the draft are
+cancelled on the server, which frees their pending-upload slot. Cancelling answers `409`
+when an open contribution needs the file, unless the same user has another upload of the
+same content. After a reload, files already stored continue
 processing without any action. Files still transferring need their `File` back:
 re-attach the file or drop the same folder again.
 
@@ -130,9 +139,11 @@ When more than one file is added at once, from a folder or a multi-file
 selection, the browser requests one bounded admission with
 `POST /api/upload/groups`. Each admitted file sends that group ID together with
 its stable upload ID. The server counts distinct IDs up to the role's advertised
-limit, so a large batch does not consume the ordinary upload rate limit. After a browser reload, persisted queue
+limit, so a large batch does not consume the ordinary upload rate limit. One file may start
+five sessions this way (retries, or a change of transport); further ones count against the
+ordinary limit. After a browser reload, persisted queue
 rows no longer hold their `File` objects; dropping the same folder again matches
-interrupted rows by relative path, size and modification time, restores those
+interrupted rows by destination, relative path, size and modification time, restores those
 references, and resumes them in bulk. Folder structure and destination are stored
 with each queue row, so they survive the reload.
 
@@ -160,10 +171,27 @@ Two operations run concurrently:
 **YARA scan** : the file is matched against compiled rules in `YARA_RULES_DIR`. A match raises `ERR_MALWARE_DETECTED` and aborts the upload immediately. Setting `MALWARE_SCAN_ENABLED=false` skips both this scan and the MalwareBazaar lookup; metadata stripping still runs.
 
 **Metadata strip** : image, PDF and Office files wait for a slot limited by `MAX_CONCURRENT_IMAGE_OPS`, for up to 5 minutes. The sanitizer then has 60 seconds to finish. Large batches therefore queue instead of failing. It removes identifying metadata:
-- PDFs: embedded JavaScript, fonts, comments (pypdf)
-- OLE2 / Office: VBA macro inspection via oletools; suspicious macros are rejected
+- PDFs: document information, XMP metadata, embedded files, scripts and automatic actions
+  (pikepdf). Fonts and comments are kept. A PDF of more than 500 pages is rejected.
+- Office (DOCX, XLSX, PPTX, OpenDocument) and EPUB: author and document properties. A file
+  with VBA macros, ActiveX controls, OLE objects or DDE fields is rejected. A workbook or
+  document embedded as DOCX, XLSX or PPTX, such as the data of a native chart, is kept and
+  goes through the same checks. The old `.doc`, `.xls` and `.ppt` formats are not accepted:
+  their properties cannot be removed reliably. Files published earlier stay readable.
 - Images: EXIF data stripped (piexif, Pillow)
-- Audio/Video: metadata tags stripped
+- DjVu: annotations, which hold the author, XMP metadata and links (`djvused`). The text and
+  the bookmarks are kept.
+- Audio: tags. A JPEG cover is kept in MP3 and M4A files, without its own metadata.
+- Video: metadata and data tracks, such as GPS positions. Every audio and subtitle track is
+  kept. If FFmpeg cannot rewrite the file, it is published unchanged.
+
+A sanitized file may be as large as `SANDBOX_FILE_SIZE_LIMIT_MB`, or twice the size of the
+uploaded file when that is more.
+
+SVG files are checked, not rewritten. Only static SVG elements and the metadata that common
+drawing tools add are accepted. Scripts, animations, HTML, external links and stylesheet
+instructions are refused. As a second barrier, an SVG is always sent to the browser as an
+attachment. Previews still work, because `<img>` ignores that header.
 
 **MalwareBazaar** runs before publication when `MALWAREBAZAAR_API_KEY` is set (the
 service rejects anonymous requests, so without a key the lookup is skipped and
@@ -238,13 +266,12 @@ On completion, `processing_status=complete`, whatever the thumbnail outcome.
 could not be downloaded, or the job failed 3 times. A degraded file is served without a
 thumbnail.
 
-Both states are final: the webhook is sent, and a contribution waiting for this file can
-merge automatically. If that merge fails, only the merge is retried. The file keeps its
+Both states are final: a contribution waiting for this file can then merge automatically. If that merge fails, only the merge is retried. The file keeps its
 state and its thumbnail.
 
 A moderator can approve a contribution before this job has finished. The upload is then
-`applied`: the job still publishes its result, adds the thumbnail to the published
-version and sends the webhook. The upload stays `applied`. The [lost jobs](#lost-jobs)
+`applied`: the job still publishes its result and adds the thumbnail to the published
+version. The upload stays `applied`. The [lost jobs](#lost-jobs)
 check covers it too.
 
 **Regenerating thumbnails.** Moderators can regenerate one material's thumbnail
@@ -273,13 +300,13 @@ browser renders itself. Other types get `thumbnail_type: "none"`.
 | Stage | Failure mode | Outcome |
 |---|---|---|
 | YARA match | Hard | Upload rejected, no retry |
-| OLE macro detected | Hard | Upload rejected |
+| Office macro detected | Hard | Upload rejected |
 | Unexpected worker error (storage outage, …) | Transient | Retried up to 3 attempts with no client-visible failure, then `failed` and dead-lettered |
 | Job timeout, or worker killed too many times | Hard | Marked `failed` by a periodic check, see below |
+| Parser killed by a memory or CPU limit | Transient | Same as an unexpected worker error; the file is never labeled as malware |
 | Worker restart during processing | Transient | Job reruns from the start |
 | Thumbnail failure | Soft | No thumbnail, upload completes |
 | Post-scan or automatic merge error | Transient | Retried up to 3 attempts, then dead-lettered |
-| Webhook failure (network, HTTP 5xx) | Transient | Retried after 30 s and 2 min, then dead-lettered |
 | MalwareBazaar unreachable | Configurable | Three bounded attempts, then retry-later in fail-closed mode; skipped in fail-open mode |
 
 ### Lost jobs
@@ -292,7 +319,7 @@ three full attempts (about 33 minutes with the default `UPLOAD_PIPELINE_MAX_SECO
 - Still `processing`: the upload becomes `failed`, the client is told, and its storage
   reservation and pending-upload slot are released.
 - `clean` or `applied` but post-processing never finished: `processing_status` becomes `degraded`, so
-  webhooks and automatic merges are no longer blocked.
+  automatic merges are no longer blocked.
 
 ### Dead letters
 

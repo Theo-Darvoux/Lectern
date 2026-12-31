@@ -1,8 +1,7 @@
-"""Tests for the five confirmed bugs fixed in the worker / file-processing layer,
+"""Tests for confirmed bugs fixed in the worker / file-processing layer,
 plus the Redis resilience fix (Bug 6).
 
 Bug 1 – CAS Lua script called with only 1 key in storage_ops (storage leak)
-Bug 2 – Webhook dead-letter UploadWorkerRepository receives raw dict (records lost)
 Bug 3 – Thumbnail temp files not cleaned in finally block (disk leak)
 Bug 5 – Cron jobs create a new AsyncEngine per run instead of reusing ctx one
 Bug 6 – arq RedisSettings conn_timeout=1s causes worker crash on BGSAVE spike
@@ -10,7 +9,6 @@ Bug 6 – arq RedisSettings conn_timeout=1s causes worker crash on BGSAVE spike
 
 from __future__ import annotations
 
-from contextlib import nullcontext
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -75,65 +73,6 @@ async def test_delete_storage_objects_non_cas_deletes_directly() -> None:
         await delete_storage_objects(ctx, ["quarantine/user/upload/file.pdf"])
 
     mock_delete.assert_awaited_once_with("quarantine/user/upload/file.pdf")
-
-
-# ── Bug 2: Webhook dead-letter type mismatch ─────────────────────────────────
-
-
-@pytest.mark.asyncio
-async def test_webhook_dlq_uses_worker_context() -> None:
-    """dispatch_webhook must wrap ctx in WorkerContext before passing to UploadWorkerRepository."""
-    import uuid
-
-    from app.workers.webhook_dispatch import _MAX_ATTEMPTS, dispatch_webhook
-
-    upload_id = str(uuid.uuid4())
-
-    mock_session = AsyncMock()
-    mock_session.__aenter__ = AsyncMock(return_value=mock_session)
-    mock_session.__aexit__ = AsyncMock(return_value=False)
-
-    row = MagicMock()
-    row.webhook_url = "https://example.com/hook"
-    row.upload_id = upload_id
-    row.status = "clean"
-    row.final_key = "cas/webhook-dlq"
-    row.cas_ref_count = 1
-    row.sha256 = None
-    row.mime_type = None
-    row.size_bytes = None
-    mock_session.scalar = AsyncMock(return_value=row)
-
-    mock_insert_dlq = AsyncMock()
-    mock_response = MagicMock(is_success=False, status_code=503)
-
-    ctx = {
-        "db_sessionmaker": lambda: mock_session,
-        "redis": AsyncMock(),
-        "job_try": _MAX_ATTEMPTS,
-    }
-
-    with (
-        patch("app.workers.upload.lifecycle_lock.redis_lock", lambda *_a, **_kw: nullcontext()),
-        patch(
-            "app.workers.webhook_dispatch.resolve_safe_url_async",
-            new_callable=AsyncMock,
-            return_value=MagicMock(),
-        ),
-        patch(
-            "app.workers.webhook_dispatch.post_pinned_https",
-            new_callable=AsyncMock,
-            return_value=mock_response,
-        ),
-        patch(
-            "app.workers.upload.repository.UploadWorkerRepository.insert_dead_letter",
-            mock_insert_dlq,
-        ),
-    ):
-        await dispatch_webhook(ctx, upload_id=upload_id)
-
-    # insert_dead_letter must be called (repo was constructed correctly)
-    mock_insert_dlq.assert_awaited_once()
 
 
 # ── Bug 3: Thumbnail temp file leak ──────────────────────────────────────────

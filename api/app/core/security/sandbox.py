@@ -115,6 +115,10 @@ def _sandbox_environment(*, python_runtime: bool = False) -> dict[str, str]:
         and path.exists()
         and path.name in {"site-packages", "dist-packages"}
     ]
+    from app.config import settings
+
+    # The child builds its own settings and sees neither .env nor the parent environment.
+    environment["ALLOW_EXTERNAL_DOCUMENT_LINKS"] = str(settings.allow_external_document_links)
     environment["PATH"] = f"{Path(sys.prefix) / 'bin'}:{environment['PATH']}"
     environment["LD_LIBRARY_PATH"] = str(Path(sys.base_prefix) / "lib")
     # Never expose the project root: it may contain runtime .env files. Mount
@@ -158,6 +162,17 @@ def _validate_bind_path(path: Path | str, *, processing_root: Path) -> Path:
     if not resolved.is_relative_to(processing_root):
         raise ValueError(f"Sandbox path is outside processing root: {resolved}")
     return resolved
+
+
+def rewrite_size_limit(source: Path) -> int:
+    """Largest output allowed when a sandboxed command rewrites ``source``.
+
+    Uploads of some types may exceed the general limit, and a rewritten file is about as
+    large as its source.
+    """
+    from app.config import settings
+
+    return max(settings.sandbox_file_size_limit_mb * 1024 * 1024, 2 * source.stat().st_size)
 
 
 def _resource_limit_prefix(*, file_size_limit_bytes: int | None = None) -> list[str]:

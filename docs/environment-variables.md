@@ -335,11 +335,10 @@ The default in `compose.yaml` is 1 replica for dev; set these to 2+ in productio
 
 ---
 
-## Webhooks & backups
+## Backups
 
 | Variable | Default | Description |
 |---|---|---|
-| `WEBHOOK_SECRET` | *(derived from `SECRET_KEY`)* | **Secret.** HMAC-SHA256 signing secret for outgoing webhooks. Set explicitly to rotate independently of the JWT secret. |
 | `BACKUP_DIR` | `/var/lib/lectern/backups` | Where the API writes backups (mounted as a volume in compose). |
 
 ---

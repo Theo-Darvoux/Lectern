@@ -34,7 +34,7 @@ from app.core.database.database import async_session_factory
 from app.core.database.post_commit import dispatch_post_commit_actions, persist_post_commit_jobs
 from app.core.database.redis import RedisClient, get_redis
 from app.core.events.processing import ProcessingFile
-from app.core.media.mimetypes import MimeRegistry, guess_mime_from_bytes
+from app.core.media.mimetypes import MimeRegistry, detect_upload_mime
 from app.core.security.async_utils import shielded_to_thread
 from app.core.security.file_security import SvgSecurityError, check_svg_safety_stream
 from app.core.security.isolated_parser import extract_zip_isolated
@@ -225,7 +225,7 @@ async def upload_batch_zip(
                     with pf.open("rb") as fh:
                         head = fh.read(MAGIC_HEADER_SIZE)
 
-                    real_mime = guess_mime_from_bytes(head)
+                    real_mime = detect_upload_mime(safe_name, head)
                     if real_mime != "application/octet-stream":
                         try:
                             safe_name, ext = _apply_mime_correction(

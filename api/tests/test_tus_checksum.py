@@ -127,3 +127,24 @@ async def test_tus_patch_wrong_checksum():
 
             await tus_patch(uuid.UUID(tus_id), mock_request, mock_user, mock_redis, AsyncMock())
         assert exc.value.status_code == 460
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("header", ["md5 AAAA", "sha256", "sha256 AAAA extra"])
+async def test_tus_patch_malformed_checksum_is_refused(header):
+    import uuid
+
+    from app.core.common.exceptions import BadRequestError
+
+    content = b"hello world"
+    mock_user = MagicMock()
+    mock_user.id = "user-123"
+    mock_redis = AsyncMock()
+    mock_redis.get.return_value = None
+    mock_redis.register_script = MagicMock(return_value=AsyncMock(return_value=1))
+    mock_redis.hgetall.return_value = _mock_tus_state(content)
+
+    with pytest.raises(BadRequestError, match="Upload-Checksum"):
+        await tus_patch(
+            uuid.uuid4(), _mock_tus_request(content, header), mock_user, mock_redis, AsyncMock()
+        )

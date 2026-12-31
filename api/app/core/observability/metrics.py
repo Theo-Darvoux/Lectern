@@ -21,7 +21,6 @@ from prometheus_client import CollectorRegistry, Counter, Histogram
 __all__ = [
     "REGISTRY",
     "upload_pipeline_total",
-    "upload_webhook_total",
     "upload_pipeline_duration",
     "upload_scan_duration",
     "upload_file_size",
@@ -40,14 +39,6 @@ upload_pipeline_total = Counter(
 - ``status``: ``clean`` | ``malicious`` | ``failed`` | ``cas_hit``
 - ``mime_category``: coarse MIME group (image, video, audio, document, text, office, other)
 """
-
-upload_webhook_total = Counter(
-    "lectern_upload_webhook_total",
-    "Total webhook dispatch attempts, labelled by outcome.",
-    labelnames=["outcome"],
-    registry=REGISTRY,
-)
-"""Labels: ``outcome``: ``success`` | ``http_error`` | ``network_error`` | ``skipped``"""
 
 _PIPELINE_DURATION_BUCKETS = (0.1, 0.5, 1, 2, 5, 10, 30, 60, 120, 300, 600)
 _SCAN_DURATION_BUCKETS = (0.05, 0.1, 0.25, 0.5, 1, 2, 5, 10, 30, 60)
@@ -89,11 +80,7 @@ upload_file_size = Histogram(
 
 
 _DOCUMENT_MIMES = frozenset(("application/pdf", "application/epub+zip", "image/vnd.djvu"))
-_OFFICE_PREFIXES = (
-    "application/vnd.openxmlformats",
-    "application/msword",
-    "application/vnd.ms-",
-)
+_OFFICE_PREFIX = "application/vnd.openxmlformats"
 
 
 def mime_category(mime_type: str) -> str:
@@ -108,6 +95,6 @@ def mime_category(mime_type: str) -> str:
         return "audio"
     if mime_type.startswith("text/"):
         return "text"
-    if mime_type.startswith(_OFFICE_PREFIXES):
+    if mime_type.startswith(_OFFICE_PREFIX):
         return "office"
     return "other"

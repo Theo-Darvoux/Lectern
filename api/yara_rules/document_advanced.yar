@@ -38,57 +38,6 @@ rule RTF_Embedded_Object_Suspicious
         $rtf at 0 and $obj and $embed and ($pkg or $shell)
 }
 
-rule XLM_Excel4_Macro
-{
-    meta:
-        description = "Excel document with XLM (Excel 4.0) macro formulas"
-        severity = "high"
-
-    strings:
-        // OLE2 header for .xls files
-        $ole = { D0 CF 11 E0 A1 B1 1A E1 }
-        // XLM dangerous function names in BIFF records
-        $exec1 = "EXEC" ascii wide nocase
-        $exec2 = "CALL" ascii wide nocase
-        $exec3 = "RUN" ascii wide nocase
-        $exec4 = "REGISTER" ascii wide nocase
-        $exec5 = "HALT" ascii wide nocase
-        // Excel 4.0 macro sheet markers
-        $macro_sheet1 = "\x01\x04" // BIFF macro sheet type
-        $macro_sheet2 = "Excel 4.0" ascii nocase
-
-    condition:
-        $ole at 0 and
-        any of ($macro_sheet*) and
-        2 of ($exec*)
-}
-
-rule OOXML_VBA_Project
-{
-    meta:
-        description = "OOXML document containing VBA macros (vbaProject.bin)"
-        severity = "medium"
-
-    strings:
-        $pk = "PK\x03\x04"
-        // VBA project binary inside the ZIP
-        $vba1 = "vbaProject.bin" ascii
-        $vba2 = "VBAProject" ascii
-        // Suspicious VBA keywords inside the binary
-        $auto1 = "AutoOpen" ascii wide nocase
-        $auto2 = "AutoExec" ascii wide nocase
-        $auto3 = "Document_Open" ascii wide nocase
-        $auto4 = "Workbook_Open" ascii wide nocase
-        $exec1 = "Shell" ascii wide
-        $exec2 = "WScript" ascii wide nocase
-        $exec3 = "Powershell" ascii wide nocase
-        $exec4 = "cmd.exe" ascii wide nocase
-
-    condition:
-        $pk at 0 and any of ($vba*) and
-        (any of ($auto*) or any of ($exec*))
-}
-
 rule PDF_Name_Hex_Obfuscation
 {
     meta:
@@ -129,29 +78,4 @@ rule Encrypted_Document_Indicator
     condition:
         ($ole at 0 and any of ($enc*)) or
         ($pk_enc at 0)
-}
-
-rule DDE_In_OOXML
-{
-    meta:
-        description = "OOXML document with DDE field codes (command execution without macros)"
-        severity = "high"
-
-    strings:
-        $pk = "PK\x03\x04"
-        // Real DDE attacks use Word field instructions: { DDEAUTO ... } or
-        // { DDE ... }. Match the field-code form (keyword followed by whitespace),
-        // not a bare "DDE" substring — the latter matches inside ordinary words
-        // (e.g. "a[dde]d", "la[dde]r") and would false-positive on course
-        // materials that discuss shell tooling (cmd.exe / powershell / …).
-        $dde1 = "DDEAUTO" ascii nocase
-        $dde2 = /DDE[ \t\r\n]/ ascii nocase
-        // DDE typically targets these executables
-        $cmd1 = "cmd.exe" ascii nocase
-        $cmd2 = "powershell" ascii nocase
-        $cmd3 = "mshta" ascii nocase
-        $cmd4 = "certutil" ascii nocase
-
-    condition:
-        $pk at 0 and any of ($dde*) and any of ($cmd*)
 }
