@@ -199,3 +199,21 @@ async def test_failed_cas_write_does_not_block_the_next_one(
     await facade.upload_file(b"second", "cas/second")
 
     assert backend.client.objects == {"cas/second": b"second"}
+
+
+async def test_bucket_bytes_counts_every_object_and_lists_once(
+    monkeypatch: pytest.MonkeyPatch, fake_redis_setup: Any
+) -> None:
+    listings = 0
+
+    async def objects() -> Any:
+        nonlocal listings
+        listings += 1
+        for key in ("cas/a", "thumbnails/a.webp", "avatars/u/a.webp"):
+            yield {"Key": key, "Size": 10}
+
+    monkeypatch.setattr(capacity, "list_objects", objects)
+
+    assert await capacity.get_bucket_bytes(fake_redis_setup) == 30
+    assert await capacity.get_bucket_bytes(fake_redis_setup) == 30
+    assert listings == 1

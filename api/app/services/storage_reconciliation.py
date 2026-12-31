@@ -1,23 +1,19 @@
 """Compare object storage with the database, and delete the objects nothing owns."""
 
 import logging
-from datetime import UTC, datetime
 from typing import Any
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.common.exceptions import BadRequestError
-from app.core.security.cas import hmac_cas_key
 from app.core.storage.facade import delete_object, list_objects
 from app.core.storage.liveness import (
     acquire_storage_lifecycle_xact_lock,
+    live_storage_keys,
     storage_key_is_live,
-    upload_holds_objects,
 )
 from app.models.material import MaterialVersion
-from app.models.pull_request import PRStatus, PullRequest
-from app.models.upload import Upload
 
 logger = logging.getLogger(__name__)
 
@@ -29,101 +25,51 @@ _PRUNEABLE_PREFIXES = ("cas/", "thumbnails/")
 
 async def find_storage_drift(db: AsyncSession) -> dict[str, Any]:
     """Identify orphaned S3 objects and missing database files."""
-    # We need both main files (via CAS) and thumbnails.
-    result = await db.execute(select(MaterialVersion.cas_sha256, MaterialVersion.thumbnail_key))
-    db_cas_ids = set()
-    db_thumbnail_keys = set()
-    for cas_sha256, thumbnail_key in result.all():
-        if cas_sha256:
-            cas_id = hmac_cas_key(cas_sha256).split(":")[-1]
-            db_cas_ids.add(cas_id)
-        if thumbnail_key:
-            db_thumbnail_keys.add(thumbnail_key)
-
-    # Protect CAS objects for uploads that have been processed but not yet approved
-    # into a MaterialVersion (clean uploads awaiting PR submission, open PRs).
-    # Without this, these objects are wrongly flagged as orphans and pruned.
-    upload_result = await db.execute(
-        select(Upload.final_key).where(
-            Upload.final_key.is_not(None),
-            Upload.final_key.like("cas/%"),
-            Upload.status.not_in(["failed", "malicious"]),
-        )
-    )
-    for (final_key,) in upload_result.all():
-        if final_key:
-            db_cas_ids.add(final_key.split("/")[-1])
-
-    held_thumbnails = await db.scalars(
-        select(Upload.thumbnail_key).where(
-            Upload.thumbnail_key.is_not(None), upload_holds_objects(datetime.now(UTC))
-        )
-    )
-    held_thumbnail_keys = set(held_thumbnails.all())
-
-    # Protect CAS objects referenced by open PRs (not yet approved)
-    pr_result = await db.execute(select(PullRequest).where(PullRequest.status == PRStatus.OPEN))
-    for pr in pr_result.scalars():
-        for op in pr.payload:
-            for fk in [op.get("file_key")] + [
-                att.get("file_key") if isinstance(att, dict) else None
-                for att in (op.get("attachments") or [])  # type: ignore[attr-defined]
-            ]:
-                if fk and str(fk).startswith("cas/"):
-                    db_cas_ids.add(str(fk).split("/")[-1])
-
-    s3_cas_ids = {}  # cas_id -> size
-    s3_thumbnail_keys = {}  # key -> size
-    other_objects = []
-
-    total_s3_bytes = 0
+    # List the bucket before reading the owners, so that an object published meanwhile
+    # is not reported as an orphan.
+    sizes: dict[str, int] = {}
+    folders: dict[str, dict[str, int]] = {}
     async for obj in list_objects():
-        key = obj["Key"]
-        size = obj["Size"]
-        total_s3_bytes += size
+        key, size = obj["Key"], obj["Size"]
+        sizes[key] = size
+        folder = folders.setdefault(key.split("/", 1)[0], {"count": 0, "bytes": 0})
+        folder["count"] += 1
+        folder["bytes"] += size
 
-        if key.startswith("cas/"):
-            cas_id = key.split("/")[-1]
-            s3_cas_ids[cas_id] = size
-        elif key.startswith("thumbnails/"):
-            s3_thumbnail_keys[key] = size
-        else:
-            other_objects.append({"key": key, "size": size})
+    orphans: dict[str, list[dict[str, Any]]] = {}
+    for prefix in _PRUNEABLE_PREFIXES:
+        live = await live_storage_keys(db, prefix)
+        orphans[prefix] = [
+            {"key": key, "size": size}
+            for key, size in sizes.items()
+            if key.startswith(prefix) and key not in live
+        ]
 
-    # Orphans: in S3 but not in the database.
-    orphaned_cas = [
-        {"key": f"cas/{cid}", "size": size}
-        for cid, size in s3_cas_ids.items()
-        if cid not in db_cas_ids
-    ]
-    orphaned_thumbnails = [
-        {"key": key, "size": size}
-        for key, size in s3_thumbnail_keys.items()
-        if key not in db_thumbnail_keys and key not in held_thumbnail_keys
-    ]
-
-    # Missing: in the database but not in S3.
-    missing_cas = [cid for cid in db_cas_ids if cid not in s3_cas_ids]
-    missing_thumbnails = [key for key in db_thumbnail_keys if key not in s3_thumbnail_keys]
-
-    orphan_total_size = sum(o["size"] for o in orphaned_cas) + sum(
-        o["size"] for o in orphaned_thumbnails
+    # Only published versions count as missing. A released upload keeps the key of an
+    # object that cleanup has rightly deleted.
+    file_keys = await db.scalars(
+        select(MaterialVersion.file_key).where(MaterialVersion.file_key.like("cas/%")).distinct()
     )
+    missing_cas = [key for key in file_keys if key and key not in sizes]
+    thumbnail_keys = await db.scalars(
+        select(MaterialVersion.thumbnail_key)
+        .where(MaterialVersion.thumbnail_key.is_not(None))
+        .distinct()
+    )
+    missing_thumbnails = [key for key in thumbnail_keys if key and key not in sizes]
 
+    orphaned = [orphan for group in orphans.values() for orphan in group]
     return {
         "status": "success",
         "stats": {
-            "total_s3_objects": len(s3_cas_ids) + len(s3_thumbnail_keys) + len(other_objects),
-            "total_s3_bytes": total_s3_bytes,
-            "orphaned_objects_count": len(orphaned_cas) + len(orphaned_thumbnails),
-            "orphaned_bytes": orphan_total_size,
+            "total_s3_objects": len(sizes),
+            "total_s3_bytes": sum(sizes.values()),
+            "folders": folders,
+            "orphaned_objects_count": len(orphaned),
+            "orphaned_bytes": sum(orphan["size"] for orphan in orphaned),
             "missing_objects_count": len(missing_cas) + len(missing_thumbnails),
         },
-        "orphans": {
-            "cas": orphaned_cas,
-            "thumbnails": orphaned_thumbnails,
-            "others": other_objects,
-        },
+        "orphans": {"cas": orphans["cas/"], "thumbnails": orphans["thumbnails/"]},
         "missing": {"cas": missing_cas, "thumbnails": missing_thumbnails},
     }
 

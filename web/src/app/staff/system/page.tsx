@@ -76,6 +76,7 @@ interface ReconciliationData {
     total_s3_bytes: number;
     total_s3_objects: number;
     orphaned_bytes: number;
+    folders: Record<string, { count: number; bytes: number }>;
   };
   orphans: {
     cas: OrphanObject[];
@@ -86,6 +87,8 @@ interface ReconciliationData {
     thumbnails: string[];
   };
 }
+
+const PRUNE_BATCH_SIZE = 100;
 
 function StorageReconciliationModal() {
   const t = useTranslations("Admin.Dashboard.reconciliation");
@@ -120,11 +123,16 @@ function StorageReconciliationModal() {
 
     setPruning(true);
     try {
-      await apiFetch("/admin/storage/prune", {
-        method: "POST",
-        body: JSON.stringify(keys),
-      });
-      toast.success(t("success", { count: keys.length }));
+      let deleted = 0;
+      // Objects are deleted one by one, so a long list would outlive the proxy timeout.
+      for (let i = 0; i < keys.length; i += PRUNE_BATCH_SIZE) {
+        const res = await apiFetch<{ deleted_count: number }>("/admin/storage/prune", {
+          method: "POST",
+          body: JSON.stringify(keys.slice(i, i + PRUNE_BATCH_SIZE)),
+        });
+        deleted += res.deleted_count;
+      }
+      toast.success(t("success", { count: deleted }));
       setData(null);
     } catch (err) {
       console.error(err);
@@ -252,6 +260,22 @@ function StorageReconciliationModal() {
                 </p>
               </div>
             </div>
+
+            <ul className="space-y-1 rounded-2xl border border-muted/50 bg-muted/20 p-3">
+              {Object.entries(data.stats.folders)
+                .sort(([, a], [, b]) => b.bytes - a.bytes)
+                .map(([folder, { count, bytes }]) => (
+                  <li key={folder} className="flex items-center gap-3 text-xs">
+                    <span className="flex-1 min-w-0 truncate font-mono">{folder}/</span>
+                    <span className="text-muted-foreground">
+                      {t("stats.objects", { count })}
+                    </span>
+                    <span className="w-20 text-right font-bold tabular-nums">
+                      {formatFileSize(bytes)}
+                    </span>
+                  </li>
+                ))}
+            </ul>
 
             {totalOrphans > 0 && (
               <div className="space-y-3">
@@ -718,6 +742,16 @@ function ServiceCard({
         {/* Metadata Details */}
         {data?.metadata && Object.keys(data.metadata).length > 0 && (
           <div className="grid grid-cols-2 gap-2 pt-2 border-t border-muted/50">
+            {data.metadata.bucket_bytes !== undefined && (
+              <div className="space-y-0.5">
+                <p className="text-[9px] font-bold uppercase text-muted-foreground/70">
+                  {t("bucketSize")}
+                </p>
+                <p className="text-xs font-bold">
+                  {formatFileSize(data.metadata.bucket_bytes)}
+                </p>
+              </div>
+            )}
             {data.metadata.usage_bytes !== undefined && (
               <div className="space-y-0.5">
                 <p className="text-[9px] font-bold uppercase text-muted-foreground/70">
