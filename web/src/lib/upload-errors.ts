@@ -27,6 +27,7 @@ const TRANSLATED_ERROR_CODES = new Set([
     "ERR_SVG_UNSAFE",
     "ERR_SCAN_UNAVAILABLE",
     "ERR_QUOTA_EXCEEDED",
+    "ERR_DAILY_LIMIT",
     "ERR_STORAGE_FULL",
     "ERR_PROCESSING_FAILED",
     "ERR_PROCESSING_TIMEOUT",
@@ -42,7 +43,7 @@ export function localizeUploadError(err: unknown, t: (key: string) => string): s
         if (err.status === 429) return t("errors.rateLimited");
         if (err.status === 401 || err.status === 403) return t("errors.notAllowed");
         if (err.status >= 500) return t("errors.server");
-        return err.message;
+        return t("errors.rejected");
     }
     const isConnectionFailure =
         err instanceof TypeError ||

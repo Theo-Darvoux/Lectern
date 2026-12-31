@@ -24,7 +24,7 @@ from app.core.storage.facade import (
 from app.core.storage.liveness import (
     acquire_storage_lifecycle_xact_lock,
     storage_key_is_live,
-    upload_holds_cas_object,
+    upload_holds_objects,
 )
 from app.models.cas_staging_claim import CasStagingClaim
 from app.models.dead_letter import DeadLetterJob
@@ -133,7 +133,7 @@ async def _expire_cas_staging_claims() -> None:
 async def _expire_stale_pull_requests(redis) -> None:
     from app.services.pr.resources import _cleanup_pr_resources
 
-    cutoff = datetime.now(UTC) - timedelta(days=7)
+    cutoff = datetime.now(UTC) - timedelta(days=settings.pr_expiry_days)
     async with async_session_factory() as db:
         db.info[PostCommitKey.JOBS] = []
         stale_prs = list(
@@ -155,7 +155,11 @@ async def _expire_stale_pull_requests(redis) -> None:
         await db.commit()
         await dispatch_post_commit_actions(db)
     if stale_prs:
-        logger.info("Expired %d stale Pull Requests (older than 7 days)", len(stale_prs))
+        logger.info(
+            "Expired %d stale Pull Requests (older than %d days)",
+            len(stale_prs),
+            settings.pr_expiry_days,
+        )
 
 
 async def _abort_stale_multipart_uploads() -> None:
@@ -311,7 +315,7 @@ async def _delete_cas_orphans(cas_objects: dict[str, datetime]) -> None:
         valid_cas_ids = {key.split("/", 1)[1] for key in material_keys if key}
         upload_keys = await db.scalars(
             select(Upload.final_key).where(
-                Upload.final_key.like("cas/%"), upload_holds_cas_object(now)
+                Upload.final_key.like("cas/%"), upload_holds_objects(now)
             )
         )
         valid_cas_ids.update(key.split("/", 1)[1] for key in upload_keys if key)

@@ -5,7 +5,6 @@ Covers:
 - 3.5: CAS dual-write — _update_db_status receives cas_key + cas_ref_count
 - 3.6: Mandatory Upload DB row — create_upload_row raises on DB failure
 - 3.8: Status-based cleanup — query DB for terminal uploads (no S3 scan)
-- 3.10: Webhook retry — exponential backoff via ARQ re-enqueue, DLQ after 3 attempts
 - 3.11: Optimistic locking — version_lock on MaterialVersion, conflict detection
 """
 

@@ -262,3 +262,35 @@ describe("self-hosted handler — /file", () => {
   });
 });
 
+describe("self-hosted handler — file response headers", () => {
+  it("announces the size of a full response, except when it decompresses it", async () => {
+    const files = source({
+      plain: { bytes: utf8("0123456789"), contentType: "application/pdf" },
+      packed: { bytes: await gzip("text"), contentType: "text/plain", contentEncoding: "gzip" },
+    });
+    const plain = await handleRequest(
+      req(`/file/plain?token=${signToken({ r2_key: "plain" })}`),
+      { source: files, secret: SECRET },
+    );
+    const packed = await handleRequest(
+      req(`/file/packed?token=${signToken({ r2_key: "packed" })}`),
+      { source: files, secret: SECRET },
+    );
+    expect(plain.headers.get("Content-Length")).toBe("10");
+    expect(packed.headers.get("Content-Length")).toBeNull();
+  });
+
+  it("sandboxes every file except PDFs", async () => {
+    const files = source({ k: { bytes: utf8("x"), contentType: "application/pdf" } });
+    const policy = async (contentType?: string) => {
+      const token = signToken({ r2_key: "k", content_type: contentType });
+      const res = await handleRequest(req(`/file/k?token=${token}`), {
+        source: files,
+        secret: SECRET,
+      });
+      return res.headers.get("Content-Security-Policy");
+    };
+    expect(await policy("image/svg+xml")).toBe("sandbox");
+    expect(await policy()).toBeNull();
+  });
+});

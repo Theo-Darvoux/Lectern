@@ -11,7 +11,7 @@ Collaborative course-materials platform. Students and staff upload, browse, anno
 | Storage | Cloudflare R2 (S3-compatible) with CAS deduplication |
 | Search | MeiliSearch |
 | Document editing | EuroOffice |
-| File safety | YARA · MalwareBazaar · pikepdf · oletools |
+| File safety | YARA · MalwareBazaar · pikepdf |
 | Background jobs | ARQ : fast queue (images/text) and slow queue (video/PDF) |
 
 ## Prerequisites

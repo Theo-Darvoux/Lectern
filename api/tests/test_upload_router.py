@@ -11,8 +11,10 @@ import uuid
 from unittest.mock import ANY, AsyncMock, patch
 
 from httpx import AsyncClient
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.models.upload import Upload
 from app.models.user import User, UserRole
 
 # ── helpers ──────────────────────────────────────────────────────────────────
@@ -371,3 +373,55 @@ async def test_upload_requires_authentication(client: AsyncClient) -> None:
     """Upload endpoint returns 401 when no Authorization header is given."""
     resp = await client.post("/api/upload", files=_pdf_file())
     assert resp.status_code == 401
+
+
+@patch("app.routers.upload.direct.delete_object", new_callable=AsyncMock)
+@patch("app.routers.upload.direct.get_s3_client")
+async def test_cancel_during_the_storage_transfer_stops_a_direct_upload(
+    mock_s3_cm, mock_delete, client: AsyncClient, db_session: AsyncSession, mock_redis: AsyncMock
+) -> None:
+    user = await _create_user(db_session)
+    await db_session.commit()
+    upload_id = str(uuid.uuid4())
+    marker = f"upload:cancelled-direct:{user.id}:{upload_id}"
+
+    response = await client.delete(f"/api/upload/{upload_id}", headers=_auth_headers(user))
+    assert response.status_code == 204
+    assert marker in [call.args[0] for call in mock_redis.set.await_args_list]
+
+    mock_s3_cm.return_value.__aenter__.return_value = AsyncMock()
+    mock_redis.get.side_effect = lambda key: "1" if key == marker else None
+    response = await client.post(
+        "/api/upload", files=_pdf_file(), headers={**_auth_headers(user), "X-Upload-ID": upload_id}
+    )
+
+    assert response.status_code == 409
+    mock_delete.assert_awaited_once()
+    assert await db_session.scalar(select(Upload).where(Upload.upload_id == upload_id)) is None
+
+
+@patch("app.routers.upload.direct.get_s3_client")
+async def test_m4a_with_a_generic_mp4_brand_is_accepted(
+    mock_s3_cm, client: AsyncClient, db_session: AsyncSession
+) -> None:
+    mock_s3_cm.return_value.__aenter__.return_value = AsyncMock()
+    user = await _create_user(db_session)
+    await db_session.commit()
+    content = b"\x00\x00\x00\x20ftypmp42" + b"\x00" * 64
+
+    files = {"file": ("track.m4a", io.BytesIO(content), "audio/x-m4a")}
+    response = await client.post("/api/upload", files=files, headers=_auth_headers(user))
+
+    assert response.status_code == 202
+    assert response.json()["mime_type"] == "audio/mp4"
+
+
+async def test_legacy_office_file_is_refused(client: AsyncClient, db_session: AsyncSession) -> None:
+    user = await _create_user(db_session)
+    await db_session.commit()
+    content = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1" + b"\x00" * 64
+
+    for filename in ("report.doc", "report.docx"):
+        files = {"file": (filename, io.BytesIO(content), "application/msword")}
+        response = await client.post("/api/upload", files=files, headers=_auth_headers(user))
+        assert response.status_code == 400

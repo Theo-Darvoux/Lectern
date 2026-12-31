@@ -759,6 +759,11 @@
     "folderEmpty": "Folder is empty or contains no supported files.",
     "noValidFiles": "No valid files in folder.",
     "filesSkipped": "{count, plural, =1 {# file} other {# files}} skipped — {errors}",
+    "skipReasons": {
+      "tooDeep": "too many nested folders",
+      "fileUnreadable": "file could not be read",
+      "folderUnreadable": "folder could not be read"
+    },
     "maxFilesPerBatch": "Maximum {count} files per batch",
     "onlyAddingCapped": "Only adding {count} file(s) — batch limit is {limit}",
     "failedToReadDropped": "Failed to read dropped items",
@@ -796,6 +801,7 @@
       "network": "Connection lost. Check your network and retry.",
       "rateLimited": "Too many uploads right now. Wait a moment and retry.",
       "notAllowed": "You are not allowed to upload this file. Sign in again and retry.",
+      "rejected": "The server refused this upload. Retry, or choose another file.",
       "server": "The server could not complete this upload. Retry in a moment.",
       "ERR_FILE_TOO_LARGE": "This file exceeds the size limit for its type.",
       "ERR_FILENAME_TOO_LONG": "This file name is too long. Rename the file and retry.",
@@ -804,13 +810,13 @@
       "ERR_SVG_UNSAFE": "This SVG contains unsafe content and was rejected.",
       "ERR_SCAN_UNAVAILABLE": "The security scan is temporarily unavailable. Retry in a few minutes.",
       "ERR_QUOTA_EXCEEDED": "You have too many recent uploads. They are released once your contributions are reviewed, or after 25 hours.",
+      "ERR_DAILY_LIMIT": "You have reached the daily upload limit. Retry tomorrow.",
       "ERR_STORAGE_FULL": "Storage is full. Contact an administrator.",
       "ERR_PROCESSING_FAILED": "Processing failed. Retry, and contact support if it continues.",
       "ERR_FILE_UNREADABLE": "This file is damaged and could not be read.",
       "ERR_PROCESSING_TIMEOUT": "Processing is taking too long. Check your upload history for its status."
     },
-    "reAttachMismatch": "This is not the same file. Choose the original file.",
-    "uploadFailed": "Upload failed"
+    "reAttachMismatch": "This is not the same file. Choose the original file."
   },
   "PRWizard": {
     "createDirectory": "Create Folder",

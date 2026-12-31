@@ -34,7 +34,9 @@ from app.schemas.material import (
     UploadHistoryOut,
 )
 from app.services.upload import (
+    DIRECT_UPLOAD_CANCEL_TTL,
     cancel_upload_lifecycle,
+    direct_upload_cancel_key,
     upload_lifecycle_lock_name,
 )
 
@@ -102,7 +104,7 @@ async def cancel_upload(
         timeout=120.0,
         expire=300.0,
     ):
-        await cancel_upload_lifecycle(
+        result = await cancel_upload_lifecycle(
             upload_id=upload_id,
             user_id=str(user.id),
             redis=redis,
@@ -111,6 +113,11 @@ async def cancel_upload(
             delete_object_fn=delete_object,
             release_reservation_fn=release_storage_reservation,
         )
+        if not result.found:
+            # A direct upload has no row until its bytes are stored: let it stop itself.
+            await redis.set(
+                direct_upload_cancel_key(str(user.id), upload_id), "1", ex=DIRECT_UPLOAD_CANCEL_TTL
+            )
 
 
 # ── GET /api/upload/mine ─────────────────────────────────────────────────────

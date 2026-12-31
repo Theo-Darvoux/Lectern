@@ -102,8 +102,9 @@ class TestRateLimitUploads:
         db = AsyncMock()
         request = MagicMock(spec=Request)
 
-        with pytest.raises(RateLimitError, match="Daily upload limit"):
+        with pytest.raises(RateLimitError, match="Daily upload limit") as raised:
             await rate_limit_uploads(request, user, db, redis)
+        assert raised.value.code == "ERR_DAILY_LIMIT"
 
     @pytest.mark.asyncio
     async def test_privileged_user_has_higher_limits(self):
@@ -150,6 +151,26 @@ class TestRateLimitUploads:
         )
 
         redis.pipeline.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_repeated_sessions_for_one_group_file_use_the_account_budget(self):
+        from app.dependencies.rate_limit import _UPLOAD_LIMITS, rate_limit_uploads
+
+        minute_limit, _ = _UPLOAD_LIMITS["privileged"]
+        redis = self._make_redis(minute_count=minute_limit + 1, daily_count=1)
+        redis.register_script = MagicMock(return_value=AsyncMock(return_value=2))
+        request = MagicMock(spec=Request)
+        request.method = "POST"
+        request.url.path = "/api/upload/init"
+        request.headers = {
+            "X-Upload-Group-ID": str(uuid.uuid4()),
+            "X-Upload-ID": str(uuid.uuid4()),
+        }
+
+        with pytest.raises(RateLimitError, match="uploading too fast"):
+            await rate_limit_uploads(
+                request, self._make_user(UserRole.MODERATOR), AsyncMock(), redis
+            )
 
     @pytest.mark.asyncio
     async def test_upload_group_cannot_bypass_non_upload_mutation_limit(self):

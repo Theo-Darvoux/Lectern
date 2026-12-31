@@ -1,6 +1,6 @@
 "use client";
 
-import { useState, useRef, useCallback } from "react";
+import { useEffect, useState, useRef, useCallback } from "react";
 import {
     Dialog,
     DialogContent,
@@ -17,7 +17,8 @@ import { useStagingStore } from "@/lib/staging-store";
 import { sanitizeNameInput } from "@/lib/utils";
 import { formatFileSize, MIME_QCM } from "@/lib/file-utils";
 import { uploadFile, logicalFileSize } from "@/lib/upload-client";
-import type { Operation } from "@/lib/staging-store";
+import { cancelServerUpload, type ServerUpload } from "@/lib/upload-cancel";
+import type { Operation, StagedUpload } from "@/lib/staging-store";
 import { useTranslations } from "next-intl";
 import { Loader2, CheckCircle2, UploadCloud, X, FileIcon, ExternalLink } from "lucide-react";
 import { normalizeTargetUrl } from "@/lib/url-utils";
@@ -48,6 +49,7 @@ interface ReplacedFile {
     fileName: string;
     fileSize: number;
     fileMimeType: string;
+    upload: StagedUpload;
 }
 
 export function StagedItemEditDialog({ stagedId, onClose }: StagedItemEditDialogProps) {
@@ -71,7 +73,13 @@ export function StagedItemEditDialog({ stagedId, onClose }: StagedItemEditDialog
     const [uploadProgress, setUploadProgress] = useState(0);
     const [uploadFileName, setUploadFileName] = useState("");
     const [uploadError, setUploadError] = useState("");
-    const abortRef = useRef<AbortController | null>(null);
+    // Cancels the replacement upload, running or finished. Null once the draft owns it.
+    const cancelUploadRef = useRef<(() => void) | null>(null);
+    const cancelUpload = useCallback(() => {
+        cancelUploadRef.current?.();
+        cancelUploadRef.current = null;
+    }, []);
+    useEffect(() => cancelUpload, [cancelUpload]);
     const fileInputRef = useRef<HTMLInputElement>(null);
 
     const isMaterialOp = op?.op === "create_material" || op?.op === "edit_material";
@@ -90,9 +98,13 @@ export function StagedItemEditDialog({ stagedId, onClose }: StagedItemEditDialog
     const currentFileSize = op?.op === "create_material" ? (op.file_size ?? 0) : 0;
 
     const handleFileSelected = useCallback(async (file: File) => {
-        abortRef.current?.abort();
+        cancelUpload();
         const ctrl = new AbortController();
-        abortRef.current = ctrl;
+        const upload: ServerUpload = { uploadId: crypto.randomUUID() };
+        cancelUploadRef.current = () => {
+            ctrl.abort();
+            cancelServerUpload(upload);
+        };
         setUploadState("uploading");
         setUploadProgress(0);
         setUploadFileName(file.name);
@@ -101,6 +113,13 @@ export function StagedItemEditDialog({ stagedId, onClose }: StagedItemEditDialog
         try {
             const result = await uploadFile(file, {
                 signal: ctrl.signal,
+                uploadId: upload.uploadId,
+                onTusUrlAvailable: (url) => {
+                    upload.tusUrl = url;
+                },
+                onMultipartStarted: (id) => {
+                    upload.multipartUploadId = id;
+                },
                 onProgress: setUploadProgress,
             });
             setUploadState("done");
@@ -109,24 +128,23 @@ export function StagedItemEditDialog({ stagedId, onClose }: StagedItemEditDialog
                 fileName: result.correctedName ?? file.name,
                 fileSize: logicalFileSize(result),
                 fileMimeType: result.mime_type,
+                upload: { id: result.uploadId, uploadedAt: Date.now() },
             });
         } catch (err) {
             if (ctrl.signal.aborted) return;
             setUploadState("error");
             setUploadError(localizeUploadError(err, tUpload));
-        } finally {
-            abortRef.current = null;
         }
-    }, [tUpload]);
+    }, [cancelUpload, tUpload]);
 
     const resetUpload = useCallback(() => {
-        abortRef.current?.abort();
+        cancelUpload();
         setReplacedFile(null);
         setUploadState("idle");
         setUploadProgress(0);
         setUploadFileName("");
         setUploadError("");
-    }, []);
+    }, [cancelUpload]);
 
     const handleSave = () => {
         if (stagedId === null || !op || !detailed) return;
@@ -154,14 +172,15 @@ export function StagedItemEditDialog({ stagedId, onClose }: StagedItemEditDialog
             newOp.file_name = replacedFile.fileName;
             newOp.file_size = replacedFile.fileSize;
             newOp.file_mime_type = replacedFile.fileMimeType;
+            newOp.upload = replacedFile.upload;
         }
 
-        updateOperation(stagedId, newOp as unknown as Operation);
+        if (updateOperation(stagedId, newOp as unknown as Operation)) cancelUploadRef.current = null;
         onClose();
     };
 
     const handleClose = () => {
-        abortRef.current?.abort();
+        cancelUpload();
         onClose();
     };
 

@@ -50,7 +50,8 @@ is just env changes.
 
 If the browser reaches storage on a different address than the API does
 (common behind a reverse proxy), set `S3_PUBLIC_ENDPOINT` to the browser-facing
-one.
+one. With the `seaweedfs-prod` profile, use `<your-domain>/s3`: the bundled nginx forwards
+that path to SeaweedFS.
 
 ### Signed delivery worker (optional)
 

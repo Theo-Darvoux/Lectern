@@ -52,8 +52,8 @@ async def acquire_storage_lifecycle_xact_lock(db: AsyncSession, file_key: str) -
         raise RuntimeError(f"Unsupported database dialect for storage lifecycle locking: {dialect}")
 
 
-def upload_holds_cas_object(now: datetime) -> ColumnElement[bool]:
-    """Match uploads whose CAS object garbage collection must still keep."""
+def upload_holds_objects(now: datetime) -> ColumnElement[bool]:
+    """Match uploads whose CAS object and thumbnail garbage collection must still keep."""
     return or_(Upload.cas_ref_count > 0, Upload.updated_at >= now - _ORPHAN_GRACE)
 
 
@@ -70,7 +70,6 @@ async def storage_key_is_live(
     """
     now = now or datetime.now(UTC)
     revert_cutoff = now - timedelta(days=settings.pr_revert_grace_days)
-    orphan_cutoff = now - _ORPHAN_GRACE
 
     if file_key.startswith("cas/"):
         # Ownership moves between these tables within one transaction, so a single
@@ -79,9 +78,7 @@ async def storage_key_is_live(
         # transaction may be consuming or restoring them. Cleanup deletes those rows,
         # under their row locks, and only then is the object an orphan.
         owners: CompoundSelect[Any] = union_all(
-            select(Upload.final_key).where(
-                Upload.final_key == file_key, upload_holds_cas_object(now)
-            ),
+            select(Upload.final_key).where(Upload.final_key == file_key, upload_holds_objects(now)),
             select(CasStagingClaim.file_key).where(CasStagingClaim.file_key == file_key),
             select(PRFileClaim.file_key).where(PRFileClaim.file_key == file_key),
             select(MaterialVersion.file_key).where(MaterialVersion.file_key == file_key),
@@ -107,10 +104,7 @@ async def storage_key_is_live(
 
         upload_live = await db.scalar(
             select(Upload.id)
-            .where(
-                Upload.thumbnail_key == file_key,
-                Upload.updated_at >= orphan_cutoff,
-            )
+            .where(Upload.thumbnail_key == file_key, upload_holds_objects(now))
             .limit(1)
         )
         return upload_live is not None

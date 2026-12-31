@@ -50,6 +50,8 @@ export function logicalFileSize(result: Pick<UploadResult, "size" | "original_si
 }
 
 interface UploadResult {
+    /** Server-side identity, which differs from the client's for resumable transports. */
+    uploadId: string;
     file_key: string;
     size: number;
     /** Size before server-side compression/optimisation. Equals size if unchanged. */
@@ -94,6 +96,9 @@ const RESPONSE_TIMEOUT_MS = 120_000;
 
 
 const MAX_TRANSFER_ATTEMPTS = 5;
+
+/** The API counts uploads per minute: the waits between all attempts must outlast that minute. */
+const RATE_LIMIT_RETRY_MS = 20_000;
 
 // ── Internal types ────────────────────────────────────────────────────────────
 
@@ -214,8 +219,15 @@ class StorageUnreachableError extends Error {
     }
 }
 
+/** A daily limit is also a 429, but lasts until tomorrow: every retry would be refused. */
+const DAILY_LIMIT_CODE = "ERR_DAILY_LIMIT";
+
+function _isRateLimited(err: unknown): boolean {
+    return err instanceof ApiError && err.status === 429 && err.error_code !== DAILY_LIMIT_CODE;
+}
+
 function _isRetryable(err: unknown): boolean {
-    if (err instanceof ApiError) return err.status === 408 || err.status === 429 || err.status >= 500;
+    if (err instanceof ApiError) return err.status === 408 || _isRateLimited(err) || err.status >= 500;
     return (
         err instanceof TransferInterruptedError ||
         err instanceof TypeError ||
@@ -241,15 +253,22 @@ function _sleep(ms: number, signal?: AbortSignal): Promise<void> {
     });
 }
 
-/** Run an idempotent request, backing off on transient failures. */
-async function _withRetry<T>(attempt: () => Promise<T>, signal?: AbortSignal): Promise<T> {
+/** Run a request again after a failure that `isRetryable` accepts, with a growing delay. */
+async function _withRetry<T>(
+    attempt: () => Promise<T>,
+    signal?: AbortSignal,
+    isRetryable: (err: unknown) => boolean = _isRetryable,
+): Promise<T> {
     for (let attempts = 1; ; attempts++) {
         try {
             return await attempt();
         } catch (err) {
             if (signal?.aborted) throw new Error(UPLOAD_CANCELLED);
-            if (attempts >= MAX_TRANSFER_ATTEMPTS || !_isRetryable(err)) throw err;
-            await _sleep(Math.min(1_000 * 2 ** (attempts - 1), 15_000) + Math.random() * 250, signal);
+            if (attempts >= MAX_TRANSFER_ATTEMPTS || !isRetryable(err)) throw err;
+            const delay = _isRateLimited(err)
+                ? RATE_LIMIT_RETRY_MS
+                : Math.min(1_000 * 2 ** (attempts - 1), 15_000);
+            await _sleep(delay + Math.random() * 250, signal);
         }
     }
 }
@@ -405,21 +424,35 @@ async function _beginMultipart(file: File, options: UploadFileOptions): Promise<
         }
     }
 
-    const session = await apiRequest("/upload/presigned-multipart/init", {
-        method: "POST",
-        headers: { "Content-Type": "application/json", ..._authHeaders(options) },
-        body: JSON.stringify({
-            filename: file.name,
-            size: file.size,
-            mime_type: file.type || "application/octet-stream",
-        }),
-        signal: options.signal,
-        timeoutMs: UPLOAD_CONTROL_TIMEOUT_MS,
-    }).then((response) => response.json() as Promise<MultipartSession>);
+    // Each accepted request opens a session, so only a refusal is safe to repeat.
+    const session = await _withRetry(
+        () =>
+            apiRequest("/upload/presigned-multipart/init", {
+                method: "POST",
+                headers: { "Content-Type": "application/json", ..._authHeaders(options) },
+                body: JSON.stringify({
+                    filename: file.name,
+                    size: file.size,
+                    mime_type: file.type || "application/octet-stream",
+                }),
+                signal: options.signal,
+                timeoutMs: UPLOAD_CONTROL_TIMEOUT_MS,
+            }).then((response) => response.json() as Promise<MultipartSession>),
+        options.signal,
+        _isRateLimited,
+    );
     if (!totalsMatch(session)) {
         throw new Error("Server multipart plan does not match the file size");
     }
     return session;
+}
+
+/** Whether the API answers right now, which tells a blocked bucket from a lost connection. */
+function _apiAnswers(signal?: AbortSignal): Promise<boolean> {
+    return apiRequest("/upload/config", { signal, timeoutMs: UPLOAD_CONTROL_TIMEOUT_MS }).then(
+        () => true,
+        () => false,
+    );
 }
 
 async function _multipartUpload(file: File, options: UploadFileOptions): Promise<string> {
@@ -478,10 +511,10 @@ async function _multipartUpload(file: File, options: UploadFileOptions): Promise
     } catch (err) {
         parts.abort();
         if (signal?.aborted) throw new Error(UPLOAD_CANCELLED);
-        // A blocked or misconfigured bucket fails before any part is stored.
+        // A blocked bucket fails before any part is stored, while the API still answers.
         const storageUnreachable =
             err instanceof StorageUnreachableError ||
-            (err instanceof TransferInterruptedError && etags.length === 0);
+            (err instanceof TransferInterruptedError && etags.length === 0 && (await _apiAnswers(signal)));
         throw storageUnreachable ? new StorageUnreachableError((err as Error).message, session.upload_id) : err;
     } finally {
         signal?.removeEventListener("abort", abortParts);
@@ -538,8 +571,8 @@ function _tusUpload(file: File, options: UploadFileOptions): Promise<string> {
             onShouldRetry: (err) => {
                 const status = err.originalResponse?.getStatus() ?? 0;
                 const isClientError = status >= 400 && status < 500;
-                // 429 means the server's chunk slots are busy, which passes quickly.
-                const retryable = !isClientError || status === 409 || status === 423 || status === 429;
+                // Other 429s mean the server's chunk slots are busy, which passes quickly.
+                const retryable = !isClientError || status === 409 || status === 423 || _isRateLimited(_apiErrorFromTus(err));
                 return retryable && (typeof navigator === "undefined" || navigator.onLine);
             },
             onBeforeRequest: (req) => {
@@ -630,12 +663,22 @@ async function _transfer(file: File, options: UploadFileOptions): Promise<string
     return _tusUpload(file, options);
 }
 
+/**
+ * Resumable transports get their upload ID from the server, inside the key
+ * `quarantine/{user}/{uploadId}/{name}`. Any other key belongs to the ID the client sent.
+ */
+function _serverUploadId(quarantineKey: string, sentUploadId: string): string {
+    return quarantineKey.startsWith("quarantine/") ? quarantineKey.split("/")[2] : sentUploadId;
+}
+
 function _toUploadResult(
     result: NonNullable<UploadEventPayload["result"]>,
+    uploadId: string,
     fallbackName: string,
     wasCompressed: boolean,
 ): UploadResult {
     return {
+        uploadId,
         file_key: result.file_key,
         size: result.size,
         original_size: result.original_size,
@@ -652,8 +695,10 @@ function _toUploadResult(
  */
 export async function uploadFile(
     file: File,
-    options: UploadFileOptions = {},
+    callerOptions: UploadFileOptions = {},
 ): Promise<UploadResult> {
+    const uploadId = callerOptions.uploadId ?? crypto.randomUUID();
+    const options = { ...callerOptions, uploadId };
     const { onProgress, signal } = options;
 
     onProgress?.(0);
@@ -680,7 +725,7 @@ export async function uploadFile(
     });
 
     onProgress?.(100);
-    return _toUploadResult(result, file.name, compressed);
+    return _toUploadResult(result, _serverUploadId(quarantineKey, uploadId), file.name, compressed);
 }
 
 function _onStatusUpdate(
@@ -705,8 +750,8 @@ class UploadTerminalError extends Error {
     }
 }
 
-/** Maximum wall-clock time (ms) to wait for processing before giving up. */
-const PROCESSING_TOTAL_TIMEOUT_MS = 15 * 60 * 1000;
+/** Time without any progress, once a worker has started, before giving up. */
+const PROCESSING_STALL_TIMEOUT_MS = 15 * 60 * 1000;
 // Live events carry progress. Polling is only the safety net for missed events.
 const STATUS_POLL_MIN_MS = 5_000;
 const STATUS_POLL_MAX_MS = 30_000;
@@ -738,6 +783,8 @@ async function _waitForUploadCompletion(
         let pollDelay = STATUS_POLL_MIN_MS;
         let pollTimer: ReturnType<typeof setTimeout> | undefined;
         let resyncTimer: ReturnType<typeof setTimeout> | undefined;
+        let deadlineTimer: ReturnType<typeof setTimeout> | undefined;
+        let lastStep = "";
 
         const finish = (settle: () => void) => {
             if (settled) return;
@@ -758,8 +805,25 @@ async function _waitForUploadCompletion(
             options.onProgress?.(p);
         };
 
+        // A file may wait in the queue for any time, so only a started job has a deadline.
+        // Polls repeat the last event, which is not progress.
+        const extendDeadline = (payload: UploadEventPayload) => {
+            const step = `${payload.stage}|${payload.overall_percent}`;
+            if (payload.status !== "processing" || step === lastStep) return;
+            lastStep = step;
+            clearTimeout(deadlineTimer);
+            deadlineTimer = setTimeout(() => {
+                void poll().finally(() =>
+                    finish(() =>
+                        reject(new ApiError(408, "Upload processing timed out", "ERR_PROCESSING_TIMEOUT")),
+                    ),
+                );
+            }, PROCESSING_STALL_TIMEOUT_MS);
+        };
+
         const apply = (payload: UploadEventPayload) => {
             if (settled) return;
+            extendDeadline(payload);
             try {
                 const result = _handleUploadEvent(payload, onProgress, onStatusUpdate, t);
                 if (result !== null) finish(() => resolve(result));
@@ -806,14 +870,6 @@ async function _waitForUploadCompletion(
                 resyncTimer = setTimeout(() => void poll(), Math.random() * RESYNC_SPREAD_MS);
             },
         });
-
-        const deadlineTimer = setTimeout(() => {
-            void poll().finally(() =>
-                finish(() =>
-                    reject(new ApiError(408, "Upload processing timed out", "ERR_PROCESSING_TIMEOUT")),
-                ),
-            );
-        }, PROCESSING_TOTAL_TIMEOUT_MS);
 
         signal?.addEventListener("abort", onAbort, { once: true });
         void poll();
@@ -876,6 +932,7 @@ function _handleUploadEvent(
  */
 export async function trackExistingUpload(
     quarantineKey: string,
+    uploadId: string,
     options: Pick<UploadFileOptions, "onProgress" | "onStatusUpdate" | "signal" | "t"> = {},
 ): Promise<UploadResult> {
     const { onProgress, signal } = options;
@@ -889,5 +946,5 @@ export async function trackExistingUpload(
     });
 
     onProgress?.(100);
-    return _toUploadResult(result, quarantineKey, false);
+    return _toUploadResult(result, _serverUploadId(quarantineKey, uploadId), quarantineKey, false);
 }

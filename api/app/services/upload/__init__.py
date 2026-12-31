@@ -11,11 +11,13 @@ from app.services.upload.admission import (
 )
 from app.services.upload.cancellation import UploadCancellationResult, cancel_upload_lifecycle
 from app.services.upload.keys import (
+    DIRECT_UPLOAD_CANCEL_TTL,
     IDEM_KEY_PREFIX,
     IDEM_TTL,
     MULTIPART_INTENT_TTL,
     UPLOAD_INTENT_PREFIX,
     UPLOAD_INTENT_TTL,
+    direct_upload_cancel_key,
     upload_cancel_key,
     upload_lifecycle_lock_name,
 )
@@ -32,6 +34,8 @@ from app.services.upload.tus_sessions import (
 )
 
 __all__ = [
+    "DIRECT_UPLOAD_CANCEL_TTL",
+    "direct_upload_cancel_key",
     "IDEM_KEY_PREFIX",
     "IDEM_TTL",
     "MAX_PENDING_UPLOADS",

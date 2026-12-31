@@ -2,11 +2,9 @@
 
 Covers:
 - C2: Scan/strip file isolation (scan reads copy, not original)
-- H1: OLE2 macro detection (oletools analyze_macros)
 - H5: S3 copy timeout wrappers
 - M1: OOXML dead code removal
 - M2: GIF pixel budget enforcement
-- M8: OLE2 shared helper (_scan_vba_for_autoexec)
 - T2: Integration-style pipeline tests
 - T4: Security bypass attempts
 - T5: Pipeline resume after checkpoint
@@ -16,7 +14,7 @@ Covers:
 import io
 import zipfile
 from pathlib import Path
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, patch
 
 import pikepdf
 import pytest
@@ -28,10 +26,7 @@ from app.core.security.file_security import (
     check_svg_safety,
     strip_metadata_file,
 )
-from app.core.security.file_security.formats.office import (
-    _check_ole2_macros,
-    _strip_ooxml_from_path,
-)
+from app.core.security.file_security.formats.office import _strip_ooxml_from_path
 from app.workers.upload.constants import (
     _overall,
 )
@@ -77,48 +72,6 @@ def _make_gif(width: int, height: int, frames: int) -> bytes:
         loop=0,
     )
     return buf.getvalue()
-
-
-# =============================================================================
-# H1 / M8: OLE2 macro detection via analyze_macros
-# =============================================================================
-
-
-class TestOLE2MacroDetection:
-    """Legacy Office files containing any VBA project are rejected."""
-
-    def test_no_macros_passes_and_closes_parser(self):
-        parser = MagicMock()
-        parser.detect_vba_macros.return_value = False
-
-        with patch("oletools.olevba.VBA_Parser", return_value=parser):
-            _check_ole2_macros(Path("document.doc"))
-
-        parser.close.assert_called_once_with()
-
-    def test_any_macro_is_rejected_and_parser_is_closed(self):
-        parser = MagicMock()
-        parser.detect_vba_macros.return_value = True
-
-        with (
-            patch("oletools.olevba.VBA_Parser", return_value=parser),
-            pytest.raises(ValueError, match="Macro-enabled legacy Office files"),
-        ):
-            _check_ole2_macros(Path("document.doc"))
-
-        parser.close.assert_called_once_with()
-
-    def test_parser_failure_fails_closed_and_closes_parser(self):
-        parser = MagicMock()
-        parser.detect_vba_macros.side_effect = RuntimeError("broken OLE stream")
-
-        with (
-            patch("oletools.olevba.VBA_Parser", return_value=parser),
-            pytest.raises(ValueError, match="could not be validated"),
-        ):
-            _check_ole2_macros(Path("document.doc"))
-
-        parser.close.assert_called_once_with()
 
 
 # =============================================================================
@@ -555,6 +508,36 @@ class TestPDFSafetyBypass:
         with pytest.raises(ValueError, match="dangerous action"):
             check_pdf_safety(p)
 
+    @staticmethod
+    def _pdf_with_bookmarks(path, count, *, last_action=None):
+        pdf = pikepdf.new()
+        pdf.add_blank_page()
+        items = [
+            pdf.make_indirect(pikepdf.Dictionary(Title=pikepdf.String(f"Chapter {i}")))
+            for i in range(count)
+        ]
+        for current, following in zip(items, items[1:], strict=False):
+            current["/Next"] = following
+            following["/Prev"] = current
+        if last_action is not None:
+            items[-1]["/A"] = last_action
+        pdf.Root["/Outlines"] = pdf.make_indirect(
+            pikepdf.Dictionary(First=items[0], Last=items[-1])
+        )
+        pdf.save(str(path))
+
+    def test_pdf_with_many_sibling_bookmarks_is_allowed(self, tmp_path):
+        p = tmp_path / "bookmarks.pdf"
+        self._pdf_with_bookmarks(p, 1500)
+        check_pdf_safety(p)
+
+    def test_pdf_action_on_a_distant_sibling_bookmark_is_found(self, tmp_path):
+        p = tmp_path / "bookmarks.pdf"
+        action = pikepdf.Dictionary(S=pikepdf.Name("/Launch"), F=pikepdf.String("x"))
+        self._pdf_with_bookmarks(p, 300, last_action=action)
+        with pytest.raises(ValueError, match="dangerous action"):
+            check_pdf_safety(p)
+
     def test_pdf_with_safe_outline_uri_action_is_allowed(self, tmp_path):
         pdf = pikepdf.new()
         pdf.add_blank_page()
@@ -629,6 +612,45 @@ class TestSVGSafetyBypass:
 
         with pytest.raises(SvgSecurityError, match="elements are not allowed"):
             check_svg_safety(svg, "smil.svg")
+
+    @pytest.mark.parametrize("position", ["before", "inside"])
+    def test_svg_with_stylesheet_instruction(self, position):
+        instruction = '<?xml-stylesheet type="text/xsl" href="#style"?>'
+        before, inside = (instruction, "") if position == "before" else ("", instruction)
+        svg = f'{before}<svg xmlns="http://www.w3.org/2000/svg">{inside}<rect/></svg>'.encode()
+        with pytest.raises(SvgSecurityError, match="processing instructions"):
+            check_svg_safety(svg, "stylesheet.svg")
+
+    @pytest.mark.parametrize(
+        "element",
+        [
+            '<x:stylesheet xmlns:x="http://www.w3.org/1999/XSL/Transform" id="style"/>',
+            '<h:meta xmlns:h="http://www.w3.org/1999/xhtml" http-equiv="refresh"/>',
+            '<m:math xmlns:m="http://www.w3.org/1998/Math/MathML"/>',
+            "<video/>",
+        ],
+    )
+    def test_svg_with_active_or_unknown_element(self, element):
+        svg = f'<svg xmlns="http://www.w3.org/2000/svg">{element}</svg>'.encode()
+        with pytest.raises(SvgSecurityError, match="elements are not allowed"):
+            check_svg_safety(svg, "foreign.svg")
+
+    def test_svg_with_editor_metadata_passes(self):
+        svg = b"""<?xml version="1.0" encoding="UTF-8"?>
+        <svg xmlns="http://www.w3.org/2000/svg"
+             xmlns:sodipodi="http://sodipodi.sourceforge.net/DTD/sodipodi-0.dtd"
+             xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"
+             xmlns:cc="http://creativecommons.org/ns#"
+             xmlns:dc="http://purl.org/dc/elements/1.1/">
+          <sodipodi:namedview pagecolor="#ffffff"/>
+          <metadata><?xpacket begin='' id='W5M0MpCehiHzreSzNTczkc9d'?>
+            <rdf:RDF><cc:Work rdf:about=""><dc:format>image/svg+xml</dc:format></cc:Work></rdf:RDF>
+          <?xpacket end='w'?></metadata>
+          <defs><linearGradient id="a"><stop offset="0"/></linearGradient>
+            <filter id="b"><feGaussianBlur stdDeviation="2"/></filter></defs>
+          <g><text><tspan>x</tspan></text><path d="M0 0" fill="url(#a)"/></g>
+        </svg>"""
+        check_svg_safety(svg.strip(), "inkscape.svg")
 
     def test_clean_svg_passes(self):
         svg = b'<svg xmlns="http://www.w3.org/2000/svg"><rect width="100" height="100"/></svg>'

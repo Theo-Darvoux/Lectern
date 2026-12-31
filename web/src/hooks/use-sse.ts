@@ -16,6 +16,7 @@ import {
     usePendingContributionsStore,
 } from "@/lib/pending-contributions";
 import { useStagingStore } from "@/lib/staging-store";
+import { useUploadQueue } from "@/lib/upload-queue";
 
 export function useSSE() {
     const isAuthenticated = useAuthStore((state) => state.isAuthenticated);
@@ -34,6 +35,7 @@ export function useSSE() {
         usePendingContributionsStore.getState().activateOwner(ownerId);
         // A guest session can't own a draft, so it must not replace the last account's.
         useStagingStore.getState().activateOwner(isGuestUser ? null : ownerId);
+        useUploadQueue.getState().activateOwner(ownerId);
         setSSEIdentity(ownerId);
         if (!isAuthenticated) return;
 

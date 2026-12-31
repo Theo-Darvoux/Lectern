@@ -36,7 +36,6 @@ def _production_settings(**overrides: object) -> Settings:
         ),
         ("s3_access_key", "minioadmin", "development credentials are forbidden"),
         ("s3_secret_key", "minioadmin", "development credentials are forbidden"),
-        ("webhook_secret", "short", "WEBHOOK_SECRET must contain at least 32 bytes"),
         (
             "bootstrap_token",
             "short",
@@ -75,6 +74,5 @@ def test_production_accepts_independent_strong_secrets() -> None:
     settings = _production_settings(
         worker_zip_url="https://downloads.example.test",
         worker_zip_hmac_secret="w" * 32,
-        webhook_secret="h" * 32,
     )
     assert settings.environment == "production"

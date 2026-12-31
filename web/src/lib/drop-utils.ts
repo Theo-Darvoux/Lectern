@@ -10,9 +10,14 @@ export interface ScannedFile {
     relativePath: string;
 }
 
+export interface SkippedEntry {
+    path: string;
+    reason: "tooDeep" | "fileUnreadable" | "folderUnreadable";
+}
+
 export interface FolderScanResult {
     files: ScannedFile[];
-    skipped: string[];
+    skipped: SkippedEntry[];
 }
 
 export interface DroppedItems {
@@ -42,22 +47,16 @@ async function readAllEntries(reader: FileSystemDirectoryReader): Promise<FileSy
 
 const MAX_TRAVERSE_DEPTH = 20;
 
-function errorMessage(error: unknown, fallback: string): string {
-    if (typeof error !== "object" || error === null || !("message" in error)) return fallback;
-    const message = (error as { message?: unknown }).message;
-    return typeof message === "string" && message.length > 0 ? message : fallback;
-}
-
 async function traverseEntry(
     entry: FileSystemEntry,
     pathPrefix: string,
     out: ScannedFile[],
-    skipped: string[],
+    skipped: SkippedEntry[],
     visited: Set<string>,
     depth: number,
 ): Promise<void> {
     if (depth > MAX_TRAVERSE_DEPTH) {
-        skipped.push(`${pathPrefix}${entry.name}: folder nesting exceeds ${MAX_TRAVERSE_DEPTH} levels`);
+        skipped.push({ path: pathPrefix + entry.name, reason: "tooDeep" });
         return;
     }
 
@@ -70,9 +69,8 @@ async function traverseEntry(
                 (entry as FileSystemFileEntry).file(res, rej),
             );
             out.push({ file, relativePath: pathPrefix + file.name });
-        } catch (error) {
-            const detail = errorMessage(error, "file could not be read");
-            skipped.push(`${pathPrefix}${entry.name}: ${detail}`);
+        } catch {
+            skipped.push({ path: pathPrefix + entry.name, reason: "fileUnreadable" });
         }
     } else if (entry.isDirectory) {
         const dirEntry = entry as FileSystemDirectoryEntry;
@@ -87,8 +85,7 @@ async function traverseEntry(
             // OS or browser denied access to this subdirectory — skip it rather
             // than aborting the entire traversal.
             console.warn(`drop-utils: could not read directory "${dirEntry.fullPath}":`, err);
-            const detail = errorMessage(err, "folder could not be read");
-            skipped.push(`${pathPrefix}${dirEntry.name}: ${detail}`);
+            skipped.push({ path: pathPrefix + dirEntry.name, reason: "folderUnreadable" });
             return;
         }
         for (const child of children) {
@@ -110,7 +107,7 @@ async function traverseEntry(
  */
 export async function traverseFolder(entry: FileSystemDirectoryEntry): Promise<FolderScanResult> {
     const out: ScannedFile[] = [];
-    const skipped: string[] = [];
+    const skipped: SkippedEntry[] = [];
     const visited = new Set<string>();
     await traverseEntry(entry, "", out, skipped, visited, 0);
     return { files: out, skipped };

@@ -226,7 +226,7 @@ export function ReviewDrawer() {
     const reviewOpen = useStagingStore((s) => s.reviewOpen);
     const setReviewOpen = useStagingStore((s) => s.setReviewOpen);
     const removeOperation = useStagingStore((s) => s.removeOperation);
-    const removeOperations = useStagingStore((s) => s.removeOperations);
+    const settleOperations = useStagingStore((s) => s.settleOperations);
     const clearOperations = useStagingStore((s) => s.clearOperations);
     const purgeExpired = useStagingStore((s) => s.purgeExpired);
 
@@ -331,7 +331,7 @@ export function ReviewDrawer() {
 
         if (result) {
             // Only what was sent: another tab may have added to the draft meanwhile.
-            removeOperations(submitted.map((entry) => entry.id));
+            settleOperations(submitted.map((entry) => entry.id));
             resetForm();
             setReviewOpen(false);
         }

@@ -29,7 +29,6 @@ from app.workers.storage_ops import (
 )
 from app.workers.upload.constants import UPLOAD_JOB_TIMEOUT_SECONDS
 from app.workers.view_reset import reset_14d_views, reset_daily_views
-from app.workers.webhook_dispatch import dispatch_webhook
 from app.workers.year_rollover import year_rollover
 
 
@@ -44,20 +43,15 @@ async def startup(ctx: dict[str, Any]) -> None:
             "bwrap (bubblewrap) is required but not found. Install it: apt install bubblewrap"
         )
 
-    try:
-        import oletools.olevba as _olevba
-
-        _ = _olevba
-    except ImportError:
-        raise RuntimeError(
-            "oletools is required for OLE2 macro detection. Install: pip install oletools"
-        )
-
     from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
+    from app.core.security.processing_paths import remove_stale_processing_files
     from app.core.security.scanner import MalwareScanner
 
-    # Workers need their own arq pool to enqueue follow-up jobs (webhooks, outbox rows).
+    if removed := remove_stale_processing_files(UPLOAD_JOB_TIMEOUT_SECONDS):
+        logger.info("Removed %d stale file(s) from the processing root", removed)
+
+    # Workers need their own arq pool to enqueue follow-up jobs (outbox rows).
     try:
         await init_arq_pool()
     except Exception as exc:
@@ -146,7 +140,6 @@ class WorkerSettings:
         process_upload,
         process_upload_post_scan,
         recalculate_thumbnail,
-        dispatch_webhook,
         reset_14d_views,
         dispatch_outbox,
     ]

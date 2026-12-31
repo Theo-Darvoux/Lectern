@@ -6,14 +6,17 @@ import asyncio
 import json
 import os
 import shutil
-import subprocess
 import sys
 import zipfile
 from collections.abc import Callable
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from app.core.security.file_security.errors import EXIT_UNREADABLE_FILE, UnreadableFileError
+from app.core.security.file_security.errors import (
+    EXIT_OUT_OF_MEMORY,
+    EXIT_UNREADABLE_FILE,
+    UnreadableFileError,
+)
 
 if TYPE_CHECKING:
     from PIL import Image
@@ -72,30 +75,10 @@ def _sanitize(arguments: list[str]) -> dict[str, object]:
     output_path = Path(arguments[3])
 
     from app.config import settings
-    from app.core.media.mimetypes import OLE2_MIME_TYPES
     from app.core.security.file_security.strip import strip_metadata_file
 
     settings.processing_root = str(work_dir)
-    if mime_type in OLE2_MIME_TYPES:
-        from app.core.security.file_security.formats.office import _check_ole2_macros
-
-        _check_ole2_macros(file_path)
-        sanitized = work_dir / f"document{file_path.suffix or '.doc'}"
-        shutil.copyfile(file_path, sanitized)
-        exiftool = shutil.which("exiftool")
-        if exiftool is None:
-            raise RuntimeError("exiftool is required for legacy Office sanitization")
-        completed = subprocess.run(
-            [exiftool, "-all=", "-overwrite_original", str(sanitized)],
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            timeout=30,
-            check=False,
-        )
-        if completed.returncode != 0:
-            raise UnreadableFileError("Failed to sanitize legacy Office document metadata")
-    else:
-        sanitized = asyncio.run(strip_metadata_file(file_path, mime_type))
+    sanitized = asyncio.run(strip_metadata_file(file_path, mime_type))
     if sanitized == file_path or not sanitized.is_file():
         raise ValueError("High-risk sanitizer did not produce a distinct output")
     shutil.copyfile(sanitized, output_path)
@@ -372,6 +355,9 @@ def main() -> int:
     except UnreadableFileError as exc:
         print(str(exc), file=sys.stderr)
         return EXIT_UNREADABLE_FILE
+    except MemoryError:
+        print("Parser ran out of memory", file=sys.stderr)
+        return EXIT_OUT_OF_MEMORY
     except Exception as exc:
         print(str(exc), file=sys.stderr)
         return 1

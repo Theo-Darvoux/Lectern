@@ -8,6 +8,12 @@ UPLOAD_INTENT_PREFIX = "upload:intent:"
 UPLOAD_INTENT_TTL = 3600  # 1 h to complete a presigned single-part upload
 MULTIPART_INTENT_TTL = 24 * 3600  # resumable, so it matches the tus session lifetime
 UPLOAD_CANCEL_TTL = 24 * 3600
+DIRECT_UPLOAD_CANCEL_TTL = 600
+
+
+def direct_upload_cancel_key(user_id: str, upload_id: str) -> str:
+    """Marks a cancellation that arrived before the direct upload had a database row."""
+    return f"upload:cancelled-direct:{user_id}:{upload_id}"
 
 
 def upload_cancel_key(upload_id: str) -> str:

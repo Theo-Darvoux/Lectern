@@ -45,7 +45,6 @@ class Upload(UUIDMixin, Base):
         String(20), nullable=False, default="pending", server_default="pending"
     )
     error_detail: Mapped[str | None] = mapped_column(Text, nullable=True)
-    webhook_url: Mapped[str | None] = mapped_column(Text, nullable=True)
 
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), nullable=False

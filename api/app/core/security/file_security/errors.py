@@ -15,3 +15,6 @@ class UnreadableFileError(SanitizationError):
 
 EXIT_UNREADABLE_FILE = 3
 """Exit status by which the sandboxed parser child reports UnreadableFileError."""
+
+EXIT_OUT_OF_MEMORY = 4
+"""Exit status by which the sandboxed parser child reports that it hit its memory limit."""

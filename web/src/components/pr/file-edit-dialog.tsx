@@ -2,7 +2,7 @@
 // NOTE: uses apiRequest (not raw fetch) so Bearer tokens are injected automatically.
 
 import dynamic from "next/dynamic";
-import { useEffect, useRef, useState, useCallback } from "react";
+import { useEffect, useRef, useState, useCallback, type RefObject } from "react";
 import {
     Dialog,
     DialogContent,
@@ -30,11 +30,13 @@ import {
     ExternalLink,
 } from "lucide-react";
 import { toast } from "sonner";
-import { useStagingStore, type Operation } from "@/lib/staging-store";
+import { useStagingStore, type Operation, type StagedUpload } from "@/lib/staging-store";
 import { submitDirectOperations } from "@/lib/pr-client";
 import { TagInput } from "@/components/ui/tag-input";
 import { apiRequest } from "@/lib/api-client";
 import { uploadFile, logicalFileSize } from "@/lib/upload-client";
+import { cancelServerUpload, type ServerUpload } from "@/lib/upload-cancel";
+import { localizeUploadError } from "@/lib/upload-errors";
 import { useTheme } from "next-themes";
 import { cn } from "@/lib/utils";
 import { normalizeTargetUrl } from "@/lib/url-utils";
@@ -198,19 +200,27 @@ interface FileEditDialogProps {
 // Binary replacement sub-component
 // --------------------------------------------------------------------------
 
+interface ReplacementFile {
+    fileKey: string;
+    fileName: string;
+    fileSize: number;
+    fileMimeType: string;
+    upload: StagedUpload;
+}
+
 interface BinaryReplaceTabProps {
     materialId: string;
     originalMime: string;
-    onFileReady: (result: {
-        fileKey: string;
-        fileName: string;
-        fileSize: number;
-        fileMimeType: string;
-    }) => void;
+    /**
+     * Cancels the current upload, running or finished. The dialog owns it because this
+     * tab unmounts when the user looks at the other one, which must not stop the upload.
+     */
+    cancelUploadRef: RefObject<(() => void) | null>;
+    onFileReady: (result: ReplacementFile) => void;
     onClear: () => void;
 }
 
-function BinaryReplaceTab({ onFileReady, onClear }: BinaryReplaceTabProps) {
+function BinaryReplaceTab({ cancelUploadRef, onFileReady, onClear }: BinaryReplaceTabProps) {
     const t = useTranslations("FileEdit");
     const tCommon = useTranslations("Common");
     const tUpload = useTranslations("Upload");
@@ -221,7 +231,6 @@ function BinaryReplaceTab({ onFileReady, onClear }: BinaryReplaceTabProps) {
     const [progress, setProgress] = useState(0);
     const [fileName, setFileName] = useState("");
     const [errorMsg, setErrorMsg] = useState("");
-    const abortRef = useRef<AbortController | null>(null);
     const fileInputRef = useRef<HTMLInputElement>(null);
 
     const handleFile = useCallback(
@@ -231,10 +240,22 @@ function BinaryReplaceTab({ onFileReady, onClear }: BinaryReplaceTabProps) {
             setFileName(file.name);
             setErrorMsg("");
             const ctrl = new AbortController();
-            abortRef.current = ctrl;
+            const upload: ServerUpload = { uploadId: crypto.randomUUID() };
+            cancelUploadRef.current?.();
+            cancelUploadRef.current = () => {
+                ctrl.abort();
+                cancelServerUpload(upload);
+            };
             try {
                 const result = await uploadFile(file, {
                     signal: ctrl.signal,
+                    uploadId: upload.uploadId,
+                    onTusUrlAvailable: (url) => {
+                        upload.tusUrl = url;
+                    },
+                    onMultipartStarted: (id) => {
+                        upload.multipartUploadId = id;
+                    },
                     onProgress: setProgress,
                     t: tUpload,
                 });
@@ -244,16 +265,15 @@ function BinaryReplaceTab({ onFileReady, onClear }: BinaryReplaceTabProps) {
                     fileName: result.correctedName ?? file.name,
                     fileSize: logicalFileSize(result),
                     fileMimeType: result.mime_type,
+                    upload: { id: result.uploadId, uploadedAt: Date.now() },
                 });
             } catch (err) {
-                if ((err as Error)?.message === "Upload cancelled") return;
+                if (ctrl.signal.aborted) return;
                 setUploadState("error");
-                setErrorMsg((err as Error)?.message || tUpload("uploadFailed"));
-            } finally {
-                abortRef.current = null;
+                setErrorMsg(localizeUploadError(err, tUpload));
             }
         },
-        [onFileReady, tUpload],
+        [cancelUploadRef, onFileReady, tUpload],
     );
 
     const handleDrop = (e: React.DragEvent) => {
@@ -264,7 +284,8 @@ function BinaryReplaceTab({ onFileReady, onClear }: BinaryReplaceTabProps) {
     };
 
     const reset = () => {
-        abortRef.current?.abort();
+        cancelUploadRef.current?.();
+        cancelUploadRef.current = null;
         setUploadState("idle");
         setProgress(0);
         setFileName("");
@@ -451,12 +472,16 @@ export function FileEditDialog({
     const [originalText, setOriginalText] = useState<string | null>(null);
 
     // ── Binary replacement state ──────────────────────────────────────────
-    const [replacementFile, setReplacementFile] = useState<{
-        fileKey: string;
-        fileName: string;
-        fileSize: number;
-        fileMimeType: string;
-    } | null>(null);
+    const [replacementFile, setReplacementFile] = useState<ReplacementFile | null>(null);
+    // Null once an operation owns the upload.
+    const cancelUploadRef = useRef<(() => void) | null>(null);
+    useEffect(() => {
+        if (!open) return;
+        return () => {
+            cancelUploadRef.current?.();
+            cancelUploadRef.current = null;
+        };
+    }, [open]);
 
     // ── Submission state ──────────────────────────────────────────────────
     const [submitting, setSubmitting] = useState(false);
@@ -553,7 +578,7 @@ export function FileEditDialog({
         }
     };
 
-    const buildContentOp = (fileKey: string, fileName: string, fileSize: number, fileMimeType: string, diffText?: string): Operation => {
+    const buildContentOp = (fileKey: string, fileName: string, fileSize: number, fileMimeType: string, diffText?: string, upload?: StagedUpload): Operation => {
         let combinedDiff = diffSummary.trim();
         if (diffText) {
             combinedDiff = combinedDiff ? `${combinedDiff}\n\n${diffText}` : diffText;
@@ -566,6 +591,7 @@ export function FileEditDialog({
             file_name: fileName,
             file_size: fileSize,
             file_mime_type: fileMimeType,
+            upload,
             diff_summary: combinedDiff || undefined,
             version_lock: currentVersionLock,
         };
@@ -647,11 +673,14 @@ export function FileEditDialog({
                     replacementFile.fileName,
                     replacementFile.fileSize,
                     replacementFile.fileMimeType,
+                    undefined,
+                    replacementFile.upload,
                 ),
             );
         }
 
         ops.forEach((op) => addOperation(op));
+        if (binaryChanged) cancelUploadRef.current = null;
         toast.success(t("saveSuccess"));
         onOpenChange(false);
     };
@@ -675,12 +704,20 @@ export function FileEditDialog({
                     replacementFile.fileName,
                     replacementFile.fileSize,
                     replacementFile.fileMimeType,
+                    undefined,
+                    replacementFile.upload,
                 ),
             );
         }
+        // Closing the dialog during the request must not cancel a file it is submitting.
+        const cancelUpload = cancelUploadRef.current;
+        if (binaryChanged) cancelUploadRef.current = null;
         const result = await submitDirectOperations(ops, undefined, undefined, tAuto);
         setSubmitting(false);
-        if (!result) return;
+        if (!result) {
+            cancelUploadRef.current = cancelUpload;
+            return;
+        }
         onOpenChange(false);
     };
 
@@ -900,6 +937,7 @@ export function FileEditDialog({
                                     <BinaryReplaceTab
                                         materialId={target.id}
                                         originalMime={currentMime}
+                                        cancelUploadRef={cancelUploadRef}
                                         onFileReady={setReplacementFile}
                                         onClear={() =>
                                             setReplacementFile(null)

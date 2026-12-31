@@ -385,7 +385,7 @@ async def test_outbox_cleanup_keeps_unacknowledged_deindex(db_session: AsyncSess
     unacked_storage = OutboxJob(
         job_name="delete_storage_objects", args=[["avatars/pending.webp"]], delivered_at=old
     )
-    ordinary = OutboxJob(job_name="dispatch_webhook", args=[], delivered_at=old)
+    ordinary = OutboxJob(job_name="release_upload_quota", args=[], delivered_at=old)
     db_session.add_all([unacked, acked, legacy_abandoned, unacked_index, unacked_storage, ordinary])
     await db_session.commit()
     unacked_id = unacked.id

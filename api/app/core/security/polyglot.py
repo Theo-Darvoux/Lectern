@@ -40,8 +40,7 @@ _ALLOWED_EXTRA_FAMILIES: dict[str, set[str]] = {
     "application/pdf": {"pdf"},
     "application/zip": {"archive"},
     "application/x-zip": {"archive"},
-    "text/html": {"html"},
-    "text/xml": {"html"},
+    "text/": {"html"},  # Vue, Svelte, PHP and Markdown files may start with HTML
     "application/xml": {"html"},
     "application/vnd.openxmlformats-": {"archive"},  # Office formats are ZIPs
     "application/vnd.oasis.opendocument.": {"archive"},  # ODS/ODT/ODP are ZIPs

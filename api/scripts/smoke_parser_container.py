@@ -116,19 +116,6 @@ async def main() -> None:
             assert generated.width <= 640 and generated.height <= 640
         Path(office_thumbnail).unlink()
 
-        markdown = root / "notes.md"
-        markdown.write_text("# Course notes\n\nA visible document preview.\n", encoding="utf-8")
-        markdown_file = ProcessingFile(markdown, markdown.stat().st_size)
-        text_thumbnail = await run_thumbnail_stage(
-            markdown_file,
-            "text/markdown",
-            "notes.md",
-        )
-        assert text_thumbnail is not None
-        with Image.open(text_thumbnail) as generated:
-            assert generated.format == "WEBP"
-        Path(text_thumbnail).unlink()
-
         # The other external thumbnail engines do not use LibreOffice, but run
         # them under the same container sandbox so a future mount-policy change
         # cannot silently break another supported family.

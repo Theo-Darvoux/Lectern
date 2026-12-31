@@ -25,7 +25,7 @@ from app.core.common.upload_limits import configured_allowed_extensions, configu
 from app.core.database.database import get_db
 from app.core.database.redis import RedisClient, get_redis
 from app.core.database.redis_locks import redis_lock
-from app.core.media.mimetypes import MimeRegistry, guess_mime_from_bytes
+from app.core.media.mimetypes import MimeRegistry, detect_upload_mime
 from app.core.storage.capacity import release_storage_reservation, reserve_storage_limit
 from app.core.storage.facade import (
     abort_multipart_upload,
@@ -41,6 +41,7 @@ from app.core.storage.multipart_completion import (
     complete_multipart_verified,
 )
 from app.dependencies.auth import CurrentUser
+from app.dependencies.database import CommittedDb
 from app.dependencies.rate_limit import rate_limit_uploads
 from app.models.upload import Upload
 from app.models.user import MODERATOR_ROLES
@@ -99,10 +100,12 @@ async def _reserve_or_release_quota(
     quarantine_key: str,
     redis: RedisClient,
     db: AsyncSession,
+    *,
+    ttl_seconds: int,
 ) -> None:
     """Reserve storage, giving back the pending-upload slot when storage is full."""
     try:
-        await reserve_storage_limit(size, upload_id, redis, db)
+        await reserve_storage_limit(size, upload_id, redis, db, ttl_seconds=ttl_seconds)
     except Exception:
         await redis.zrem(f"{UPLOAD_QUOTA_PREFIX}{user_id}", quarantine_key)
         raise
@@ -207,7 +210,7 @@ async def init_upload(
     data: UploadInitRequest,
     user: CurrentUser,
     redis: Annotated[RedisClient, Depends(get_redis)],
-    db: Annotated[AsyncSession, Depends(get_db)],
+    db: CommittedDb,
     _: Annotated[None, Depends(rate_limit_uploads)],
     response: Response,
 ) -> PresignedUploadOut:
@@ -243,7 +246,9 @@ async def init_upload(
         privileged=user.role in MODERATOR_ROLES,
         reserve_key=quarantine_key,
     )
-    await _reserve_or_release_quota(data.size, upload_id, user_id, quarantine_key, redis, db)
+    await _reserve_or_release_quota(
+        data.size, upload_id, user_id, quarantine_key, redis, db, ttl_seconds=UPLOAD_INTENT_TTL
+    )
     try:
         presigned_url = await generate_presigned_put(
             quarantine_key,
@@ -328,7 +333,7 @@ async def complete_upload(
         from app.core.storage.facade import read_object_bytes
 
         head = await read_object_bytes(data.quarantine_key, byte_count=2048)
-        real_mime = guess_mime_from_bytes(head)
+        real_mime = detect_upload_mime(intent["filename"], head)
         ext = MimeRegistry.get_extension(intent["filename"])
         if real_mime != "application/octet-stream":
             safe_name, ext = _apply_mime_correction(
@@ -369,7 +374,7 @@ async def presigned_multipart_init(
     data: UploadInitRequest,
     user: CurrentUser,
     redis: Annotated[RedisClient, Depends(get_redis)],
-    db: Annotated[AsyncSession, Depends(get_db)],
+    db: CommittedDb,
     _: Annotated[None, Depends(rate_limit_uploads)],
 ) -> PresignedMultipartInitOut:
     """Initialise a direct-to-S3 multipart upload."""
@@ -402,7 +407,9 @@ async def presigned_multipart_init(
         privileged=user.role in MODERATOR_ROLES,
         reserve_key=quarantine_key,
     )
-    await _reserve_or_release_quota(data.size, upload_id, user_id, quarantine_key, redis, db)
+    await _reserve_or_release_quota(
+        data.size, upload_id, user_id, quarantine_key, redis, db, ttl_seconds=MULTIPART_INTENT_TTL
+    )
     s3_multipart_id: str | None = None
     try:
         s3_multipart_id = await create_multipart_upload(
@@ -641,7 +648,7 @@ async def presigned_multipart_complete(
         from app.core.storage.facade import read_object_bytes
 
         head = await read_object_bytes(intent["quarantine_key"], byte_count=2048)
-        real_mime = guess_mime_from_bytes(head)
+        real_mime = detect_upload_mime(intent["filename"], head)
         ext = MimeRegistry.get_extension(intent["filename"])
         if real_mime != "application/octet-stream":
             try:

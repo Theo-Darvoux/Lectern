@@ -344,9 +344,14 @@ describe("upload-client: uploadFile", () => {
 
     expect(tus.Upload).toHaveBeenCalledOnce();
     const options = vi.mocked(tus.Upload).mock.calls[0][1]!;
-    const retry = (status: number) =>
-      options.onShouldRetry!({ originalResponse: { getStatus: () => status } } as never, 0, options as never);
+    const retry = (status: number, body = "") =>
+      options.onShouldRetry!(
+        { originalResponse: { getStatus: () => status, getBody: () => body } } as never,
+        0,
+        options as never,
+      );
     expect(retry(429)).toBe(true);
+    expect(retry(429, JSON.stringify({ error_code: "ERR_DAILY_LIMIT" }))).toBe(false);
     expect(retry(409)).toBe(true);
     expect(retry(400)).toBe(false);
   });
@@ -375,8 +380,7 @@ describe("upload-client: uploadFile", () => {
     expect(xhrs).toHaveLength(1);
   });
 
-  // Keep last: the first blocked bucket disables multipart for the rest of the page.
-  it("falls back to tus when bucket CORS hides the ETag", async () => {
+  it("treats a lost connection as such and keeps multipart for later files", async () => {
     const eightMiB = 8 * 1024 * 1024;
     apiRoutes["/upload/presigned-multipart/init"] = () => respondJson({
       quarantine_key: "mp-key",
@@ -387,9 +391,121 @@ describe("upload-client: uploadFile", () => {
         { part_number: 2, size: eightMiB, url: "http://s3/2" },
       ],
     });
-    replyToXhr = () => ({ status: 200 });
+    await getUploadConfig();
+    let online = false;
+    apiRoutes["/upload/config"] = () => {
+      if (!online) throw new TypeError("Failed to fetch");
+      return respondJson(CONFIG);
+    };
+    replyToXhr = () => (online ? { status: 200, etag: '"x"' } : "network");
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
 
+    const interrupted = uploadFile(fileOfSize(2 * eightMiB));
+    const failure = expect(interrupted).rejects.toMatchObject({ name: "TransferInterruptedError" });
+    await vi.advanceTimersByTimeAsync(20_000);
+    await failure;
+    expect(vi.mocked(apiRequest).mock.calls.some(([, init]) => init?.method === "DELETE")).toBe(false);
+
+    online = true;
     await uploadFile(fileOfSize(2 * eightMiB));
+    expect(tus.Upload).not.toHaveBeenCalled();
+  });
+
+  it("waits out the per-minute limit before a direct upload fails", async () => {
+    const start = Date.now();
+    vi.useFakeTimers();
+    vi.setSystemTime(start);
+    replyToXhr = () => (Date.now() - start < 60_000 ? { status: 429 } : DIRECT_OK);
+
+    const upload = uploadFile(fileOfSize(1024));
+    await vi.advanceTimersByTimeAsync(85_000);
+
+    await expect(upload).resolves.toMatchObject({ file_key: "final-key" });
+  });
+
+  it("fails at once on the daily limit", async () => {
+    replyToXhr = () => ({ status: 429, body: JSON.stringify({ error_code: "ERR_DAILY_LIMIT" }) });
+
+    await expect(uploadFile(fileOfSize(1024))).rejects.toMatchObject({ error_code: "ERR_DAILY_LIMIT" });
+    expect(xhrs).toHaveLength(1);
+  });
+
+  it("repeats a multipart start that was refused, but not one that may have succeeded", async () => {
+    const eightMiB = 8 * 1024 * 1024;
+    let failure: Error | null = new ApiError(429, "too fast");
+    let starts = 0;
+    apiRoutes["/upload/presigned-multipart/init"] = () => {
+      starts++;
+      if (failure) {
+        const thrown = failure;
+        failure = null;
+        throw thrown;
+      }
+      return respondJson({
+        quarantine_key: "quarantine/user/server-id/doc.pdf",
+        upload_id: "server-id",
+        s3_multipart_id: "s3",
+        parts: [{ part_number: 1, size: 2 * eightMiB, url: "http://s3/1" }],
+      });
+    };
+    replyToXhr = () => ({ status: 200, etag: '"x"' });
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+
+    const upload = uploadFile(fileOfSize(2 * eightMiB), { uploadId: "client-id" });
+    await vi.advanceTimersByTimeAsync(21_000);
+    await expect(upload).resolves.toMatchObject({ uploadId: "server-id" });
+    expect(starts).toBe(2);
+
+    failure = new TypeError("Failed to fetch");
+    await expect(uploadFile(fileOfSize(2 * eightMiB))).rejects.toThrow("Failed to fetch");
+    expect(starts).toBe(3);
+  });
+
+  it("does not count the wait in the queue as processing time", async () => {
+    let status: Record<string, unknown> = { status: "pending" };
+    apiRoutes["/upload/status/"] = () => respondJson(status);
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    const settled = vi.fn();
+
+    const upload = uploadFile(fileOfSize(1024));
+    upload.then(settled, settled);
+    await vi.advanceTimersByTimeAsync(60 * 60_000);
+    expect(settled).not.toHaveBeenCalled();
+
+    status = { status: "processing", stage: "scanning", overall_percent: 0.1 };
+    await vi.advanceTimersByTimeAsync(14 * 60_000);
+    status = { status: "processing", stage: "finalizing", overall_percent: 0.8 };
+    await vi.advanceTimersByTimeAsync(14 * 60_000);
+    expect(settled).not.toHaveBeenCalled();
+
+    await vi.advanceTimersByTimeAsync(2 * 60_000);
+    await expect(upload).rejects.toMatchObject({ error_code: "ERR_PROCESSING_TIMEOUT" });
+  });
+
+  it("gives every upload an ID, so a retry cannot create a second one", async () => {
+    const result = await uploadFile(fileOfSize(1024));
+    expect(xhrs[0].headers["X-Upload-ID"]).toBe(result.uploadId);
+  });
+
+  // Keep last: the first blocked bucket disables multipart for the rest of the page.
+  it("falls back to tus when bucket CORS blocks the browser", async () => {
+    const eightMiB = 8 * 1024 * 1024;
+    apiRoutes["/upload/presigned-multipart/init"] = () => respondJson({
+      quarantine_key: "mp-key",
+      upload_id: "mp-1",
+      s3_multipart_id: "s3",
+      parts: [
+        { part_number: 1, size: eightMiB, url: "http://s3/1" },
+        { part_number: 2, size: eightMiB, url: "http://s3/2" },
+      ],
+    });
+    // A blocked request looks like a network error, except that the API still answers.
+    replyToXhr = () => "network";
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+
+    const upload = uploadFile(fileOfSize(2 * eightMiB));
+    await vi.advanceTimersByTimeAsync(20_000);
+    await upload;
 
     expect(tus.Upload).toHaveBeenCalledOnce();
     expect(apiRequest).toHaveBeenCalledWith(

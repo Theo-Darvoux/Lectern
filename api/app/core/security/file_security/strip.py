@@ -12,19 +12,20 @@ from pathlib import Path
 from app.core.security.file_security.contracts.sanitizer import FileSanitizer
 from app.core.security.file_security.errors import SanitizationError
 from app.core.security.file_security.formats.audio_video import AudioSanitizer, VideoSanitizer
+from app.core.security.file_security.formats.djvu import DjvuSanitizer
 from app.core.security.file_security.formats.image import ImageSanitizer
-from app.core.security.file_security.formats.office import Ole2Sanitizer, PackageSanitizer
+from app.core.security.file_security.formats.office import PackageSanitizer
 from app.core.security.file_security.formats.pdf import PdfSanitizer
 
 logger = logging.getLogger(__name__)
 
 # The first sanitizer that handles a MIME type wins.
 _SANITIZERS: tuple[FileSanitizer, ...] = (
+    DjvuSanitizer(),
     ImageSanitizer(),
     PdfSanitizer(),
     VideoSanitizer(),
     AudioSanitizer(),
-    Ole2Sanitizer(),
     PackageSanitizer(),
 )
 

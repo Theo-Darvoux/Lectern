@@ -21,6 +21,13 @@ class UploadError(Exception):
         self.error_code = error_code
 
 
+class UploadCancelledError(UploadError):
+    """Stops the pipeline after a cancellation that has already been recorded."""
+
+    def __init__(self) -> None:
+        super().__init__(UploadStatus.FAILED, "Upload cancelled by user")
+
+
 class MalwareError(UploadError):
     """Exception raised when an upload is flagged as malicious."""
 

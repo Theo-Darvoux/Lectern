@@ -1,10 +1,8 @@
-"""Legacy Office, OOXML, ODF and EPUB validation and metadata stripping."""
+"""OOXML, ODF and EPUB validation and metadata stripping."""
 
 import logging
 import posixpath
 import re
-import shutil
-import subprocess
 import xml.etree.ElementTree as StdET
 import zipfile
 from pathlib import Path
@@ -14,16 +12,14 @@ import mutagen
 from defusedxml import ElementTree as SafeET
 
 from app.config import settings
-from app.core.media.mimetypes import OLE2_MIME_TYPES, ZIP_MIME_TYPES
+from app.core.media.mimetypes import ZIP_MIME_TYPES
 from app.core.security.async_utils import shielded_to_thread as _shielded_to_thread
 from app.core.security.file_security._concurrency import (
     image_guard,
-    subprocess_guard,
 )
 from app.core.security.file_security.contracts.sanitizer import FileSanitizer
 from app.core.security.file_security.errors import (
     SanitizationError,
-    UnreadableFileError,
     UnsafeFileError,
 )
 from app.core.security.file_security.formats.svg import _decode_css_escapes, check_svg_safety
@@ -44,82 +40,8 @@ from app.core.security.file_security.formats.zip import (
 from app.core.security.processing_paths import (
     make_processing_temp_path as _make_temp_path,
 )
-from app.core.security.processing_paths import (
-    processing_temp_dir,
-)
-from app.core.security.sandbox import async_sandboxed_run
 
 logger = logging.getLogger(__name__)
-
-
-async def _run_exiftool(
-    file_path: Path,
-    writable_dir: Path,
-) -> subprocess.CompletedProcess[bytes]:
-    """Run ExifTool with a writable directory for its atomic replacement file."""
-
-    async with subprocess_guard():
-        return await async_sandboxed_run(
-            ["exiftool", "-all=", "-overwrite_original", str(file_path)],
-            rw_paths=[writable_dir],
-            timeout=30,
-        )
-
-
-def _check_ole2_macros(source: bytes | Path) -> None:
-    """Reject any legacy Office file containing VBA macros."""
-    from oletools.olevba import VBA_Parser
-
-    parser = None
-    try:
-        if isinstance(source, bytes):
-            parser = VBA_Parser("file", data=source)
-        else:
-            parser = VBA_Parser(str(source))
-        if parser.detect_vba_macros():
-            raise UnsafeFileError("Macro-enabled legacy Office files are not supported.")
-    except (UnsafeFileError, SanitizationError):
-        raise
-    except Exception as exc:
-        logger.warning("OLE2 structure malformed, failing closed: %s", exc)
-        raise SanitizationError(
-            "File appears malformed or could not be validated for VBA content."
-        ) from exc
-    finally:
-        if parser is not None:
-            parser.close()
-
-
-_OLE2_SUFFIXES = {
-    "application/msword": ".doc",
-    "application/vnd.ms-excel": ".xls",
-    "application/vnd.ms-powerpoint": ".ppt",
-}
-
-
-async def _strip_ole2_from_path(file_path: Path, mime_type: str | None = None) -> Path:
-    """Reject VBA and strip metadata from a legacy Office file."""
-
-    await _shielded_to_thread(_check_ole2_macros, file_path)
-    suffix = _OLE2_SUFFIXES.get(mime_type or "", file_path.suffix or ".doc")
-    final_path = _make_temp_path(suffix=suffix)
-    try:
-        with processing_temp_dir(prefix="ole2-strip-") as work_dir:
-            working_path = work_dir / f"document{suffix}"
-            await _shielded_to_thread(shutil.copyfile, file_path, working_path)
-            result = await _run_exiftool(working_path, work_dir)
-            if result.returncode != 0:
-                logger.warning(
-                    "exiftool OLE2 metadata strip failed (rc=%d): %s",
-                    result.returncode,
-                    result.stderr[:500],
-                )
-                raise UnreadableFileError("Failed to sanitize legacy Office document metadata.")
-            await _shielded_to_thread(shutil.copyfile, working_path, final_path)
-        return final_path
-    except BaseException:
-        final_path.unlink(missing_ok=True)
-        raise
 
 
 _ODF_MIME_PREFIX = "application/vnd.oasis.opendocument."
@@ -132,7 +54,12 @@ _EPUB_PRIVATE_META_NAMES = frozenset(
 _MAX_PACKAGE_XML_BYTES = 1 * 1024 * 1024
 _MAX_EPUB_TEXT_BYTES = 8 * 1024 * 1024
 _MAX_EMBEDDED_SVG_BYTES = 8 * 1024 * 1024
-_OOXML_ACTIVE_DIRECTORIES = frozenset({"activex", "embeddings"})
+_OOXML_EMBEDDINGS_DIRECTORY = "embeddings"
+_OOXML_ACTIVE_DIRECTORIES = frozenset({"activex", _OOXML_EMBEDDINGS_DIRECTORY})
+_OOXML_ACTIVE_RELATIONSHIPS = ("/vbaproject", "/control", "/activexcontrolbinary")
+_DDE_FIELDS = frozenset({"dde", "ddeauto"})
+_OLE_MAGIC = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"
+_XML_STARTS = (b"<", b"\xef\xbb\xbf<", b"\xff\xfe<\x00", b"\xfe\xff\x00<")
 _OOXML_ACTIVE_FILES = frozenset({"vbaproject.bin", "vbadata.xml"})
 _ALLOWED_HYPERLINK_SCHEMES = frozenset({"http", "https", "mailto"})
 _PACKAGE_SUFFIXES = {
@@ -143,6 +70,9 @@ _PACKAGE_SUFFIXES = {
     "application/vnd.oasis.opendocument.spreadsheet": ".ods",
     "application/vnd.oasis.opendocument.presentation": ".odp",
     "application/epub+zip": ".epub",
+}
+_OOXML_MIME_BY_SUFFIX = {
+    suffix: mime for mime, suffix in _PACKAGE_SUFFIXES.items() if "openxmlformats" in mime
 }
 _PACKAGE_IMAGE_EXTENSIONS = frozenset(
     {".jpg", ".jpeg", ".png", ".gif", ".tif", ".tiff", ".webp", ".bmp"}
@@ -156,6 +86,7 @@ _EPUB_IMAGE_MEDIA_TYPES = {
     "image/bmp": "BMP",
 }
 _EPUB_MARKUP_MEDIA_TYPES = frozenset({"application/xhtml+xml", "text/html"})
+_EPUB_MARKUP_EXTENSIONS = frozenset({".xhtml", ".html", ".htm"})
 _EPUB_CSS_MEDIA_TYPES = frozenset({"text/css"})
 _EPUB_MEDIA_TYPES = {
     "audio/mpeg": ".mp3",
@@ -330,7 +261,7 @@ def _validate_odf_xml_stream(source, description: str) -> None:
         for event, element in SafeET.iterparse(source, events=("start", "end")):
             if event == "start":
                 local = element.tag.rsplit("}", 1)[-1].casefold()
-                if local in blocked_elements:
+                if local in blocked_elements or local.startswith("dde-"):
                     raise UnsafeFileError(
                         f"ODF {description} contains prohibited <{local}> content"
                     )
@@ -416,6 +347,31 @@ def _is_ooxml_active_content(path: str) -> bool:
     )
 
 
+def _is_embedded_ooxml_package(path: str) -> bool:
+    """Whether an entry is the workbook behind a native chart, or an embedded document."""
+    parts = path.casefold().split("/")
+    return (
+        len(parts) >= 2
+        and parts[-2] == _OOXML_EMBEDDINGS_DIRECTORY
+        and Path(parts[-1]).suffix in _OOXML_MIME_BY_SUFFIX
+    )
+
+
+def _sanitize_embedded_package(data: bytes, entry_name: str) -> bytes:
+    suffix = Path(entry_name).suffix.casefold()
+    source_path = _make_temp_path(suffix=suffix)
+    clean_path = _make_temp_path(suffix=suffix)
+    try:
+        source_path.write_bytes(data)
+        _zip_strip_file(
+            source_path, clean_path, _OOXML_MIME_BY_SUFFIX[suffix], allow_embedded_packages=False
+        )
+        return clean_path.read_bytes()
+    finally:
+        source_path.unlink(missing_ok=True)
+        clean_path.unlink(missing_ok=True)
+
+
 def _relationship_attribute(relationship, name: str) -> str:
     wanted = name.casefold()
     return next(
@@ -428,16 +384,20 @@ def _relationship_attribute(relationship, name: str) -> str:
     )
 
 
-def _reject_external_ooxml_relationships(data: bytes, entry_name: str) -> None:
-    """Reject external resources except explicitly allowed hyperlink schemes."""
+def _reject_unsafe_ooxml_relationships(data: bytes, entry_name: str) -> None:
+    """Reject active content, and external resources except allowed hyperlink schemes."""
     root = _parse_package_xml(data, f"OOXML relationship file '{entry_name}'")
     for relationship in root.iter():
         if relationship.tag.rsplit("}", 1)[-1].casefold() != "relationship":
             continue
+        relationship_type = _relationship_attribute(relationship, "type")
+        if relationship_type.casefold().endswith(_OOXML_ACTIVE_RELATIONSHIPS):
+            raise UnsafeFileError(
+                f"OOXML relationship file '{entry_name}' references prohibited active content"
+            )
         if _relationship_attribute(relationship, "targetmode").strip().casefold() != "external":
             continue
 
-        relationship_type = _relationship_attribute(relationship, "type")
         target = _relationship_attribute(relationship, "target").strip()
         if not relationship_type.casefold().endswith("/hyperlink"):
             raise UnsafeFileError(
@@ -485,17 +445,51 @@ def _strip_xlsx_external_link_references(data: bytes, entry_name: str) -> bytes:
     return StdET.tostring(root, encoding="utf-8", xml_declaration=True)
 
 
-def _validate_xml_stream(source, description: str) -> None:
-    """Stream-parse XML to reject entities, DTDs, and malformed package parts."""
+def _reject_dde_field(instruction: str, description: str) -> None:
+    words = instruction.replace('"', " ").split(maxsplit=1)
+    if words and words[0].casefold() in _DDE_FIELDS:
+        raise UnsafeFileError(f"{description} contains a DDE field")
 
+
+def _validate_xml_stream(source, description: str) -> None:
+    """Stream-parse XML to reject entities, DTDs, malformed parts and Word DDE fields."""
+
+    # Word splits a field instruction over several runs, and fields can be nested.
+    open_fields: list[str] = []
     try:
         for _event, element in SafeET.iterparse(source, events=("end",)):
+            local = element.tag.rsplit("}", 1)[-1]
+            if local == "instrText":
+                if open_fields:
+                    open_fields[-1] += element.text or ""
+                else:
+                    _reject_dde_field(element.text or "", description)
+            elif local == "fldSimple":
+                _reject_dde_field(_relationship_attribute(element, "instr"), description)
+            elif local == "fldChar":
+                kind = _relationship_attribute(element, "fldCharType")
+                if kind == "begin":
+                    open_fields.append("")
+                elif open_fields:
+                    _reject_dde_field(open_fields[-1], description)
+                    if kind == "end":
+                        open_fields.pop()
             element.clear()
+        for instruction in open_fields:
+            _reject_dde_field(instruction, description)
+    except UnsafeFileError:
+        raise
     except Exception as exc:
         raise SanitizationError(f"Malformed {description} XML") from exc
 
 
-def _zip_strip_file(file_path: Path, new_path: Path, mime_type: str | None = None) -> None:
+def _zip_strip_file(
+    file_path: Path,
+    new_path: Path,
+    mime_type: str | None = None,
+    *,
+    allow_embedded_packages: bool = True,
+) -> None:
     """Validate and deterministically rewrite an OOXML, ODF, or EPUB package."""
 
     try:
@@ -535,7 +529,10 @@ def _zip_strip_file(file_path: Path, new_path: Path, mime_type: str | None = Non
                         f"({_ZIP_MAX_TOTAL_NAME_CHARS})"
                     )
                 normalized_name = safe_name.casefold()
-                if is_ooxml and _is_ooxml_active_content(safe_name):
+                is_embedded_package = allow_embedded_packages and _is_embedded_ooxml_package(
+                    safe_name
+                )
+                if is_ooxml and _is_ooxml_active_content(safe_name) and not is_embedded_package:
                     raise UnsafeFileError(
                         f"OOXML package contains prohibited active content: '{safe_name}'"
                     )
@@ -649,7 +646,7 @@ def _zip_strip_file(file_path: Path, new_path: Path, mime_type: str | None = Non
                             relationship_data,
                             safe_name,
                         )
-                    _reject_external_ooxml_relationships(relationship_data, safe_name)
+                    _reject_unsafe_ooxml_relationships(relationship_data, safe_name)
                     output_archive.writestr(new_info, relationship_data)
                     continue
 
@@ -667,8 +664,23 @@ def _zip_strip_file(file_path: Path, new_path: Path, mime_type: str | None = Non
                     )
                     continue
 
+                if is_ooxml and _is_embedded_ooxml_package(safe_name):
+                    embedded_data = _read_zip_entry_bounded(
+                        source_archive,
+                        item,
+                        total_actual,
+                        max_entry_bytes=_ZIP_MAX_TRANSFORM_BYTES,
+                    )
+                    total_actual += len(embedded_data)
+                    output_archive.writestr(
+                        new_info, _sanitize_embedded_package(embedded_data, safe_name)
+                    )
+                    continue
+
                 declared_media = epub_manifest.get(normalized_name) if is_epub else None
-                if declared_media in _EPUB_MARKUP_MEDIA_TYPES:
+                if declared_media in _EPUB_MARKUP_MEDIA_TYPES or (
+                    is_epub and extension in _EPUB_MARKUP_EXTENSIONS
+                ):
                     markup_data = _read_zip_entry_bounded(
                         source_archive,
                         item,
@@ -680,7 +692,7 @@ def _zip_strip_file(file_path: Path, new_path: Path, mime_type: str | None = Non
                     output_archive.writestr(new_info, markup_data)
                     continue
 
-                if declared_media in _EPUB_CSS_MEDIA_TYPES:
+                if declared_media in _EPUB_CSS_MEDIA_TYPES or (is_epub and extension == ".css"):
                     css_data = _read_zip_entry_bounded(
                         source_archive,
                         item,
@@ -751,7 +763,16 @@ def _zip_strip_file(file_path: Path, new_path: Path, mime_type: str | None = Non
                     output_archive.writestr(new_info, svg_data)
                     continue
 
-                if extension == ".xml":
+                with source_archive.open(item) as source:
+                    head = source.read(len(_OLE_MAGIC))
+                # Office finds a part through its relationships, whatever its name is.
+                if is_ooxml and head == _OLE_MAGIC:
+                    raise UnsafeFileError(
+                        f"OOXML package contains prohibited active content: '{safe_name}'"
+                    )
+                # Legacy VML drawings are not always well-formed XML.
+                is_renamed_xml = is_ooxml and extension != ".vml" and head.startswith(_XML_STARTS)
+                if extension == ".xml" or is_renamed_xml:
                     with source_archive.open(item) as xml_source:
                         if is_odf:
                             _validate_odf_xml_stream(xml_source, f"part '{safe_name}'")
@@ -793,16 +814,6 @@ async def _strip_ooxml_from_path(file_path: Path, mime_type: str | None = None) 
     except BaseException:
         new_path.unlink(missing_ok=True)
         raise
-
-
-class Ole2Sanitizer(FileSanitizer):
-    fail_closed = True
-
-    def handles(self, mime_type: str) -> bool:
-        return mime_type in OLE2_MIME_TYPES
-
-    async def strip(self, file_path: Path, mime_type: str) -> Path:
-        return await _strip_ole2_from_path(file_path, mime_type)
 
 
 class PackageSanitizer(FileSanitizer):

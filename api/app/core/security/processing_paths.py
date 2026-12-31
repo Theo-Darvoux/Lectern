@@ -6,6 +6,7 @@ import os
 import shutil
 import stat
 import tempfile
+import time
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
@@ -107,3 +108,30 @@ def processing_temp_dir(*, prefix: str = "tmp-") -> Iterator[Path]:
         yield path
     finally:
         shutil.rmtree(path, ignore_errors=True)
+
+
+COMPILED_RULES_PREFIX = "yara-rules-"
+
+
+def remove_stale_processing_files(max_age_seconds: float) -> int:
+    """Delete what a killed worker left behind, and return the number of entries removed.
+
+    Another live worker may share the root, so entries that one of its jobs may still use
+    are kept, and so are compiled YARA rules, which live as long as their worker.
+    """
+    removed = 0
+    cutoff = time.time() - max_age_seconds
+    for entry in get_processing_root().iterdir():
+        if entry.name.startswith(COMPILED_RULES_PREFIX):
+            continue
+        try:
+            if entry.lstat().st_mtime >= cutoff:
+                continue
+            if entry.is_dir() and not entry.is_symlink():
+                shutil.rmtree(entry)
+            else:
+                entry.unlink()
+            removed += 1
+        except OSError:
+            continue
+    return removed

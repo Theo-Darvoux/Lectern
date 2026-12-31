@@ -14,24 +14,126 @@ from defusedxml import ElementTree
 
 logger = logging.getLogger(__name__)
 
-# Elements whose presence in an SVG is unconditionally rejected.
-_SVG_BLOCKED_ELEMENTS = frozenset(
-    {
-        "script",
-        "foreignobject",  # can embed arbitrary HTML
-        "iframe",
-        "embed",
-        "object",
-        "handler",  # SVG 1.2 Tiny event handler element
-        # SMIL animation can mutate otherwise-safe attributes such as a local
-        # image href into an external URL after validation has completed.
-        "animate",
-        "animatemotion",
-        "animatetransform",
-        "discard",
-        "set",
-    }
+_SVG_NAMESPACE = "http://www.w3.org/2000/svg"
+
+# Static SVG elements, in lower case. Left out on purpose: script, handler,
+# foreignObject and the embedding elements, and SMIL animation, which can turn a safe
+# local href into an external URL after validation.
+_SVG_ALLOWED_ELEMENTS = frozenset(
+    [
+        "a",
+        "altglyph",
+        "altglyphdef",
+        "altglyphitem",
+        "circle",
+        "clippath",
+        "color-profile",
+        "cursor",
+        "defs",
+        "desc",
+        "ellipse",
+        "feblend",
+        "fecolormatrix",
+        "fecomponenttransfer",
+        "fecomposite",
+        "feconvolvematrix",
+        "fediffuselighting",
+        "fedisplacementmap",
+        "fedistantlight",
+        "fedropshadow",
+        "feflood",
+        "fefunca",
+        "fefuncb",
+        "fefuncg",
+        "fefuncr",
+        "fegaussianblur",
+        "feimage",
+        "femerge",
+        "femergenode",
+        "femorphology",
+        "feoffset",
+        "fepointlight",
+        "fespecularlighting",
+        "fespotlight",
+        "fetile",
+        "feturbulence",
+        "filter",
+        "flowdiv",
+        "flowline",
+        "flowpara",
+        "flowregion",
+        "flowregionexclude",
+        "flowroot",
+        "flowspan",
+        "font",
+        "font-face",
+        "font-face-format",
+        "font-face-name",
+        "font-face-src",
+        "font-face-uri",
+        "g",
+        "glyph",
+        "glyphref",
+        "hatch",
+        "hatchpath",
+        "hkern",
+        "image",
+        "line",
+        "lineargradient",
+        "marker",
+        "mask",
+        "mesh",
+        "meshgradient",
+        "meshpatch",
+        "meshrow",
+        "metadata",
+        "missing-glyph",
+        "path",
+        "pattern",
+        "polygon",
+        "polyline",
+        "radialgradient",
+        "rect",
+        "solidcolor",
+        "stop",
+        "style",
+        "svg",
+        "switch",
+        "symbol",
+        "text",
+        "textpath",
+        "title",
+        "tref",
+        "tspan",
+        "use",
+        "view",
+        "vkern",
+    ]
 )
+
+# Metadata that drawing tools write. Browsers give these elements no behaviour, unlike
+# XHTML, MathML or XSLT ones.
+_INERT_NAMESPACE_PREFIXES = (
+    "adobe:ns:meta/",
+    "http://creativecommons.org/ns#",
+    "http://ns.adobe.com/",
+    "http://purl.org/dc/",
+    "http://schemas.microsoft.com/visio/",
+    "http://sodipodi.sourceforge.net/",
+    "http://web.resource.org/cc/",
+    "http://www.bohemiancoding.com/sketch/",
+    "http://www.corel.com/coreldraw/",
+    "http://www.figma.com/figma/",
+    "http://www.inkscape.org/namespaces/",
+    "http://www.serif.com/",
+    "http://www.w3.org/1999/02/22-rdf-syntax-ns#",
+    "http://www.w3.org/2000/01/rdf-schema#",
+    "https://boxy-svg.com",
+)
+
+# Adobe tools wrap XMP metadata in this instruction. Any other one is refused: browsers
+# run the stylesheet that xml-stylesheet names, and XSLT can produce scripts.
+_INERT_PROCESSING_INSTRUCTION = "xpacket"
 
 # Attribute value patterns that indicate active/dangerous content.
 _SVG_DANGEROUS_VALUE_RE = re.compile(
@@ -96,17 +198,26 @@ def check_svg_safety(file_bytes: bytes, filename: str = "") -> None:
 
 def check_svg_safety_stream(file_obj: IO[bytes], filename: str = "") -> None:
     try:
-        context = ElementTree.iterparse(file_obj, events=("start", "end"))
+        context = ElementTree.iterparse(file_obj, events=("start", "end", "pi"))
 
         for event, element in context:
-            if event == "start":
-                local = element.tag
-                if "{" in local:
-                    local = local.split("}", 1)[1]
-                local_lower = local.lower()
-
-                if local_lower in _SVG_BLOCKED_ELEMENTS:
-                    logger.warning("SVG blocked element <%s> in %s", local, filename)
+            if event == "pi":
+                target = (element.text or "").split(maxsplit=1)[0]
+                if target != _INERT_PROCESSING_INSTRUCTION:
+                    logger.warning("SVG processing instruction %s in %s", target, filename)
+                    raise SvgSecurityError(
+                        "SVG files containing processing instructions are not allowed."
+                    )
+            elif event == "start":
+                namespace, _, local = element.tag.rpartition("}")
+                namespace = namespace.removeprefix("{")
+                allowed = (
+                    local.lower() in _SVG_ALLOWED_ELEMENTS
+                    if namespace in ("", _SVG_NAMESPACE)
+                    else namespace.startswith(_INERT_NAMESPACE_PREFIXES)
+                )
+                if not allowed:
+                    logger.warning("SVG blocked element <%s> in %s", element.tag, filename)
                     raise SvgSecurityError(
                         f"SVG files containing <{local}> elements are not allowed."
                     )

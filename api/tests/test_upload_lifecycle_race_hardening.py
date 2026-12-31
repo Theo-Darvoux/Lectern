@@ -795,7 +795,6 @@ async def test_post_scan_database_cancellation_without_marker_blocks_republicati
         yield
 
     emit_event = AsyncMock()
-    webhook = AsyncMock()
     auto_merge = AsyncMock()
     delete_object = AsyncMock()
 
@@ -823,10 +822,6 @@ async def test_post_scan_database_cancellation_without_marker_blocks_republicati
         patch(
             "app.workers.upload.repository.UploadWorkerRepository.get_auth_config",
             new=AsyncMock(return_value={}),
-        ),
-        patch(
-            "app.workers.upload.repository.UploadWorkerRepository.maybe_dispatch_webhook",
-            new=webhook,
         ),
         patch(
             "app.workers.process_upload_post_scan.trigger_pending_auto_merges",
@@ -858,7 +853,6 @@ async def test_post_scan_database_cancellation_without_marker_blocks_republicati
     await db_session.refresh(row)
     assert row.status == "cancelled"
     emit_event.assert_not_awaited()
-    webhook.assert_not_awaited()
     auto_merge.assert_not_awaited()
     delete_object.assert_awaited_once_with(f"thumbnails/post-scan-cancelled/{upload_id}.webp")
 
@@ -937,7 +931,6 @@ async def test_post_scan_holds_lifecycle_lock_through_clean_event_and_followups(
         await release_emit.wait()
         await original_emit(cache, event_status_key, user_id, payload_json)
 
-    webhook = AsyncMock()
     auto_merge = AsyncMock()
     delete_object = AsyncMock()
     release_reservation = AsyncMock()
@@ -980,10 +973,6 @@ async def test_post_scan_holds_lifecycle_lock_through_clean_event_and_followups(
             new=AsyncMock(return_value={}),
         ),
         patch(
-            "app.workers.upload.repository.UploadWorkerRepository.maybe_dispatch_webhook",
-            new=webhook,
-        ),
-        patch(
             "app.workers.process_upload_post_scan.trigger_pending_auto_merges",
             new=auto_merge,
         ),
@@ -1022,7 +1011,6 @@ async def test_post_scan_holds_lifecycle_lock_through_clean_event_and_followups(
     assert row.status == "cancelled"
     assert row.cas_ref_count == 0
     assert await fake_redis_setup.get(status_key) is None
-    webhook.assert_awaited_once_with(upload_id)
     auto_merge.assert_awaited_once()
 
 
@@ -1184,6 +1172,37 @@ async def test_cancellation_rejects_upload_claimed_by_open_pr(
     assert await fake_redis_setup.get(f"upload:cancel:{upload_id}") is None
     delete_object.assert_not_awaited()
     release_reservation.assert_not_awaited()
+
+    # A second upload of the same content can go, then the first is needed again.
+    await db_session.refresh(user)
+    duplicate = Upload(
+        upload_id=str(uuid.uuid4()),
+        user_id=user.id,
+        filename="document.pdf",
+        status="clean",
+        final_key=row.final_key,
+        cas_ref_count=1,
+    )
+    db_session.add(duplicate)
+    await db_session.commit()
+
+    async def cancel(target_id: str) -> None:
+        await cancel_upload_lifecycle(
+            upload_id=target_id,
+            user_id=str(user.id),
+            redis=fake_redis_setup,
+            db=db_session,
+            reason="Cancelled by user",
+            delete_object_fn=delete_object,
+            release_reservation_fn=release_reservation,
+        )
+
+    await cancel(duplicate.upload_id)
+    await db_session.refresh(duplicate)
+    assert (duplicate.status, duplicate.cas_ref_count) == ("cancelled", 0)
+    delete_object.assert_not_awaited()
+    with pytest.raises(ConflictError, match="open contribution"):
+        await cancel(upload_id)
 
 
 @pytest.mark.asyncio
@@ -1638,103 +1657,6 @@ async def test_cancellation_removes_upload_specific_thumbnail(
     assert row.status == "cancelled"
     assert row.thumbnail_key is None
     assert row.thumbnail_status == "failed"
-
-
-@pytest.mark.asyncio
-async def test_cancellation_winning_lifecycle_lock_suppresses_deferred_webhook(
-    db_session: AsyncSession,
-    fake_redis_setup: Any,
-) -> None:
-    """A queued webhook must revalidate only after cancellation releases the lock."""
-    import app.core.database.database as database
-    from app.core.security.url_validation import ResolvedHttpsUrl
-    from app.services.upload import (
-        cancel_upload_lifecycle,
-        upload_lifecycle_lock_name,
-    )
-    from app.workers.webhook_dispatch import dispatch_webhook
-
-    upload_id = str(uuid.uuid4())
-    user = await _create_user_and_upload(
-        db_session,
-        upload_id=upload_id,
-        quarantine_key=f"quarantine/pending/{upload_id}/document.pdf",
-        size=128,
-    )
-    quarantine_key = f"quarantine/{user.id}/{upload_id}/document.pdf"
-    content_sha256 = "8" * 64
-    row = await db_session.scalar(select(Upload).where(Upload.upload_id == upload_id))
-    assert row is not None
-    row.quarantine_key = quarantine_key
-    row.final_key = "cas/webhook-cancel-race"
-    row.sha256 = "9" * 64
-    row.content_sha256 = content_sha256
-    row.cas_ref_count = 1
-    row.status = "clean"
-    row.webhook_url = "https://example.com/hook"
-    await db_session.commit()
-
-    _locks, shared_lock = _serialized_lock()
-    delete_entered = asyncio.Event()
-    release_delete = asyncio.Event()
-
-    async def blocked_delete(_key: str) -> None:
-        delete_entered.set()
-        await release_delete.wait()
-
-    async def cancellation() -> None:
-        async with shared_lock(
-            fake_redis_setup,
-            upload_lifecycle_lock_name(upload_id),
-        ):
-            async with database.async_session_factory() as cancel_db:
-                await cancel_upload_lifecycle(
-                    upload_id=upload_id,
-                    user_id=str(user.id),
-                    redis=fake_redis_setup,
-                    db=cancel_db,
-                    reason="Cancelled by user",
-                    delete_object_fn=blocked_delete,
-                    release_reservation_fn=AsyncMock(),
-                )
-
-    post = AsyncMock()
-    target = ResolvedHttpsUrl(
-        "https://example.com/hook",
-        "example.com",
-        ("93.184.216.34",),
-    )
-    with (
-        patch("app.workers.upload.lifecycle_lock.redis_lock", new=shared_lock),
-        patch(
-            "app.workers.webhook_dispatch.resolve_safe_url_async",
-            new=AsyncMock(return_value=target),
-        ),
-        patch("app.workers.webhook_dispatch.post_pinned_https", new=post),
-    ):
-        cancel_task = asyncio.create_task(cancellation())
-        await asyncio.wait_for(delete_entered.wait(), timeout=2)
-        webhook_task = asyncio.create_task(
-            dispatch_webhook(
-                {
-                    "redis": fake_redis_setup,
-                    "db_sessionmaker": database.async_session_factory,
-                },
-                upload_id=upload_id,
-            )
-        )
-        await asyncio.sleep(0)
-        assert not webhook_task.done()
-        post.assert_not_awaited()
-
-        release_delete.set()
-        await asyncio.gather(cancel_task, webhook_task)
-
-    post.assert_not_awaited()
-    db_session.expire_all()
-    await db_session.refresh(row)
-    assert row.status == "cancelled"
-    assert row.cas_ref_count == 0
 
 
 @pytest.mark.asyncio

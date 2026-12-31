@@ -14,6 +14,7 @@
 import { create } from "zustand";
 import { persist, type PersistStorage, type StorageValue } from "zustand/middleware";
 import { safeSessionStorage } from "./safe-storage";
+import type { StagedUpload } from "./staging-store";
 
 export interface QueueItem {
     /** Stable client-side UUID for this upload */
@@ -24,6 +25,8 @@ export interface QueueItem {
     uploadGroupId?: string;
 
     // File identity (serializable)
+    /** Path of the file as it was selected, before any renaming here. */
+    sourcePath?: string;
     fileName: string;
     fileSize: number;
     fileLastModified?: number;
@@ -57,9 +60,12 @@ export interface QueueItem {
     multipartUploadId?: string;
     /** Set once the bytes are stored; processing can then be followed without the File. */
     quarantineKey?: string;
+    /** Unix epoch ms when the bytes were stored. */
+    transferredAt?: number;
     skipCompression?: boolean;
 
     // Result (set once status === "done")
+    upload?: StagedUpload;
     fileKey?: string;
     correctedName?: string;
     serverSize?: number;
@@ -76,9 +82,17 @@ export interface QueueItem {
 }
 
 interface UploadQueueState {
+    /** Account the rows belong to. */
+    ownerId: string | null;
     items: QueueItem[];
     /** Draft temp id of each folder to create, by destination-scoped path. */
     dirTempIds: Record<string, string>;
+
+    /**
+     * Bind the queue to the signed-in user and restore the rows that user left in this
+     * tab. Rows of another account, or of no known account, are dropped unseen.
+     */
+    activateOwner: (ownerId: string | null) => void;
 
     // Mutations
     addItems: (items: QueueItem[]) => void;
@@ -89,7 +103,7 @@ interface UploadQueueState {
     renameDirectory: (oldPath: string, newPath: string) => void;
 }
 
-type PersistedQueue = Pick<UploadQueueState, "items" | "dirTempIds">;
+type PersistedQueue = Pick<UploadQueueState, "ownerId" | "items" | "dirTempIds">;
 
 /** Key of a folder path within the destination its files were dropped on. */
 export function dirKey(item: Pick<QueueItem, "directoryId" | "parentMaterialId">, path: string): string {
@@ -142,6 +156,7 @@ function restoreAfterReload(items: QueueItem[]): QueueItem[] {
     });
 }
 
+const STORAGE_NAME = "lectern_upload_queue";
 const WRITE_DELAY_MS = 250;
 let queuedWrite: { name: string; value: StorageValue<PersistedQueue> } | null = null;
 let writeTimer: ReturnType<typeof setTimeout> | null = null;
@@ -153,17 +168,19 @@ function flushQueuedWrite(): void {
     queuedWrite = null;
 }
 
+function readStoredQueue(name: string): StorageValue<PersistedQueue> | null {
+    const raw = safeSessionStorage.getItem(name);
+    if (!raw) return null;
+    try {
+        return JSON.parse(raw) as StorageValue<PersistedQueue>;
+    } catch {
+        return null;
+    }
+}
+
 /** Serializing the whole queue on each change would be quadratic for large folders. */
 const debouncedStorage: PersistStorage<PersistedQueue> = {
-    getItem: (name) => {
-        const raw = safeSessionStorage.getItem(name);
-        if (!raw) return null;
-        try {
-            return JSON.parse(raw) as StorageValue<PersistedQueue>;
-        } catch {
-            return null;
-        }
-    },
+    getItem: readStoredQueue,
     setItem: (name, value) => {
         queuedWrite = { name, value };
         writeTimer ??= setTimeout(flushQueuedWrite, WRITE_DELAY_MS);
@@ -180,9 +197,19 @@ if (typeof window !== "undefined") {
 
 export const useUploadQueue = create<UploadQueueState>()(
     persist(
-        (set) => ({
+        (set, get) => ({
+            ownerId: null,
             items: [],
             dirTempIds: {},
+
+            activateOwner: (ownerId) => {
+                if (ownerId === null || ownerId === get().ownerId) return;
+                const stored = readStoredQueue(STORAGE_NAME)?.state;
+                // The runtime stops the previous account's transfers when the queue empties.
+                set({ ownerId, items: [], dirTempIds: {} });
+                if (stored?.ownerId !== ownerId) return;
+                set({ items: restoreAfterReload(stored.items), dirTempIds: stored.dirTempIds });
+            },
 
             addItems: (items) => set((s) => ({ items: [...s.items, ...items] })),
 
@@ -214,16 +241,15 @@ export const useUploadQueue = create<UploadQueueState>()(
                 })),
         }),
         {
-            name: "lectern_upload_queue",
+            name: STORAGE_NAME,
             storage: debouncedStorage,
+            // Stored rows stay out of memory until their owner is known to be signed in.
+            skipHydration: true,
             partialize: (s) => ({
+                ownerId: s.ownerId,
                 items: s.items.map(durableQueueItem),
                 dirTempIds: s.dirTempIds,
             }),
-            merge: (persisted, current) => {
-                const stored = persisted as Partial<PersistedQueue> | undefined;
-                return { ...current, ...stored, items: restoreAfterReload(stored?.items ?? []) };
-            },
         },
     ),
 );

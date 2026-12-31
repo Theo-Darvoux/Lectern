@@ -68,13 +68,12 @@ async def _reap(redis: AsyncMock) -> None:
 
 @pytest.fixture
 def effects() -> Iterator[dict[str, AsyncMock]]:
-    mocks = {name: AsyncMock() for name in ("emit", "release", "merge", "webhook")}
+    mocks = {name: AsyncMock() for name in ("emit", "release", "merge")}
     module = "app.workers.process_upload_post_scan"
     with (
         patch("app.workers.upload.pipeline.UploadCacheRepository.emit_event", mocks["emit"]),
         patch("app.workers.upload.pipeline.release_storage_reservation", mocks["release"]),
         patch(f"{module}.trigger_pending_auto_merges", mocks["merge"]),
-        patch(f"{module}.UploadWorkerRepository.maybe_dispatch_webhook", mocks["webhook"]),
         patch(
             "app.workers.upload.lifecycle_lock.redis_lock", lambda *_args, **_kwargs: nullcontext()
         ),
@@ -154,7 +153,6 @@ async def test_stuck_post_scan_is_degraded_and_unblocks_its_followups(
     await _reap(_redis())
     await db_session.refresh(row)
     assert (row.status, row.processing_status) == (status, "degraded")
-    effects["webhook"].assert_awaited_once_with(row.upload_id)
     effects["merge"].assert_awaited_once()
 
 

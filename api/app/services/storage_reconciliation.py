@@ -1,6 +1,7 @@
 """Compare object storage with the database, and delete the objects nothing owns."""
 
 import logging
+from datetime import UTC, datetime
 from typing import Any
 
 from sqlalchemy import select
@@ -12,6 +13,7 @@ from app.core.storage.facade import delete_object, list_objects
 from app.core.storage.liveness import (
     acquire_storage_lifecycle_xact_lock,
     storage_key_is_live,
+    upload_holds_objects,
 )
 from app.models.material import MaterialVersion
 from app.models.pull_request import PRStatus, PullRequest
@@ -52,6 +54,13 @@ async def find_storage_drift(db: AsyncSession) -> dict[str, Any]:
         if final_key:
             db_cas_ids.add(final_key.split("/")[-1])
 
+    held_thumbnails = await db.scalars(
+        select(Upload.thumbnail_key).where(
+            Upload.thumbnail_key.is_not(None), upload_holds_objects(datetime.now(UTC))
+        )
+    )
+    held_thumbnail_keys = set(held_thumbnails.all())
+
     # Protect CAS objects referenced by open PRs (not yet approved)
     pr_result = await db.execute(select(PullRequest).where(PullRequest.status == PRStatus.OPEN))
     for pr in pr_result.scalars():
@@ -90,7 +99,7 @@ async def find_storage_drift(db: AsyncSession) -> dict[str, Any]:
     orphaned_thumbnails = [
         {"key": key, "size": size}
         for key, size in s3_thumbnail_keys.items()
-        if key not in db_thumbnail_keys
+        if key not in db_thumbnail_keys and key not in held_thumbnail_keys
     ]
 
     # Missing: in the database but not in S3.

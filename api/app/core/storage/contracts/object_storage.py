@@ -118,7 +118,10 @@ class ObjectStorage(Protocol):
         force_download: bool = True,
         filename: str | None = None,
         content_type: str | None = None,
-    ) -> str: ...
+    ) -> str:
+        """Sign a GET URL. An SVG is always sent as an attachment."""
+        ...
+
     async def generate_presigned_get_cached(
         self,
         file_key: str,

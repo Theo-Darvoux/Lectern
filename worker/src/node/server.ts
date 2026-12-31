@@ -19,12 +19,12 @@
  */
 
 import http from "node:http";
-import { Readable } from "node:stream";
 
 import { S3Client } from "@aws-sdk/client-s3";
 
 import { handleRequest } from "../handler.js";
 import { s3Source } from "./s3-source.js";
+import { sendResponse } from "./send-response.js";
 
 const PORT = Number(process.env.PORT ?? 8788);
 const SECRET = process.env.WORKER_ZIP_HMAC_SECRET ?? process.env.HMAC_SECRET ?? "";
@@ -80,18 +80,16 @@ const server = http.createServer(async (req, res) => {
 
     const response = await handleRequest(request, { source, secret: SECRET });
 
-    res.statusCode = response.status;
-    response.headers.forEach((value, key) => res.setHeader(key, value));
-
-    if (response.body) {
-      Readable.fromWeb(response.body as Parameters<typeof Readable.fromWeb>[0]).pipe(res);
-    } else {
-      res.end();
-    }
+    await sendResponse(response, res);
   } catch (err) {
+    // A reader that leaves early is normal: pdf.js and media players do it all the time.
+    if ((err as NodeJS.ErrnoException)?.code === "ERR_STREAM_PREMATURE_CLOSE") return;
     console.error("[selfhost-worker] request failed:", err);
-    if (!res.headersSent) res.statusCode = 500;
-    res.end("Internal error");
+    if (res.headersSent || res.destroyed) {
+      res.destroy();
+      return;
+    }
+    res.writeHead(500).end("Internal error");
   }
 });
 

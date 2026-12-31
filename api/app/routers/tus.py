@@ -54,7 +54,7 @@ from app.core.database.redis_locks import (
     redis_lock,
     redis_semaphore,
 )
-from app.core.media.mimetypes import MimeRegistry, guess_mime_from_bytes
+from app.core.media.mimetypes import MimeRegistry, detect_upload_mime
 from app.core.storage.capacity import release_storage_reservation, reserve_storage_limit
 from app.core.storage.facade import (
     abort_multipart_upload,
@@ -67,6 +67,7 @@ from app.core.storage.multipart_completion import (
     complete_multipart_verified,
 )
 from app.dependencies.auth import CurrentUser
+from app.dependencies.database import CommittedDb
 from app.dependencies.rate_limit import rate_limit_uploads
 from app.models.upload import Upload
 from app.models.user import MODERATOR_ROLES
@@ -323,7 +324,7 @@ async def tus_create(
     request: Request,
     user: CurrentUser,
     redis: Annotated[RedisClient, Depends(get_redis)],
-    db: Annotated[AsyncSession, Depends(get_db)],
+    db: CommittedDb,
     _rl: Annotated[None, Depends(rate_limit_uploads)],
 ) -> Response:
     """Create a new resumable upload.  Returns Location pointing to the upload resource."""
@@ -375,7 +376,7 @@ async def tus_create(
 
     tus_id = str(uuid.uuid4())
     upload_id = str(uuid.uuid4())
-    await reserve_storage_limit(upload_length, upload_id, redis, db)
+    await reserve_storage_limit(upload_length, upload_id, redis, db, ttl_seconds=TUS_STATE_TTL)
     quarantine_key = f"quarantine/{user_id}/{upload_id}/{safe_name}"
     s3_upload_id: str | None = None
     try:
@@ -516,15 +517,14 @@ async def _tus_patch_admitted(
             checksum_header = request.headers.get("Upload-Checksum", "")
             if checksum_header:
                 cs_parts = checksum_header.split(" ")
-                if len(cs_parts) == 2 and cs_parts[0] == "sha256":
-                    provided_b64 = cs_parts[1]
-                    calculated_b64 = base64.b64encode(hasher.digest()).decode()
-                    if provided_b64 != calculated_b64:
-                        raise AppError(
-                            status_code=460,
-                            detail="Upload-Checksum mismatch.",
-                            code=UploadErrorCode.TUS_CHECKSUM_MISMATCH,
-                        )
+                if len(cs_parts) != 2 or cs_parts[0] != "sha256":
+                    raise BadRequestError("Upload-Checksum must be 'sha256 <base64 digest>'.")
+                if cs_parts[1] != base64.b64encode(hasher.digest()).decode():
+                    raise AppError(
+                        status_code=460,
+                        detail="Upload-Checksum mismatch.",
+                        code=UploadErrorCode.TUS_CHECKSUM_MISMATCH,
+                    )
 
         async with redis_lock(redis, tus_lock_name(tus_id_str), timeout=120.0):
             # The preflight ownership check happened before reading the body. Reload
@@ -555,7 +555,7 @@ async def _tus_patch_admitted(
                         if current_offset == 0 and (chunk_size >= MAGIC_HEADER_SIZE or is_final):
                             with tmp_path.open("rb") as file_handle:
                                 head = file_handle.read(MAGIC_HEADER_SIZE)
-                            detected_mime = guess_mime_from_bytes(head)
+                            detected_mime = detect_upload_mime(state["filename"], head)
 
                             ext = Path(state["filename"]).suffix.lower()
                             allowed_for_ext = MimeRegistry.get_allowed_mimes_for_extension(ext)

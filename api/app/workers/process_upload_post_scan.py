@@ -8,9 +8,9 @@ Failure behaviour:
   - Thumbnail failures are soft: the sanitized CAS object remains accessible.
   - A failed download of the sanitized object marks post-processing degraded.
   - Unexpected failures are retried, then dead-lettered and marked degraded.
-  - A settled state (complete | degraded) sends the webhook and triggers pending
-    auto-merge PRs. A failed auto-merge is retried on its own: the settled state stays
-    and the thumbnail is not rendered again.
+  - A settled state (complete | degraded) triggers pending auto-merge PRs.
+    A failed auto-merge is retried on its own: the settled state stays and the thumbnail
+    is not rendered again.
 """
 
 from __future__ import annotations
@@ -132,10 +132,7 @@ async def _settle_degraded_post_scan(
     async with upload_lifecycle_guard(worker_ctx.redis, upload_id):
         if not await repo.update_processing_status(upload_id, "degraded"):
             return False
-        if await worker_ctx.redis.exists(upload_cancel_key(upload_id)) == 1:
-            return False
-        await repo.maybe_dispatch_webhook(upload_id)
-    return True
+        return await worker_ctx.redis.exists(upload_cancel_key(upload_id)) != 1
 
 
 async def process_upload_post_scan(
@@ -302,7 +299,6 @@ async def _store_and_publish(
             published = await _publish_complete(
                 worker_ctx,
                 db,
-                repo,
                 upload_id=upload_id,
                 user_id=user_id,
                 quarantine_key=quarantine_key,
@@ -398,7 +394,6 @@ async def _upload_thumbnail(thumbnail_path: str, thumbnail_key: str, upload_id: 
 async def _publish_complete(
     worker_ctx: WorkerContext,
     db: AsyncSession,
-    repo: UploadWorkerRepository,
     *,
     upload_id: str,
     user_id: str,
@@ -425,7 +420,6 @@ async def _publish_complete(
             # Still under the lifecycle lock, so a cancellation cannot be
             # overwritten by this event.
             await _emit_complete(worker_ctx, user_id, quarantine_key)
-            await repo.maybe_dispatch_webhook(upload_id)
     return published
 
 
@@ -518,7 +512,6 @@ async def settle_stuck_post_scan(
     async with upload_lifecycle_guard(worker_ctx.redis, upload.upload_id):
         if not await repo.degrade_stuck_post_scan(upload.upload_id, cutoff):
             return False
-        await repo.maybe_dispatch_webhook(upload.upload_id)
     final_key = upload.final_key or ""
     try:
         await trigger_pending_auto_merges(worker_ctx, final_key)

@@ -5,12 +5,15 @@ import shutil
 from pathlib import Path
 
 import mutagen
+from mutagen.id3 import APIC, ID3
+from mutagen.mp4 import MP4Cover, MP4Tags
 
 from app.core.security.async_utils import shielded_to_thread as _shielded_to_thread
 from app.core.security.file_security._concurrency import _get_concurrency_guard
 from app.core.security.file_security.contracts.sanitizer import FileSanitizer
+from app.core.security.file_security.formats.jpeg import strip_jpeg_metadata
 from app.core.security.processing_paths import make_processing_temp_path as _make_temp_path
-from app.core.security.sandbox import async_sandboxed_run
+from app.core.security.sandbox import async_sandboxed_run, rewrite_size_limit
 
 logger = logging.getLogger(__name__)
 
@@ -49,6 +52,14 @@ async def _strip_video_from_path(file_path: Path, mime_type: str) -> Path:
                     "-y",
                     "-i",
                     str(file_path),
+                    # Every audio and subtitle track, but no data track: phones and
+                    # action cameras store GPS positions there.
+                    "-map",
+                    "0:v?",
+                    "-map",
+                    "0:a?",
+                    "-map",
+                    "0:s?",
                     "-map_metadata",
                     "-1",
                     "-c",
@@ -58,6 +69,7 @@ async def _strip_video_from_path(file_path: Path, mime_type: str) -> Path:
                 ro_paths=[file_path],
                 rw_paths=[dst_name],
                 timeout=30,
+                file_size_limit_bytes=rewrite_size_limit(file_path),
             )
         if result.returncode != 0:
             stderr_str = result.stderr.decode("utf-8", errors="replace")
@@ -74,6 +86,22 @@ async def _strip_video_from_path(file_path: Path, mime_type: str) -> Path:
             Path(dst_name).unlink(missing_ok=True)
 
 
+def _clean_cover(tags: object) -> bytes | None:
+    """Return the JPEG cover without its own metadata: the thumbnail is made from it."""
+    if isinstance(tags, ID3):
+        covers = [bytes(frame.data) for frame in tags.getall("APIC")]
+    elif isinstance(tags, MP4Tags):
+        covers = [bytes(cover) for cover in tags.get("covr", [])]
+    else:
+        return None
+    for cover in covers:
+        try:
+            return strip_jpeg_metadata(cover)
+        except ValueError:
+            continue
+    return None
+
+
 def _strip_audio_from_path(file_path: Path, mime_type: str) -> Path:
     """Remove ID3/Vorbis/MP4 tags from audio files on disk."""
     new_path = _make_temp_path()
@@ -86,7 +114,15 @@ def _strip_audio_from_path(file_path: Path, mime_type: str) -> Path:
         if audio is None or audio.tags is None:
             return file_path
 
+        cover = _clean_cover(audio.tags)
         audio.delete()
+        if cover is not None:
+            if audio.tags is None:
+                audio.add_tags()
+            if isinstance(audio.tags, ID3):
+                audio.tags.add(APIC(encoding=0, mime="image/jpeg", type=3, desc="", data=cover))
+            else:
+                audio.tags["covr"] = [MP4Cover(cover, imageformat=MP4Cover.FORMAT_JPEG)]
         audio.save()
         success = True
         return new_path

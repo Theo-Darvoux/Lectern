@@ -66,6 +66,31 @@ def _owned_non_shared_keys(
     return row_keys | protocol_keys
 
 
+async def _has_live_duplicate(db: AsyncSession, row: Upload, claimed_key: str) -> bool:
+    """Whether another upload of the same user still holds the claimed content.
+
+    An open contribution claims the content, not one upload, so it keeps its file when a
+    duplicate goes. The duplicate is locked, so two cancellations cannot each count on the
+    other. ``skip_locked``: approval locks these rows in its own order, and waiting for it
+    here could deadlock; the cancellation is refused instead.
+    """
+    if not claimed_key.startswith("cas/"):
+        return False
+    duplicate = await db.scalar(
+        select(Upload.upload_id)
+        .where(
+            Upload.final_key == claimed_key,
+            Upload.user_id == row.user_id,
+            Upload.upload_id != row.upload_id,
+            Upload.status == "clean",
+            Upload.cas_ref_count > 0,
+        )
+        .limit(1)
+        .with_for_update(skip_locked=True)
+    )
+    return duplicate is not None
+
+
 async def _clear_cached_upload_state(
     redis: Redis[Any],
     *,
@@ -145,7 +170,7 @@ async def cancel_upload_lifecycle(
                 )
                 .limit(1)
             )
-            if active_claim is not None:
+            if active_claim is not None and not await _has_live_duplicate(db, row, active_claim):
                 raise ConflictError(
                     "This upload is attached to an open contribution. "
                     "Cancel or reject the contribution before deleting the upload."
