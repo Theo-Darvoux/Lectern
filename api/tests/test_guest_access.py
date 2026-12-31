@@ -117,6 +117,19 @@ async def test_guest_session_unavailable_without_seeded_guest(
     assert resp.status_code == 401
 
 
+async def test_guest_session_never_opens_a_persons_account(
+    client: AsyncClient, db_session: AsyncSession
+):
+    person = await _create_student(db_session)
+    person.role = UserRole.GUEST
+    await db_session.flush()
+    with _enable_guest_access():
+        assert (await client.post("/api/auth/guest")).status_code == 401
+        guest = await _create_guest_user(db_session)
+        resp = await client.post("/api/auth/guest")
+    assert resp.json()["user"]["id"] == str(guest.id)
+
+
 # --------------------------------------------------------------------------- #
 #  Read-only enforcement (the central chokepoint)                              #
 # --------------------------------------------------------------------------- #

@@ -5,7 +5,7 @@ import uuid
 from unittest.mock import AsyncMock, patch
 
 import pytest
-from httpx import AsyncClient
+from httpx import AsyncClient, Response
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -218,7 +218,7 @@ class TestOptimisticLocking:
         )
         assert resp.status_code == 409
 
-    async def test_edit_material_missing_lock_conflict(
+    async def test_file_replacement_without_version_lock_is_refused_on_submission(
         self, client: AsyncClient, db_session: AsyncSession
     ) -> None:
         vieux = await _create_user(db_session, UserRole.VIEUX, auto_approve=True)
@@ -252,7 +252,6 @@ class TestOptimisticLocking:
         db_session.add(u_row)
         await db_session.commit()
 
-        # Try to edit with version_lock=None (should fail because material has 0)
         resp = await client.post(
             "/api/pull-requests",
             json={
@@ -269,8 +268,8 @@ class TestOptimisticLocking:
             },
             headers=_auth_headers(vieux),
         )
-        assert resp.status_code == 409
-        assert "expected version_lock=None, found 0" in resp.json()["detail"]
+        assert resp.status_code == 400
+        assert "version_lock" in resp.json()["detail"]
 
     async def test_material_get_includes_version_lock(
         self, client: AsyncClient, db_session: AsyncSession
@@ -593,6 +592,39 @@ class TestSpecializedEndpoints:
         assert len(data) == 1
         assert data[0]["title"] == "PR for Dir"
 
+    async def test_list_for_item_finds_a_move(
+        self, client: AsyncClient, db_session: AsyncSession
+    ) -> None:
+        user = await _create_user(db_session)
+        d = await _create_directory(db_session)
+        mat = await _create_material(db_session, d.id, "Moving")
+        for target_type, target_id in (("directory", d.id), ("material", mat.id)):
+            db_session.add(
+                PullRequest(
+                    id=uuid.uuid4(),
+                    type="batch",
+                    status="open",
+                    title=f"Move {target_type}",
+                    payload=[
+                        {
+                            "op": "move_item",
+                            "target_type": target_type,
+                            "target_id": str(target_id),
+                            "new_parent_id": None,
+                        }
+                    ],
+                    author_id=user.id,
+                )
+            )
+        await db_session.commit()
+
+        for target_type, target_id in (("directory", d.id), ("material", mat.id)):
+            resp = await client.get(
+                f"/api/pull-requests/for-item?targetType={target_type}&targetId={target_id}",
+                headers=_auth_headers(user),
+            )
+            assert [pr["title"] for pr in resp.json()] == [f"Move {target_type}"]
+
     async def test_get_diff(self, client: AsyncClient, db_session: AsyncSession) -> None:
         user = await _create_user(db_session)
         d = await _create_directory(db_session, "Old")
@@ -647,6 +679,41 @@ class TestSpecializedEndpoints:
         )
         assert resp.status_code == 200
         assert resp.json()["file_name"] == "test.pdf"
+
+    async def test_preview_index_can_count_in_the_applied_operations(
+        self, client: AsyncClient, db_session: AsyncSession
+    ) -> None:
+        user = await _create_user(db_session)
+        first, second = (
+            {
+                "op": "create_material",
+                "title": name,
+                "type": "document",
+                "file_key": f"cas/{name}",
+                "file_name": f"{name}.pdf",
+            }
+            for name in ("first", "second")
+        )
+        pr = PullRequest(
+            id=uuid.uuid4(),
+            type="batch",
+            status="approved",
+            title="Reordered by the approval",
+            payload=[first, second],
+            applied_result=[second],
+            author_id=user.id,
+        )
+        db_session.add(pr)
+        await db_session.commit()
+
+        async def preview(query: str) -> Response:
+            return await client.get(
+                f"/api/pull-requests/{pr.id}/preview?{query}", headers=_auth_headers(user)
+            )
+
+        assert (await preview("opIndex=0")).json()["file_name"] == "first.pdf"
+        assert (await preview("opIndex=0&applied=true")).json()["file_name"] == "second.pdf"
+        assert (await preview("opIndex=1&applied=true")).status_code == 400
 
 
 # ---------------------------------------------------------------------------

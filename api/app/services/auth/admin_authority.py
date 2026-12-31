@@ -5,8 +5,8 @@ from __future__ import annotations
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.common.exceptions import ConflictError, ForbiddenError
-from app.models.user import ADMIN_ROLES, User
+from app.core.common.exceptions import BadRequestError, ConflictError, ForbiddenError
+from app.models.user import ADMIN_ROLES, GUEST_EMAIL, User, UserRole
 from app.services.auth.bootstrap import acquire_setup_lock
 
 
@@ -102,3 +102,19 @@ async def ensure_admin_removal_safe(db: AsyncSession, user_id: object) -> None:
             "command if recovery is required.",
             code="LAST_ADMIN_REQUIRED",
         )
+
+
+async def change_user_role(db: AsyncSession, target: User, new_role: UserRole) -> None:
+    """Give ``target`` another role and end its sessions.
+
+    The caller holds the authority lock. The guest role and the shared guest account
+    go together: guest sessions sign anonymous visitors in to that account.
+    """
+    if new_role == UserRole.GUEST or target.email == GUEST_EMAIL:
+        raise BadRequestError("The guest role is reserved for the shared guest account")
+    if target.is_admin and new_role not in ADMIN_ROLES:
+        await ensure_admin_removal_safe(db, target.id)
+    if target.role != new_role:
+        target.role = new_role
+        target.auth_generation += 1
+    await db.flush()

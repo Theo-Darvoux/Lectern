@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import html
+import time
 import uuid
 from datetime import UTC, datetime, timedelta
 from io import BytesIO
@@ -77,6 +79,15 @@ def _minimal_qcm(**overrides: Any) -> dict[str, Any]:
     }
     base.update(overrides)
     return base
+
+
+# A 1x1 PNG.
+PNG = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="
+
+
+def _first_question(xml: bytes) -> dict[str, Any]:
+    question: dict[str, Any] = qcm_moodle.parse_moodle_xml(xml)["chapters"][0]["questions"][0]
+    return question
 
 
 def _moodle_xml(questions: list[dict[str, str]]) -> bytes:
@@ -268,6 +279,16 @@ class TestValidateQCMStructure:
         qcm["chapters"][0]["questions"][0]["explanation"] = "Some explanation"
         _validate_qcm_structure(qcm)  # no exception
 
+    def test_explanation_must_be_text(self):
+        data = _minimal_qcm()
+        question = data["chapters"][0]["questions"][0]
+        question["explanation"] = None
+        _validate_qcm_structure(data)
+        question["explanation"] = 3
+        with pytest.raises(HTTPException) as exc:
+            _validate_qcm_structure(data)
+        assert exc.value.status_code == 422
+
 
 # ── parse_moodle_xml unit tests ──────────────────────────────────────────────
 
@@ -425,6 +446,137 @@ class TestParseMoodleXML:
         answers = result["chapters"][0]["questions"][0]["answers"]
         ids = [a["id"] for a in answers]
         assert len(set(ids)) == len(ids)
+
+    @pytest.mark.parametrize(
+        "text",
+        ["vector<int> v;", "a < b et b > c", "x<y", "#include <time.h>", "AT&T &lt; IBM"],
+    )
+    def test_text_between_angle_brackets_survives(self, text: str):
+        """Exports made before the text was escaped as HTML hold it as is."""
+        xml = _moodle_xml([{"name": "Q", "text": html.escape(html.escape(text))}])
+        assert _first_question(xml)["text"] == text
+        if "&" not in text:
+            assert _first_question(_moodle_xml([{"text": html.escape(text)}]))["text"] == text
+
+    def test_question_whose_answers_are_tags_is_kept(self):
+        answers = '<answer fraction="100" format="html"><text>&lt;int&gt;</text></answer>'
+        question = _first_question(_moodle_xml([{"text": "Q?", "answers": answers}]))
+        assert [a["text"] for a in question["answers"]] == ["<int>"]
+
+    def test_html_lines_and_comments(self):
+        source = "<p>Un<br/>deux</p><!-- note --><p class='a>b'>trois&nbsp;!</p>"
+        question = _first_question(_moodle_xml([{"text": html.escape(source)}]))
+        assert question["text"] == "Un\ndeux\ntrois\xa0!"
+
+    def test_markdown_format_is_not_read_as_html(self):
+        xml = _moodle_xml([{"text": "&lt;b&gt; &amp;amp;"}]).replace(
+            b'<questiontext format="html">', b'<questiontext format="markdown">'
+        )
+        assert _first_question(xml)["text"] == "<b> &amp;"
+
+    @pytest.mark.parametrize(
+        ("path", "title"),
+        [
+            ("$course$/top/Reseaux/TCP//IP", "TCP/IP"),
+            ("$course$/Default for NET", "Default for NET"),
+            ("$module$/top/Quiz", "Quiz"),
+            ("Chapitre", "Chapitre"),
+        ],
+    )
+    def test_category_path(self, path: str, title: str):
+        category = f'<question type="category"><category><text>{path}</text></category></question>'
+        xml = _moodle_xml([{"name": "Q"}]).replace(b"<quiz>", b"<quiz>" + category.encode())
+        assert qcm_moodle.parse_moodle_xml(xml)["chapters"][0]["title"] == title
+
+    def test_skipped_questions_are_counted(self):
+        xml = _moodle_xml(
+            [{"type": "essay"}, {"answers": "<answer fraction='100'><text/></answer>"}, {}]
+        )
+        result = qcm_moodle.parse_moodle_xml(xml)
+        assert result["skipped_questions"] == 2
+        assert len(result["chapters"][0]["questions"]) == 1
+
+    def test_question_without_answers_does_not_use_the_limit(self):
+        with patch.object(qcm_moodle, "QCM_MAX_QUESTIONS", 1):
+            result = qcm_moodle.parse_moodle_xml(
+                _moodle_xml([{"answers": " "}, {"text": "A"}, {"text": "B"}])
+            )
+        assert [q["text"] for q in result["chapters"][0]["questions"]] == ["A"]
+        assert result["skipped_questions"] == 2
+
+    def test_unreadable_and_extra_images_are_counted(self):
+        source = '<img src="@@PLUGINFILE@@/a%20b.png" alt="A"><img src="@@PLUGINFILE@@/no.png">'
+        xml = _moodle_xml([{"text": html.escape(source)}]).replace(
+            b"</questiontext>",
+            f'<file name="a b.png" path="/" encoding="base64">{PNG}</file></questiontext>'.encode(),
+        )
+        result = qcm_moodle.parse_moodle_xml(xml)
+        [image_id] = result["images"]
+        assert result["images"][image_id] == f"data:image/png;base64,{PNG}"
+        assert result["chapters"][0]["questions"][0]["text"] == f"![A](qcmimg:{image_id})"
+        assert result["skipped_images"] == 1
+
+        with patch.object(qcm_moodle, "QCM_MAX_IMAGES", 0):
+            assert qcm_moodle.parse_moodle_xml(xml)["skipped_images"] == 2
+
+    @pytest.mark.parametrize("unit", ["<", "<b ", '<b "', "<!--", "<b '>", "&", '<img src="'])
+    def test_hostile_text_stays_linear(self, unit: str):
+        xml = _moodle_xml([{"text": html.escape(unit * 300_000)}])
+        started = time.perf_counter()
+        qcm_moodle.parse_moodle_xml(xml)
+        assert time.perf_counter() - started < 10
+
+
+class TestMoodleRoundtrip:
+    def _roundtrip(self, qcm: dict[str, Any]) -> dict[str, Any]:
+        result = qcm_moodle.parse_moodle_xml(qcm_moodle.generate_moodle_xml(qcm))
+        assert result.pop("skipped_questions") == 0
+        assert result.pop("skipped_images") == 0
+        return result
+
+    def test_everything_survives(self):
+        qcm = _minimal_qcm()
+        qcm["images"] = {"img_a": f"data:image/png;base64,{PNG}"}
+        chapter = qcm["chapters"][0]
+        chapter["title"] = "TCP/IP & <co>"
+        question = chapter["questions"][0]
+        question["text"] = (
+            "vector<int> \"a\" & 'b'\n\n```\n  if (a<b) c;\n```\n![x](qcmimg:img_a)\nfin"
+        )
+        question["explanation"] = "$a < b$ &lt; <br> <b>gras</b>"
+        question["answers"] = [
+            {"id": "1", "text": "![](qcmimg:img_a)", "correct": True},
+            {"id": "2", "text": "<p>", "correct": True},
+            {"id": "3", "text": "non", "correct": False},
+        ]
+
+        result = self._roundtrip(qcm)
+
+        [image_id] = result["images"]
+        assert result["images"][image_id] == qcm["images"]["img_a"]
+        [got_chapter] = result["chapters"]
+        [got] = got_chapter["questions"]
+        assert got_chapter["title"] == chapter["title"]
+        assert got["text"] == question["text"].replace("img_a", image_id)
+        assert got["explanation"] == question["explanation"]
+        assert [(a["text"], a["correct"]) for a in got["answers"]] == [
+            (f"![](qcmimg:{image_id})", True),
+            ("<p>", True),
+            ("non", False),
+        ]
+
+    def test_untitled_chapter_stays_separate(self):
+        qcm = _minimal_qcm()
+        first = qcm["chapters"][0]
+        qcm["chapters"].append({**first, "id": "ch2", "title": ""})
+        assert [c["title"] for c in self._roundtrip(qcm)["chapters"]] == [first["title"], ""]
+
+    def test_null_explanation_and_control_characters(self):
+        qcm = _minimal_qcm()
+        qcm["chapters"][0]["questions"][0].update(text="a\x0cb", explanation=None)
+        question = self._roundtrip(qcm)["chapters"][0]["questions"][0]
+        assert question["text"] == "ab"
+        assert "explanation" not in question
 
 
 # ── /api/qcm/stage endpoint tests ────────────────────────────────────────────
@@ -902,6 +1054,25 @@ class TestParseMoodleEndpoint:
             "/api/qcm/parse-moodle",
             files=self._xml_file(b"not valid xml <<", "broken.xml"),
             headers=_auth(user),
+        )
+        assert resp.status_code == 422
+
+    @pytest.mark.parametrize(
+        "xml",
+        [
+            b'<!DOCTYPE q [<!ENTITY e "x">]><quiz>&e;</quiz>',
+            b'<?xml version="1.0" encoding="nope"?><quiz/>',
+        ],
+    )
+    async def test_parse_moodle_refused_xml_returns_422(
+        self, client: AsyncClient, db_session: AsyncSession, xml: bytes
+    ):
+        user = _make_user()
+        db_session.add(user)
+        await db_session.commit()
+
+        resp = await client.post(
+            "/api/qcm/parse-moodle", files=self._xml_file(xml), headers=_auth(user)
         )
         assert resp.status_code == 422
 

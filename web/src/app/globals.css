@@ -5,6 +5,8 @@
 @plugin "@tailwindcss/typography";
 
 @custom-variant dark (&:is(.dark *));
+/* No hover on this device: what appears on hover must stay visible. */
+@custom-variant no-hover (@media (hover: none));
 
 @theme inline {
     --color-background: var(--background);

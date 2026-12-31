@@ -194,6 +194,19 @@ export default function StaffBulkUsersPage() {
     }
   };
 
+  const confirmSetRole = (roleValue: string) => {
+    show(
+      t("confirmTitle"),
+      t("confirmSetRole", {
+        count: selectedIds.length,
+        role: tRoles(roleValue as Parameters<typeof tRoles>[0]),
+      }),
+      async () => {
+        await runAction("set_role", roleValue);
+      },
+    );
+  };
+
   const confirmAction = (action: "reject" | "delete") => {
     const description =
       action === "reject" ? t("confirmReject") : t("confirmDelete");
@@ -292,10 +305,8 @@ export default function StaffBulkUsersPage() {
           >
             <XCircle className="h-4 w-4" /> {t("reject")}
           </Button>
-          <Select
-            disabled={acting}
-            onValueChange={(value) => void runAction("set_role", value)}
-          >
+          {/* Always empty, so picking the same role again after a cancel still asks. */}
+          <Select disabled={acting} value="" onValueChange={confirmSetRole}>
             <SelectTrigger className="h-9 w-40">
               <Shield className="mr-2 h-4 w-4" />
               <SelectValue placeholder={t("setRole")} />
@@ -305,7 +316,6 @@ export default function StaffBulkUsersPage() {
               <SelectItem value="moderator">{tRoles("moderator")}</SelectItem>
               <SelectItem value="bureau">{tRoles("bureau")}</SelectItem>
               <SelectItem value="vieux">{tRoles("vieux")}</SelectItem>
-              <SelectItem value="guest">{tRoles("guest")}</SelectItem>
             </SelectContent>
           </Select>
           <Button

@@ -6,7 +6,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.database.database import get_db
 from app.core.database.post_commit import add_post_commit_sse
 from app.core.events.limiter import limiter
-from app.dependencies.auth import CurrentUser, OnboardedUser, ReadUser
+from app.dependencies.auth import CurrentUser, ReadUser
 from app.schemas.annotation import (
     AnnotationCreateIn,
     AnnotationOut,
@@ -67,7 +67,7 @@ async def add_annotation(
     request: Request,
     material_id: str,
     data: AnnotationCreateIn,
-    user: OnboardedUser,
+    user: CurrentUser,
     db: Annotated[AsyncSession, Depends(get_db)],
 ) -> AnnotationOut:
     annotation = await create_annotation(

@@ -135,7 +135,7 @@ export function AttachmentPreviewDialog({
                         <SvgViewer fileKey={fileKey} materialId={materialId} fileName={fileName} />
                     )}
                     {viewerType === "video" && (
-                        <VideoPlayer fileKey={fileKey} materialId={materialId} material={material ?? {}} />
+                        <VideoPlayer fileKey={fileKey} materialId={materialId} />
                     )}
                     {viewerType === "audio" && (
                         <AudioPlayer fileKey={fileKey} materialId={materialId} />

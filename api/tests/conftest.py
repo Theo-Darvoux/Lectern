@@ -182,6 +182,12 @@ def mock_redis() -> AsyncMock:
 
     from unittest.mock import MagicMock
 
+    async def no_keys(**_kwargs):
+        for key in ():
+            yield key
+
+    redis.scan_iter = MagicMock(side_effect=no_keys)
+
     pipe = AsyncMock()
     # Redis pipeline commands can be called with or without await depending on the
     # pipeline mode (buffered vs. transaction). AsyncMock handles both; the

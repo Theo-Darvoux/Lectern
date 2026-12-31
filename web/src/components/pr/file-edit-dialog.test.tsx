@@ -5,6 +5,7 @@ import { ApiError } from "@/lib/api-client";
 import { cancelServerUpload } from "@/lib/upload-cancel";
 import { uploadFile } from "@/lib/upload-client";
 import { useStagingStore } from "@/lib/staging-store";
+import { useConfirmDialog } from "@/components/confirm-dialog";
 import { FileEditDialog } from "./file-edit-dialog";
 
 vi.mock("next/dynamic", () => ({ default: () => () => null }));
@@ -52,9 +53,10 @@ const RESULT = {
 describe("FileEditDialog replacement upload", () => {
     let host: HTMLDivElement;
     let root: Root;
+    const onOpenChange = vi.fn();
 
     const render = (open: boolean) =>
-        act(async () => root.render(<FileEditDialog open={open} onOpenChange={() => {}} target={TARGET} />));
+        act(async () => root.render(<FileEditDialog open={open} onOpenChange={onOpenChange} target={TARGET} />));
     const pickFile = () =>
         act(async () => {
             const input = host.querySelector<HTMLInputElement>('input[type="file"]')!;
@@ -111,5 +113,30 @@ describe("FileEditDialog replacement upload", () => {
         await pickFile();
         expect(host.textContent).toContain("errors.ERR_FILE_TOO_LARGE");
         expect(host.textContent).not.toContain("Too big");
+    });
+
+    const button = (text: string) =>
+        [...host.querySelectorAll("button")].find((b) => b.textContent === text)!;
+
+    it("closes at once when nothing was changed", async () => {
+        await act(async () => button("cancel").click());
+        expect(onOpenChange).toHaveBeenCalledWith(false);
+        expect(useConfirmDialog.getState().open).toBe(false);
+    });
+
+    it("asks before it drops what was typed", async () => {
+        await act(async () => {
+            const input = host.querySelector<HTMLInputElement>("#edit-replace-desc")!;
+            Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, "typo");
+            input.dispatchEvent(new Event("input", { bubbles: true }));
+        });
+        await act(async () => button("cancel").click());
+        expect(onOpenChange).not.toHaveBeenCalled();
+
+        const confirm = useConfirmDialog.getState();
+        expect(confirm.open).toBe(true);
+        await act(async () => confirm.onConfirm!());
+        expect(onOpenChange).toHaveBeenCalledWith(false);
+        confirm.close();
     });
 });

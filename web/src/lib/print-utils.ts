@@ -1,3 +1,11 @@
+export function escHtml(str: string): string {
+  return str
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;");
+}
+
 /** Viewer types that support printing. */
 const PRINTABLE_VIEWERS = new Set([
   "pdf",
@@ -75,6 +83,16 @@ function waitForPrintStyles(doc: Document, timeoutMs = 3_000): Promise<void> {
   });
 }
 
+/** Fonts are requested by the first layout, so it is forced before waiting for them. */
+async function waitForPrintFonts(doc: Document, timeoutMs = 3_000): Promise<void> {
+  if (!doc.fonts) return;
+  doc.body.getBoundingClientRect();
+  await Promise.race([
+    doc.fonts.ready,
+    new Promise((resolve) => setTimeout(resolve, timeoutMs)),
+  ]);
+}
+
 /**
  * Opens a hidden iframe, writes trusted HTML content, triggers window.print(), then cleans up.
  * The title is assigned through the DOM after parsing so untrusted display
@@ -141,7 +159,9 @@ export function printInIframe(content: string, options: PrintIframeOptions = {})
   }
 
   iframe.contentWindow?.addEventListener("afterprint", cleanup);
-  void Promise.all([waitForPrintImages(doc), waitForPrintStyles(doc)]).then(() => {
+  void Promise.all([waitForPrintImages(doc), waitForPrintStyles(doc)])
+    .then(() => waitForPrintFonts(doc))
+    .then(() => {
     setTimeout(() => {
       iframe.contentWindow?.focus();
       iframe.contentWindow?.print();

@@ -6,7 +6,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.database.database import get_db
 from app.core.events.limiter import limiter
-from app.dependencies.auth import CurrentUser, OnboardedUser
+from app.dependencies.auth import CurrentUser
 from app.dependencies.pagination import PaginationParams
 from app.schemas.comment import CommentCreateIn, CommentOut, CommentUpdateIn
 from app.schemas.common import PaginatedResponse
@@ -44,7 +44,7 @@ async def list_comments(
 async def add_comment(
     request: Request,
     data: CommentCreateIn,
-    user: OnboardedUser,
+    user: CurrentUser,
     db: Annotated[AsyncSession, Depends(get_db)],
 ) -> CommentOut:
     comment = await create_comment(db, user.id, data.target_type, data.target_id, data.body)

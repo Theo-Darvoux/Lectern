@@ -4,13 +4,14 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import zipfile
-from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
 from app.services.backup.limits import (
     BACKUP_DATABASE_MAX_BYTES,
+    BACKUP_DEFAULT_PREFIXES,
     BACKUP_MANIFEST_MAX_BYTES,
     BACKUP_MAX_COMPRESSION_RATIO,
     BACKUP_MAX_ENTRIES,
@@ -33,6 +34,28 @@ def _read_zip_entry_bounded(zf: zipfile.ZipFile, info: zipfile.ZipInfo, limit: i
     if len(data) > limit or len(data) != info.file_size:
         raise ValueError(f"Backup entry {info.filename!r} has an invalid expanded size")
     return data
+
+
+def archived_tables(manifest: dict[str, Any]) -> list[str]:
+    """Return the archive's tables, in the insertion order of the schema it was made on."""
+    tables = manifest.get("tables") if manifest.get("version") == "2.0" else None
+    if tables is None:
+        return TABLE_INSERT_ORDER
+    if (
+        not isinstance(tables, list)
+        or any(not isinstance(t, str) or not re.fullmatch(r"[a-z_]+", t) for t in tables)
+        or len(set(tables)) != len(tables)
+    ):
+        raise ValueError("Backup table list is invalid")
+    return tables
+
+
+def archived_prefixes(manifest: dict[str, Any]) -> tuple[str, ...]:
+    """Return the storage prefixes the archive covers. A restore replaces only those."""
+    prefixes = manifest.get("s3_prefixes", BACKUP_DEFAULT_PREFIXES)
+    if not isinstance(prefixes, (list, tuple)) or any(p not in BACKUP_PREFIXES for p in prefixes):
+        raise ValueError("Backup storage prefix list is invalid")
+    return tuple(prefixes)
 
 
 def validate_backup_archive(
@@ -77,7 +100,10 @@ def validate_backup_archive(
                     raise ValueError(f"Backup entry {name!r} has a suspicious compression ratio")
                 total_declared += info.file_size
                 if total_declared > max_total_bytes:
-                    raise ValueError("Backup expands beyond the configured storage capacity")
+                    raise ValueError(
+                        "Backup expands beyond the configured storage capacity: "
+                        "raise MAX_STORAGE_GB for this command (0 removes the limit)"
+                    )
                 by_name[name] = info
 
             manifest_info = by_name.get("manifest.json")
@@ -95,32 +121,20 @@ def validate_backup_archive(
                     f"Incompatible backup version {version!r} (supported: '1.0', '2.0')"
                 )
 
+            tables = archived_tables(manifest)
+            prefixes = archived_prefixes(manifest)
             db_data: dict[str, list[dict[str, Any]]] = {}
             total_rows = 0
             total_database_bytes = 0
-            for table in TABLE_INSERT_ORDER:
+            for table in tables:
                 name = f"db/{table}.json"
                 table_info = by_name.get(name)
-                if table_info is not None:
-                    total_database_bytes += table_info.file_size
-                    if total_database_bytes > BACKUP_DATABASE_MAX_BYTES:
-                        raise ValueError("Backup database snapshot exceeds its size limit")
-                if table_info is not None:
-                    rows = json.loads(
-                        _read_zip_entry_bounded(zf, table_info, BACKUP_TABLE_MAX_BYTES)
-                    )
-                elif table == "installation_state":
-                    # Legacy backups predate the irreversible bootstrap marker.
-                    # Fail closed on restore: never turn an operator-controlled
-                    # restore into a remotely claimable fresh installation.
-                    rows = [
-                        {
-                            "id": 1,
-                            "bootstrapped_at": datetime.now(UTC).isoformat(),
-                        }
-                    ]
-                else:
-                    rows = []
+                if table_info is None:
+                    continue
+                total_database_bytes += table_info.file_size
+                if total_database_bytes > BACKUP_DATABASE_MAX_BYTES:
+                    raise ValueError("Backup database snapshot exceeds its size limit")
+                rows = json.loads(_read_zip_entry_bounded(zf, table_info, BACKUP_TABLE_MAX_BYTES))
                 if not isinstance(rows, list) or any(not isinstance(row, dict) for row in rows):
                     raise ValueError(f"Backup table {table!r} must contain a JSON row array")
                 if len(rows) > BACKUP_MAX_TABLE_ROWS:
@@ -160,7 +174,7 @@ def validate_backup_archive(
                 if not name.startswith("s3/"):
                     continue
                 key = name[3:]
-                if not key or not key.startswith(BACKUP_PREFIXES):
+                if not key.startswith(prefixes):
                     raise ValueError(f"Backup contains an object outside managed prefixes: {key!r}")
                 digest = hashlib.sha256()
                 actual_size = 0
@@ -203,7 +217,7 @@ def validate_backup_archive(
             allowed_names = {
                 "manifest.json",
                 "s3_metadata.json",
-                *(f"db/{table}.json" for table in TABLE_INSERT_ORDER),
+                *(f"db/{table}.json" for table in tables),
                 *s3_entries,
             }
             unexpected = set(by_name) - allowed_names

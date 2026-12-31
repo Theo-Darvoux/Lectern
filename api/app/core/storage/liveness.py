@@ -6,7 +6,7 @@ import hashlib
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
-from sqlalchemy import ColumnElement, CompoundSelect, or_, select, text, union_all
+from sqlalchemy import ColumnElement, or_, select, text, true, union, union_all
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import settings
@@ -57,6 +57,47 @@ def upload_holds_objects(now: datetime) -> ColumnElement[bool]:
     return or_(Upload.cas_ref_count > 0, Upload.updated_at >= now - _ORPHAN_GRACE)
 
 
+def _owners(prefix: str, now: datetime) -> list[tuple[Any, ColumnElement[bool]]]:
+    """List the columns that own keys under ``prefix``, each with the rows that count."""
+    if prefix == "cas/":
+        # Expired claims and expired soft-deleted versions still own their object: a
+        # transaction may be consuming or restoring them. Cleanup deletes those rows,
+        # under their row locks, and only then is the object an orphan.
+        return [
+            (Upload.final_key, upload_holds_objects(now)),
+            (CasStagingClaim.file_key, true()),
+            (PRFileClaim.file_key, true()),
+            (MaterialVersion.file_key, true()),
+        ]
+    if prefix == "thumbnails/":
+        revert_cutoff = now - timedelta(days=settings.pr_revert_grace_days)
+        revertible = or_(
+            MaterialVersion.deleted_at.is_(None), MaterialVersion.deleted_at >= revert_cutoff
+        )
+        return [
+            (MaterialVersion.thumbnail_key, revertible),
+            (Upload.thumbnail_key, upload_holds_objects(now)),
+        ]
+    raise ValueError(f"No ownership rule for storage prefix {prefix!r}")
+
+
+async def live_storage_keys(db: AsyncSession, prefix: str) -> set[str]:
+    """Return every key under ``prefix`` that a database row owns.
+
+    A key absent from the result is only a deletion candidate: check it again with
+    ``storage_key_is_live`` under its lifecycle lock.
+    """
+    # One statement, so one snapshot: ownership moves between these tables within one
+    # transaction, and separate reads could miss both the old owner and the new one.
+    owners = union(
+        *(
+            select(column).where(column.like(f"{prefix}%"), counts)
+            for column, counts in _owners(prefix, datetime.now(UTC))
+        )
+    )
+    return set(await db.scalars(owners.execution_options(include_deleted=True)))
+
+
 async def storage_key_is_live(
     db: AsyncSession,
     file_key: str,
@@ -68,45 +109,15 @@ async def storage_key_is_live(
     This is intentionally conservative. False positives leak storage temporarily;
     false negatives can destroy live data.
     """
-    now = now or datetime.now(UTC)
-    revert_cutoff = now - timedelta(days=settings.pr_revert_grace_days)
-
-    if file_key.startswith("cas/"):
-        # Ownership moves between these tables within one transaction, so a single
-        # statement (one snapshot) always sees either the old owner or the new one.
-        # Expired claims and expired soft-deleted versions still own their object: a
-        # transaction may be consuming or restoring them. Cleanup deletes those rows,
-        # under their row locks, and only then is the object an orphan.
-        owners: CompoundSelect[Any] = union_all(
-            select(Upload.final_key).where(Upload.final_key == file_key, upload_holds_objects(now)),
-            select(CasStagingClaim.file_key).where(CasStagingClaim.file_key == file_key),
-            select(PRFileClaim.file_key).where(PRFileClaim.file_key == file_key),
-            select(MaterialVersion.file_key).where(MaterialVersion.file_key == file_key),
+    if not _is_lifecycle_key(file_key):
+        return False
+    prefix = file_key.split("/", 1)[0] + "/"
+    # One statement, for the same reason as in ``live_storage_keys``.
+    owners = union_all(
+        *(
+            select(column).where(column == file_key, counts)
+            for column, counts in _owners(prefix, now or datetime.now(UTC))
         )
-        owner = await db.scalar(owners.limit(1).execution_options(include_deleted=True))
-        return owner is not None
-
-    if file_key.startswith("thumbnails/"):
-        material_live = await db.scalar(
-            select(MaterialVersion.id)
-            .where(
-                MaterialVersion.thumbnail_key == file_key,
-                or_(
-                    MaterialVersion.deleted_at.is_(None),
-                    MaterialVersion.deleted_at >= revert_cutoff,
-                ),
-            )
-            .execution_options(include_deleted=True)
-            .limit(1)
-        )
-        if material_live is not None:
-            return True
-
-        upload_live = await db.scalar(
-            select(Upload.id)
-            .where(Upload.thumbnail_key == file_key, upload_holds_objects(now))
-            .limit(1)
-        )
-        return upload_live is not None
-
-    return False
+    )
+    owner = await db.scalar(owners.limit(1).execution_options(include_deleted=True))
+    return owner is not None

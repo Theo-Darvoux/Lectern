@@ -36,7 +36,7 @@ async def test_admin_get_auth_config_does_not_return_secrets(
     db_session: AsyncSession,
 ):
     """GET /api/admin/auth-config must redact secrets and return _set booleans."""
-    admin = User(email="admin@example.com", role=UserRole.VIEUX)
+    admin = User(email="admin@example.com", role=UserRole.VIEUX, onboarded=True)
     db_session.add(admin)
     await db_session.flush()
 
@@ -63,7 +63,7 @@ async def test_prune_rejects_non_pruneable_prefix(
     client: AsyncClient,
     db_session: AsyncSession,
 ):
-    admin = User(email="admin@example.com", role=UserRole.VIEUX)
+    admin = User(email="admin@example.com", role=UserRole.VIEUX, onboarded=True)
     db_session.add(admin)
     await db_session.commit()
 
@@ -96,7 +96,7 @@ async def test_prune_accepts_valid_prefixes(
     client: AsyncClient,
     db_session: AsyncSession,
 ):
-    admin = User(email="admin@example.com", role=UserRole.VIEUX)
+    admin = User(email="admin@example.com", role=UserRole.VIEUX, onboarded=True)
     db_session.add(admin)
     await db_session.flush()
 
@@ -295,7 +295,7 @@ async def test_admin_cannot_set_pending_role(
     client: AsyncClient,
     db_session: AsyncSession,
 ):
-    admin = User(email="admin@example.com", role=UserRole.VIEUX)
+    admin = User(email="admin@example.com", role=UserRole.VIEUX, onboarded=True)
     target = User(email="student@example.com", role=UserRole.STUDENT)
     db_session.add_all([admin, target])
     await db_session.flush()
@@ -321,7 +321,7 @@ async def test_admin_test_email_rejects_invalid_email(
     client: AsyncClient,
     db_session: AsyncSession,
 ):
-    admin = User(email="admin@example.com", role=UserRole.VIEUX)
+    admin = User(email="admin@example.com", role=UserRole.VIEUX, onboarded=True)
     db_session.add(admin)
     await db_session.commit()
 
@@ -452,7 +452,7 @@ async def test_prune_rechecks_and_skips_cas_key_that_is_now_live(
 ):
     from app.models.upload import Upload
 
-    admin = User(email="admin-live-prune@example.com", role=UserRole.VIEUX)
+    admin = User(email="admin-live-prune@example.com", role=UserRole.VIEUX, onboarded=True)
     db_session.add(admin)
     await db_session.flush()
     db_session.add(

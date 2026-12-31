@@ -38,7 +38,6 @@ from app.services.backup import (
 from app.services.backup.table_io import (
     TABLE_INSERT_ORDER,
     _deserialize_row,
-    _deserialize_value,
     _serialize_row,
     _topological_sort,
 )
@@ -204,31 +203,25 @@ def test_serialize_none() -> None:
     assert _serialize_row({"x": None})["x"] is None
 
 
-def test_deserialize_uuid_string() -> None:
-    uid = uuid.uuid4()
-    result = _deserialize_value(str(uid))
-    # UUIDs are kept as strings for cross-DB compatibility (SQLite can't bind uuid.UUID)
-    assert isinstance(result, str)
-    assert result == str(uid)
+def test_serialize_keeps_an_md5_as_is() -> None:
+    digest = "0123456789abcdef0123456789abcdef"
+    assert _serialize_row({"body": digest}) == {"body": digest}
 
 
-def test_deserialize_iso_datetime() -> None:
-    dt = datetime(2026, 4, 25, 10, 30, tzinfo=UTC)
-    result = _deserialize_value(dt.isoformat())
-    assert isinstance(result, datetime)
+def test_deserialize_converts_timestamp_columns_only() -> None:
+    now = datetime.now(UTC)
+    row = {"created_at": now.isoformat(), "body": "2026-12-31T23:59", "deleted_at": None}
+    columns = {"created_at": True, "body": False, "deleted_at": True}
+    assert _deserialize_row("comments", row, columns) == {
+        "created_at": now,
+        "body": "2026-12-31T23:59",
+        "deleted_at": None,
+    }
 
 
-def test_deserialize_plain_string() -> None:
-    assert _deserialize_value("hello world") == "hello world"
-
-
-def test_deserialize_none() -> None:
-    assert _deserialize_row({"x": None})["x"] is None
-
-
-def test_deserialize_non_string_passthrough() -> None:
-    assert _deserialize_value(42) == 42
-    assert _deserialize_value({"a": 1}) == {"a": 1}
+def test_deserialize_names_a_column_missing_from_the_database() -> None:
+    with pytest.raises(ValueError, match="webhook_url.*--schema-revision"):
+        _deserialize_row("uploads", {"id": "1", "webhook_url": None}, {"id": False})
 
 
 # ── Unit tests: topological sort ──────────────────────────────────────────────
@@ -429,9 +422,9 @@ async def test_create_backup_zip_includes_db_rows(db_session: AsyncSession, tmp_
         tags_data = json.loads(zf.read("db/tags.json"))
 
     user_ids = [r["id"] for r in users_data]
-    assert str(user.id) in user_ids
+    assert user.id.hex in user_ids
     tag_ids = [r["id"] for r in tags_data]
-    assert str(tag.id) in tag_ids
+    assert tag.id.hex in tag_ids
     assert manifest["db_row_counts"]["users"] >= 1
     assert manifest["db_row_counts"]["tags"] >= 1
 
@@ -1278,10 +1271,10 @@ async def test_roundtrip_backup_and_restore(db_session: AsyncSession, tmp_path: 
     material = await _make_material(db_session, user, directory)
     await db_session.flush()
 
-    original_user_id = str(user.id)
-    original_tag_id = str(tag.id)
-    original_dir_id = str(directory.id)
-    original_mat_id = str(material.id)
+    original_user_id = user.id.hex
+    original_tag_id = tag.id.hex
+    original_dir_id = directory.id.hex
+    original_mat_id = material.id.hex
 
     dest = tmp_path / "roundtrip.zip"
 

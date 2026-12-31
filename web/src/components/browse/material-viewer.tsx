@@ -36,7 +36,8 @@ import { useUIStore, useAuthStore } from "@/lib/stores";
 import { refreshBrowse } from "@/lib/browse-prefetch";
 import { isGuest, isStaff } from "@/lib/guest";
 import { apiFetch } from "@/lib/api-client";
-import { hasFileKey, useStagingStore } from "@/lib/staging-store";
+import { useDraftOperations } from "@/hooks/use-draft-operations";
+import { hasFileKey } from "@/lib/staging-store";
 import { applyStagedEdits } from "@/hooks/use-augmented-listing";
 import { useStagedQcm } from "@/hooks/use-staged-qcm";
 import { recalculateMaterialThumbnail } from "@/lib/material-preview-source";
@@ -139,7 +140,7 @@ export function MaterialViewer({
 
   // Overlay any staged (draft) edits for this material so the viewer reflects
   // the drafted version rather than the live one.
-  const stagingOps = useStagingStore((s) => s.operations);
+  const stagingOps = useDraftOperations();
   const stagedEdit = useMemo(() => {
     const op = stagingOps
       .map((entry) => entry.operation)
@@ -557,11 +558,7 @@ export function MaterialViewer({
               />
             )}
             {viewerType === "video" && (
-              <VideoPlayer
-                fileKey={fileKey}
-                materialId={materialId}
-                material={material}
-              />
+              <VideoPlayer fileKey={fileKey} materialId={materialId} />
             )}
             {viewerType === "audio" && (
               <AudioPlayer fileKey={fileKey} materialId={materialId} />

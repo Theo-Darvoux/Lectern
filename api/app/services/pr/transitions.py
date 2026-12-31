@@ -99,6 +99,24 @@ async def cancel_pr_service(db: AsyncSession, pr_id: uuid.UUID, current_user: Us
     if pr.author_id != current_user.id:
         raise ForbiddenError("Only the author can cancel this contribution")
 
+    await _cancel_locked_pr(db, pr)
+    return pr
+
+
+async def cancel_open_prs_of_author(db: AsyncSession, author_id: uuid.UUID) -> None:
+    """Cancel what an account still has open: its files go away with the account."""
+    open_prs = await db.scalars(
+        select(PullRequest)
+        .where(PullRequest.author_id == author_id, PullRequest.status == PRStatus.OPEN)
+        .order_by(PullRequest.id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+    for pr in open_prs.all():
+        await _cancel_locked_pr(db, pr)
+
+
+async def _cancel_locked_pr(db: AsyncSession, pr: PullRequest) -> None:
     pr.status = PRStatus.CANCELLED
     await _cleanup_pr_resources(db, pr, delete_staging=True)
 
@@ -108,8 +126,6 @@ async def cancel_pr_service(db: AsyncSession, pr_id: uuid.UUID, current_user: Us
         broadcasts.append((topic, event))
     if pr.author_id is not None:
         broadcasts.append((f"pr_updates:{pr.author_id}", event))
-
-    return pr
 
 
 async def revert_pr_service(db: AsyncSession, pr_id: uuid.UUID, admin: User) -> PullRequest:

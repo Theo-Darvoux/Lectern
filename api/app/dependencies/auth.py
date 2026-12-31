@@ -22,6 +22,15 @@ security = HTTPBearer(auto_error=False)
 # HTTP methods that never mutate state.
 _SAFE_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
 
+# What an account may still do before it has given its consent: give it, sign out, or leave.
+_ALLOWED_BEFORE_ONBOARDING = frozenset(
+    {
+        ("POST", "/api/users/me/onboard"),
+        ("POST", "/api/auth/logout"),
+        ("DELETE", "/api/users/me"),
+    }
+)
+
 
 async def _validate_token_payload(
     payload: dict,  # type: ignore[type-arg]
@@ -84,6 +93,14 @@ async def get_current_user(
     ):
         raise ForbiddenError("Guests have read-only access", code="GUEST_READ_ONLY")
 
+    # Same idea for consent: nothing is stored for an account that has not given it.
+    if (
+        not user.onboarded
+        and request.method not in _SAFE_METHODS
+        and (request.method, request.url.path.rstrip("/")) not in _ALLOWED_BEFORE_ONBOARDING
+    ):
+        raise ForbiddenError("Onboarding required", code="ONBOARDING_REQUIRED")
+
     return user
 
 
@@ -99,15 +116,6 @@ def require_role(*roles: UserRole, message: str = "Insufficient permissions"):  
     return check_role
 
 
-def require_onboarded():  # type: ignore[no-untyped-def]
-    async def check_onboarded(user: CurrentUser) -> User:
-        if not user.onboarded:
-            raise ForbiddenError("Onboarding required")
-        return user
-
-    return check_onboarded
-
-
 def require_moderator():  # type: ignore[no-untyped-def]
     return require_role(*MODERATOR_ROLES)
 
@@ -121,9 +129,6 @@ def require_not_guest(message: str = "Guests cannot access this resource"):  # t
         return user
 
     return check_not_guest
-
-
-OnboardedUser = Annotated[User, Depends(require_onboarded())]
 
 
 async def get_read_user(

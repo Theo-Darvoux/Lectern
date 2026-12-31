@@ -47,3 +47,11 @@ async def get_or_create_tags(db: AsyncSession, tag_names: list[str]) -> list[uui
 
     all_tag_ids = [t.id for t in existing_tags] + [t.id for t in new_tags]
     return all_tag_ids
+
+
+async def resolve_tags(db: AsyncSession, tag_names: list[str]) -> list[Tag]:
+    """Return the tags with these names, created when missing."""
+    tag_ids = await get_or_create_tags(db, tag_names)
+    if not tag_ids:
+        return []
+    return list(await db.scalars(select(Tag).where(Tag.id.in_(tag_ids))))

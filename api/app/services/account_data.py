@@ -3,22 +3,24 @@
 import typing
 import uuid
 
-from sqlalchemy import delete, select
+from sqlalchemy import delete, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.database.post_commit import PostCommitKey
+from app.core.database.post_commit import PostCommitKey, add_post_commit_job
 from app.models.annotation import Annotation
 from app.models.collection import Collection, CollectionItem
 from app.models.comment import Comment
-from app.models.directory import DirectoryFavourite
+from app.models.directory import Directory, DirectoryFavourite, DirectoryLike
 from app.models.flag import Flag
-from app.models.material import MaterialFavourite
+from app.models.material import Material, MaterialFavourite, MaterialLike
 from app.models.notification import Notification
 from app.models.pull_request import PRComment, PullRequest
 from app.models.upload import Upload
 from app.models.user import User
 from app.models.view_history import ViewHistory
 from app.services.auth import ensure_admin_removal_safe
+from app.services.pr import cancel_open_prs_of_author
+from app.services.search_documents import reindex_materials_of_author
 
 
 async def export_user_data(db: AsyncSession, user: User) -> dict[str, typing.Any]:
@@ -155,11 +157,40 @@ async def export_user_data(db: AsyncSession, user: User) -> dict[str, typing.Any
     }
 
 
+async def _withdraw_likes(db: AsyncSession, user_id: uuid.UUID) -> None:
+    """Lower the like counters: deleting the account removes the likes, not their count."""
+    liked_materials = select(MaterialLike.material_id).where(MaterialLike.user_id == user_id)
+    liked_directories = select(DirectoryLike.directory_id).where(DirectoryLike.user_id == user_id)
+    material_ids = (await db.scalars(liked_materials)).all()
+    directory_ids = (await db.scalars(liked_directories)).all()
+
+    await db.execute(
+        update(Material)
+        .where(Material.id.in_(liked_materials), Material.like_count > 0)
+        .values(like_count=Material.like_count - 1)
+        .execution_options(synchronize_session=False)
+    )
+    await db.execute(
+        update(Directory)
+        .where(Directory.id.in_(liked_directories), Directory.like_count > 0)
+        .values(like_count=Directory.like_count - 1)
+        .execution_options(synchronize_session=False)
+    )
+    if material_ids:
+        add_post_commit_job(db, ("index_materials_batch", [str(i) for i in material_ids]))
+    if directory_ids:
+        add_post_commit_job(db, ("index_directories_batch", [str(i) for i in directory_ids]))
+
+
 async def hard_delete_user(db: AsyncSession, user: User) -> None:
     # Always enter the authority boundary before deleting. The caller may hold a
     # stale ORM object whose role changed after it was loaded; the service re-reads
     # authoritative role/deletion state under the shared lock and a row lock.
     await ensure_admin_removal_safe(db, user.id)
+
+    await cancel_open_prs_of_author(db, user.id)
+    await reindex_materials_of_author(db, user.id)
+    await _withdraw_likes(db, user.id)
 
     # Durably release storage/quota resources only after the user deletion commits.
     # Shared CAS objects are left to the orphan cleanup. OAuth avatar URLs are external

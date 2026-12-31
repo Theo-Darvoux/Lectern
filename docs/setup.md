@@ -36,7 +36,7 @@ Two mechanisms handle environment differences:
 ## Option A : Full stack development environment with docker compose
 
 ```bash
-# 1. Copy and fill the env file (single file at project root)
+# 1. Copy the env file (single file at project root). It works as is for development.
 cp .env.example .env
 
 # 2. Start all services — COMPOSE_PROFILES=postgres,seaweedfs-dev,eurooffice is the default
@@ -59,20 +59,22 @@ Services available after `docker compose up`:
 | Service | Exposed port | Purpose |
 |---|---|---|
 | nginx | 80 | Reverse proxy — main entry point |
-| api | 8000 | FastAPI backend (direct access, bypasses nginx) |
+| api | 8000 (this machine only) | FastAPI backend (direct access, bypasses nginx) |
 | web | 3000 | Next.js dev server |
-| postgres | 5432 | PostgreSQL 16 |
-| redis | 6379 | Cache, rate limiting, ARQ queues |
-| meilisearch | 7700 | Full-text search |
+| postgres | 5432 (this machine only) | PostgreSQL 16 |
+| redis | — | Cache, rate limiting, ARQ queues |
+| meilisearch | — | Full-text search |
 | seaweedfs | 8333 / 8888 / 9333 | Local S3 storage / filer UI / master UI |
 | eurooffice | — | EuroOffice document server (internal only, `eurooffice` profile) |
-| worker | — | ARQ worker (non-upload tasks + fallback) |
+| worker | — | ARQ worker (indexing, cleanup, scheduled jobs, thumbnails) |
 | worker-fast | — | ARQ worker for small uploads (text, images) |
 | worker-slow | — | ARQ worker for large uploads (video, PDF, Office) |
 
 Database migrations run automatically when the `api` container starts (see the [migrations note](#database-migrations) below), so there's nothing to apply by hand.
 
 To create your first account, open the app in a browser — you are redirected to a **first-run setup screen** that prompts you to create the initial administrator account (email, password, and an optional display name). This only appears while no admin exists.
+
+Without an SMTP server, no sign-in code reaches you. Set `DEV_LOGIN_CODE_ENABLED=true` in `.env` to sign in to any account with the code `AAAAAAAA`. It works in development only.
 
 ---
 
@@ -90,8 +92,12 @@ docker compose -f compose.yaml -f compose.prod.yaml pull
 docker compose -f compose.yaml -f compose.prod.yaml up -d
 ```
 
-To deploy (or roll back to) a specific build, set `IMAGE_TAG`, for example
-`IMAGE_TAG=sha-<commit>` or `IMAGE_TAG=alpha-3`, in `.env` or the shell.
+`latest` moves only once the four images are built. The overlay needs Docker Compose
+2.24.4 or newer.
+
+To deploy a specific build, set `IMAGE_TAG`, for example `IMAGE_TAG=sha-<commit>` or
+`IMAGE_TAG=alpha-3`, in `.env` or the shell. To go back to an older build, follow
+[Roll back](#roll-back): changing `IMAGE_TAG` alone fails once a migration has run.
 Optional `postgres`, `seaweedfs-prod`, `selfhost-worker` and `eurooffice` services
 are enabled through `COMPOSE_PROFILES` (or `--profile` flags on both commands).
 Include `eurooffice` in production, or Office files cannot be previewed.
@@ -103,7 +109,9 @@ What production mode changes relative to the dev defaults:
 - The production overlay forces `ENVIRONMENT=production`, activating secret validation and hiding OpenAPI docs
 - Resource limits are set per service (defined in `compose.prod.yaml`)
 - `worker-fast` and `worker-slow` scale horizontally via `WORKER_FAST_REPLICAS` / `WORKER_SLOW_REPLICAS`
-- Nginx exposes port `9080` (defined in `compose.prod.yaml`; put a reverse proxy or load balancer in front)
+- Nginx exposes port `9080` only, not port 80 (defined in `compose.prod.yaml`; put a reverse proxy or load balancer in front)
+- Behind a reverse proxy, set `TRUSTED_PROXY_HOSTS` to `127.0.0.1,::1`, the subnet of the Compose `frontend` network, and the address of your proxy if it runs on another machine. The default trusts every private address, which lets a visitor on your internal network choose the IP that rate limits see. Do not forget a proxy: all visitors would then share its limits
+- The `postgres` service publishes no port; use `docker compose exec postgres psql` to reach it
 - No local storage container; `STORAGE_BACKEND` points at Cloudflare R2 or a self-hosted S3 backend
 
 After first deploy, the `api` container applies database migrations automatically on startup (see [Database migrations](#database-migrations) below). Before exposing a fresh production instance, generate a one-time operator bootstrap capability and place it in the runtime environment:
@@ -122,10 +130,43 @@ If administrative authority ever needs offline recovery, stop every API/worker i
 Migrations run automatically when the `api` container starts. To run them out-of-band instead (for example, to apply them during a controlled maintenance window), set `RUN_MIGRATIONS=false` on the `api` service and apply them yourself:
 
 ```bash
-docker compose exec api uv run alembic upgrade head
+docker compose -f compose.yaml -f compose.prod.yaml run --rm -e RUN_MIGRATIONS=false api \
+  alembic upgrade head
 ```
 
+The workers wait until the database has the schema of their image, then start. After
+10 minutes without it they exit, and Docker starts them again.
+
 If a migration fails on startup, the API prints a large banner to its logs and **refuses to start** rather than running against a broken schema — fix the migration and redeploy. With the default `restart: unless-stopped` policy the container will keep retrying (re-printing the banner) until the migration succeeds.
+
+### Roll back
+
+An older image does not know the migrations added after it, and its API refuses to start
+(`Can't locate revision`). Move the schema back first, with the **current** image, which
+contains the downgrade steps:
+
+```bash
+dc="docker compose -f compose.yaml -f compose.prod.yaml"
+
+# 1. Back up the database.
+$dc exec -T postgres sh -c 'pg_dump -Fc -U "$POSTGRES_USER" "$POSTGRES_DB"' > before-rollback.dump
+
+# 2. Ask the older image for its schema revision.
+IMAGE_TAG=<older tag> $dc run --rm --no-deps -e RUN_MIGRATIONS=false api alembic heads
+
+# 3. Move the schema back to it, with the current image.
+$dc stop api worker worker-fast worker-slow
+$dc run --rm -e RUN_MIGRATIONS=false api alembic downgrade <revision>
+
+# 4. Set IMAGE_TAG=<older tag> in .env, then start it.
+$dc pull
+$dc up -d
+```
+
+If step 2 prints the revision the database already has (`$dc exec api alembic current`),
+skip step 3. With an external database, run `pg_dump` against it in step 1. A downgrade
+recreates dropped columns empty, and data written only to newer columns is lost: the dump
+is the only way to get it back.
 
 ### Search index upgrades
 
@@ -134,12 +175,73 @@ new API is healthy. Run the reindex command before exposing the upgraded site;
 it waits for both MeiliSearch tasks and exits non-zero if either task fails:
 
 ```bash
-docker compose exec api uv run python -m app.cli reindex
+docker compose exec api python -m app.cli reindex
 ```
 
 This is required for the enhanced folder status filtering and external-link
 navigation introduced by the search UX upgrade. New and edited content is kept
 up to date automatically by the indexing workers afterward.
+
+---
+
+### Data retention
+
+The worker deletes old data every night:
+
+| Data | Kept for |
+|---|---|
+| Download records (IP address and browser), notifications | 6 months (180 days) |
+| History of finished uploads (the files themselves are not affected) | 6 months (180 days) |
+| Accounts marked as deleted | 30 days |
+
+The first two durations are set in `api/app/workers/retention.py`. Keep them in line with
+the privacy page.
+
+### Backup and restore
+
+A backup is one ZIP file with every database table and every stored file, except files
+still waiting for their scan. In production it is made and restored from the command
+line, with the API and the workers stopped, so that the database and the files match.
+
+Create a backup:
+
+```bash
+dc="docker compose -f compose.yaml -f compose.prod.yaml"
+$dc stop api worker worker-fast worker-slow
+$dc run --rm -e RUN_MIGRATIONS=false api python -m app.cli create-backup-offline \
+  --confirm-offline "/var/lib/lectern/backups/backup_$(date -u +%Y%m%d_%H%M%S).zip"
+$dc up -d
+```
+
+The file stays in the `lectern_backups` volume and appears in **Staff → Backup**, where
+an administrator can download it. Keep a copy on another machine. The archive is checked
+with the rules of a restore before the command succeeds. The API container needs free
+disk space for about twice the size of the stored files.
+
+If the command reports that the backup expands beyond the storage capacity, add
+`-e MAX_STORAGE_GB=0` to it, and to the restore.
+
+Restore a backup. This replaces the whole database and all stored files:
+
+```bash
+$dc stop api worker worker-fast worker-slow
+$dc run --rm api python -m app.cli restore-backup-offline --confirm-offline \
+  /var/lib/lectern/backups/<file>.zip
+$dc up -d
+```
+
+- The application must be the version that made the backup, or a newer one: an older
+  database schema is migrated during the restore.
+- Backups made before the schema revision was recorded in them may ask for
+  `--schema-revision <revision>`: the last Alembic migration applied when the backup
+  was made (`drop_text_thumbnails` for the last version before this change).
+- The search index is rebuilt at the end. If only that step fails, the data is restored:
+  start MeiliSearch and run `python -m app.cli reindex`.
+- If the restore fails, the database and the files go back to their previous state. If
+  the process is killed, the database is unchanged and the previous files are still in
+  the bucket, under `restore-rollback/<id>/`. Copy them back with any S3 client, for
+  example `aws s3 cp --recursive s3://<bucket>/restore-rollback/<id>/ s3://<bucket>/`,
+  then delete that prefix.
 
 ---
 
@@ -150,27 +252,48 @@ Useful when you want fast iteration on a single component without rebuilding con
 ### API
 
 ```bash
+# From the root. Redis and MeiliSearch publish no port by default: open them
+# to this machine only. Docker Compose reads this file automatically.
+cat > compose.override.yaml <<'EOF'
+services:
+  redis:
+    ports: [ "127.0.0.1:6379:6379" ]
+  meilisearch:
+    ports: [ "127.0.0.1:7700:7700" ]
+EOF
+docker compose --profile postgres --profile seaweedfs-dev up -d \
+  postgres redis meilisearch seaweedfs seaweedfs-setup
+
+# In another terminal, so that Compose does not see these addresses. They replace
+# the container names of .env. Use the password of your own .env.
 cd api
+export DATABASE_URL=postgresql+asyncpg://lectern:lectern_dev_password@localhost:5432/lectern
+export REDIS_URL=redis://localhost:6379/0 MEILI_URL=http://localhost:7700
+export S3_ENDPOINT=localhost:8333 S3_PUBLIC_ENDPOINT=localhost:8333
+export BACKUP_DIR=/tmp/lectern-backups
+
 uv sync                           # install dependencies
-
-# Start backing services from the root (seaweedfs-dev profile for local storage)
-docker compose --profile seaweedfs-dev up postgres redis meilisearch seaweedfs seaweedfs-setup -d
-
-uv run alembic upgrade head       # apply migrations
-uv run uvicorn app.main:app --reload --port 8000
+uv run --env-file ../.env alembic upgrade head       # apply migrations
+uv run --env-file ../.env uvicorn app.main:app --reload --port 8000
 ```
 
-Then open the frontend and complete the first-run setup screen to create your admin account. (You can still create one from the CLI with `uv run python -m app.cli seed --email admin@example.com` if you prefer.)
+No worker runs in this setup: uploads stay in processing and new content does not
+reach the search. Use Option A to work on them.
+
+Then open the frontend and complete the first-run setup screen to create your admin account. (You can still create one from the CLI with `uv run --env-file ../.env python -m app.cli seed --email admin@example.com` if you prefer.)
 
 ### Frontend
 
 ```bash
 cd web
 pnpm install
+export NEXT_PUBLIC_API_URL=http://localhost:8000/api API_INTERNAL_URL=http://localhost:8000
 pnpm dev                          # starts on port 3000
 ```
 
-All configuration for the frontend comes from the root `.env` file (via `NEXT_PUBLIC_*` variables). In development, API routing is handled by the dev Nginx config in `infra/nginx/nginx.dev.conf.template`.
+The frontend does not read the root `.env`. Without Nginx in front, it must know the
+address of the API, and `FRONTEND_URL` must stay `http://localhost:3000` (the default)
+for the API to accept its requests.
 
 ---
 
@@ -185,7 +308,8 @@ cp .env.example .env
 
 The bare minimum to boot in production: `SECRET_KEY`, `POSTGRES_PASSWORD` +
 `DATABASE_URL`, `MEILI_MASTER_KEY`, the `S3_*` storage credentials, two distinct
-EuroOffice secrets, and your `FRONTEND_URL`. The app refuses to start
+EuroOffice secrets, and your `FRONTEND_URL`. A fresh install also needs
+`BOOTSTRAP_TOKEN`, and a delivery worker needs `WORKER_ZIP_HMAC_SECRET`. The app refuses to start
 in production while critical secrets are still placeholders.
 
 - **[Configuration guide](configuration.md)** — task-oriented: turn on Google

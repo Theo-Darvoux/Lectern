@@ -1,21 +1,12 @@
 "use client";
 
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
+import ePub, { type Location, type Rendition } from "epubjs";
+import { ChevronLeft, ChevronRight } from "lucide-react";
 import { useTranslations } from "next-intl";
+import { Button } from "@/components/ui/button";
 import { useMaterialFile } from "@/hooks/use-material-file";
 import { ViewerShell } from "./viewer-shell";
-
-interface EpubBook {
-    destroy: () => void;
-    renderTo: (el: HTMLElement, opts: Record<string, string>) => { display: () => Promise<void> };
-}
-
-declare global {
-    interface Window {
-        /** Global set by the epub.js script loaded below. */
-        ePub?: (data: ArrayBuffer) => EpubBook;
-    }
-}
 
 interface EpubViewerProps {
     fileKey: string;
@@ -24,8 +15,10 @@ interface EpubViewerProps {
 
 export function EpubViewer({ materialId, fileKey }: EpubViewerProps) {
     const t = useTranslations("Viewers.epub");
-    const viewerRef = useRef<HTMLDivElement>(null);
-    const [renderError, setRenderError] = useState<string | null>(null);
+    const [viewer, setViewer] = useState<HTMLDivElement | null>(null);
+    const renditionRef = useRef<Rendition | null>(null);
+    const [position, setPosition] = useState({ atStart: true, atEnd: true });
+    const [renderFailed, setRenderFailed] = useState(false);
 
     const { arrayBuffer, loading, error, reload } = useMaterialFile({
         materialId,
@@ -34,54 +27,81 @@ export function EpubViewer({ materialId, fileKey }: EpubViewerProps) {
     });
 
     useEffect(() => {
-        let isMounted = true;
-        let book: EpubBook | null = null;
-
-        const initEpub = async () => {
-            if (!arrayBuffer || !viewerRef.current) return;
-
-            try {
-                // Ensure epub.js is loaded
-                if (!window.ePub) {
-                    await new Promise<void>((resolve, reject) => {
-                        const script = document.createElement("script");
-                        script.src = "https://cdnjs.cloudflare.com/ajax/libs/epub.js/0.3.90/epub.min.js";
-                        script.async = true;
-                        script.onload = () => resolve();
-                        script.onerror = () => reject(new Error("epub.js failed to load"));
-                        document.head.appendChild(script);
-                    });
-                }
-
-                if (!isMounted || !window.ePub) return;
-
-                book = window.ePub(arrayBuffer);
-                const rendition = book.renderTo(viewerRef.current, {
-                    width: "100%",
-                    height: "100%",
-                    spread: "none"
-                });
-
-                await rendition.display();
-            } catch (err) {
-                console.error("EPUB render failed:", err);
-                if (isMounted) setRenderError(t("renderFailed"));
-            }
+        if (!arrayBuffer || !viewer) return;
+        let active = true;
+        const fail = (err: unknown) => {
+            if (!active) return;
+            console.error("EPUB render failed:", err);
+            setRenderFailed(true);
         };
 
-        initEpub();
+        const book = ePub();
+        // A damaged file is only reported by this event: display() then never settles.
+        book.on("openFailed", fail);
+        // Scripts of the book stay blocked: epub.js sandboxes its frames by default.
+        const rendition = book.renderTo(viewer, {
+            width: "100%",
+            height: "100%",
+            flow: "scrolled-doc",
+        });
+        renditionRef.current = rendition;
+        rendition.on("relocated", ({ start }: Location) => {
+            if (!active) return;
+            setPosition({
+                atStart: start.index === book.spine.first().index,
+                atEnd: start.index === book.spine.last().index,
+            });
+        });
+        book.open(arrayBuffer).catch(fail);
+        rendition.display().catch(fail);
 
         return () => {
-            isMounted = false;
-            if (book) book.destroy();
+            active = false;
+            renditionRef.current = null;
+            book.destroy();
         };
-    }, [arrayBuffer, t]);
+    }, [arrayBuffer, viewer]);
+
+    const retry = useCallback(() => {
+        setRenderFailed(false);
+        reload();
+    }, [reload]);
 
     return (
-        <ViewerShell loading={loading} error={error || renderError} onRetry={reload}>
-            <div className="relative flex flex-1 w-full flex-col h-[800px]">
-                <div ref={viewerRef} className="h-full w-full overflow-hidden" />
-            </div>
+        <ViewerShell
+            loading={loading}
+            error={error || (renderFailed ? t("renderFailed") : null)}
+            onRetry={retry}
+            downloadMaterialId={materialId}
+            toolbarCenter={
+                <>
+                    <Button
+                        variant="ghost"
+                        size="icon"
+                        className="h-8 w-8"
+                        title={t("previousChapter")}
+                        aria-label={t("previousChapter")}
+                        disabled={position.atStart}
+                        onClick={() => void renditionRef.current?.prev()}
+                    >
+                        <ChevronLeft className="h-4 w-4" />
+                    </Button>
+                    <Button
+                        variant="ghost"
+                        size="icon"
+                        className="h-8 w-8"
+                        title={t("nextChapter")}
+                        aria-label={t("nextChapter")}
+                        disabled={position.atEnd}
+                        onClick={() => void renditionRef.current?.next()}
+                    >
+                        <ChevronRight className="h-4 w-4" />
+                    </Button>
+                </>
+            }
+        >
+            {/* Books style their text for a light page. */}
+            <div ref={setViewer} className="mx-auto h-full w-full max-w-3xl bg-white" />
         </ViewerShell>
     );
 }

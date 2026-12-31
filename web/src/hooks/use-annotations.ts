@@ -1,6 +1,7 @@
 "use client";
 
 import { createContext, useCallback, useContext, useEffect, useRef, useState } from "react";
+import { useTranslations } from "next-intl";
 import { toast } from "sonner";
 import { apiFetch } from "@/lib/api-client";
 import { subscribeToSSE } from "@/lib/sse-client";
@@ -41,6 +42,7 @@ interface CursorPaginatedThreads {
 const PAGE_LIMIT = 50;
 
 export function useAnnotations(materialId: string | null) {
+    const t = useTranslations("Annotations");
     const [threads, setThreads] = useState<ThreadData[]>([]);
     const [loading, setLoading] = useState(false);
     const [error, setError] = useState(false);
@@ -48,9 +50,13 @@ export function useAnnotations(materialId: string | null) {
     const [hasMore, setHasMore] = useState(false);
 
     const nextCursorRef = useRef<string | null>(null);
-    const loadingRef = useRef(false);
+    // One token per running load: a newer load, or another document, takes its place.
+    const loadRef = useRef<symbol | null>(null);
+    const materialIdRef = useRef(materialId);
     // tracks root annotation IDs already in state — used for SSE dedup
     const seenRootIds = useRef<Set<string>>(new Set());
+    // a deletion arrives twice: from its own response and from SSE
+    const deletedRootIds = useRef<Set<string>>(new Set());
     // mirror of threads for synchronous reads in event handlers (avoids stale closures)
     const threadsRef = useRef<ThreadData[]>([]);
 
@@ -60,10 +66,11 @@ export function useAnnotations(materialId: string | null) {
 
     const fetchAnnotations = useCallback(
         async (reset = true) => {
-            if (!materialId || loadingRef.current) return;
+            if (!materialId || (!reset && loadRef.current)) return;
             if (reset) nextCursorRef.current = null;
 
-            loadingRef.current = true;
+            const load = Symbol();
+            loadRef.current = load;
             setLoading(true);
             setError(false);
             try {
@@ -75,6 +82,7 @@ export function useAnnotations(materialId: string | null) {
                 const data = await apiFetch<CursorPaginatedThreads>(
                     `/materials/${materialId}/annotations?${params}`
                 );
+                if (loadRef.current !== load) return;
 
                 if (reset) {
                     seenRootIds.current = new Set(data.items.map((t) => t.root.id));
@@ -86,11 +94,14 @@ export function useAnnotations(materialId: string | null) {
                 nextCursorRef.current = data.next_cursor;
                 setHasMore(data.next_cursor !== null);
             } catch (err) {
+                if (loadRef.current !== load) return;
                 setError(true);
                 toast.error(err instanceof Error ? err.message : "Failed to load annotations");
             } finally {
-                loadingRef.current = false;
-                setLoading(false);
+                if (loadRef.current === load) {
+                    loadRef.current = null;
+                    setLoading(false);
+                }
             }
         },
         [materialId]
@@ -102,10 +113,15 @@ export function useAnnotations(materialId: string | null) {
     }, [hasMore, fetchAnnotations]);
 
     useEffect(() => {
+        materialIdRef.current = materialId;
+        loadRef.current = null;
         setThreads([]);
+        setTotal(0);
+        setLoading(false);
         setHasMore(false);
         setError(false);
         seenRootIds.current = new Set();
+        deletedRootIds.current = new Set();
         threadsRef.current = [];
         nextCursorRef.current = null;
         if (materialId) fetchAnnotations(true);
@@ -114,6 +130,8 @@ export function useAnnotations(materialId: string | null) {
     // --- apply helpers (shared by SSE path and local mutation path) ---
 
     const applyCreated = useCallback((ann: AnnotationData) => {
+        // The reader may have opened another document while the request ran.
+        if (ann.material_id !== materialIdRef.current) return;
         if (ann.reply_to_id === null) {
             // root annotation — idempotent via seenRootIds ref
             if (seenRootIds.current.has(ann.id)) return;
@@ -148,6 +166,8 @@ export function useAnnotations(materialId: string | null) {
     const applyDeleted = useCallback((id: string, threadId: string) => {
         if (id === threadId) {
             // root deleted — drop entire thread
+            if (deletedRootIds.current.has(id)) return;
+            deletedRootIds.current.add(id);
             seenRootIds.current.delete(id);
             setThreads((prev) => prev.filter((t) => t.root.id !== id));
             setTotal((n) => Math.max(0, n - 1));
@@ -238,16 +258,21 @@ export function useAnnotations(materialId: string | null) {
 
     const deleteAnnotation = useCallback(
         async (annotationId: string) => {
-            // read threadsRef to find thread_id synchronously, before any state mutation
+            // read threadsRef before the request: SSE may drop the thread while it runs
             const thread = threadsRef.current.find(
                 (t) => t.root.id === annotationId || t.replies.some((r) => r.id === annotationId)
             );
-            if (thread) {
+            try {
+                await apiFetch<void>(`/annotations/${annotationId}`, { method: "DELETE" });
+            } catch {
+                toast.error(t("deleteFailed"));
+                return;
+            }
+            if (thread && materialIdRef.current === materialId) {
                 applyDeleted(annotationId, thread.root.id);
             }
-            await apiFetch<void>(`/annotations/${annotationId}`, { method: "DELETE" });
         },
-        [applyDeleted]
+        [materialId, applyDeleted, t]
     );
 
     return {

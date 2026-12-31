@@ -91,7 +91,7 @@ export function NotificationItemCard({
           "shrink-0 flex items-center transition-opacity",
           selectable || isSelected
             ? "opacity-100"
-            : "opacity-0 group-hover:opacity-100 focus-within:opacity-100",
+            : "opacity-0 group-hover:opacity-100 focus-within:opacity-100 no-hover:opacity-100",
         )}
         onClick={(e) => {
           e.stopPropagation();

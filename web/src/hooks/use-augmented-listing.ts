@@ -1,7 +1,7 @@
 import { useState, useMemo } from "react";
 import { compareNatural } from "@/lib/utils";
 import { compareMaterialStatus } from "@/components/content-status-badge";
-import { useStagingStore } from "@/lib/staging-store";
+import { useDraftOperations } from "@/hooks/use-draft-operations";
 import type {
   CreateMaterialOp,
   CreateDirectoryOp,
@@ -116,7 +116,7 @@ export function useAugmentedListing({
   materials,
   previewOperations,
 }: UseAugmentedListingProps) {
-  const operations = useStagingStore((s) => s.operations);
+  const operations = useDraftOperations();
   const submittedOperations = useSubmittedOperations();
 
   const [enteredGhostDirs, setGhostDirStack] = useState<GhostDirEntry[]>([]);

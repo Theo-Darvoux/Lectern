@@ -9,7 +9,7 @@ from httpx import AsyncClient
 from sqlalchemy import update
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.models.user import User, UserRole
+from app.models.user import GUEST_EMAIL, User, UserRole
 
 
 async def _make_user(db: AsyncSession, role: UserRole) -> User:
@@ -425,3 +425,66 @@ async def test_admin_dlq_retry_refused_when_quarantine_object_is_gone(
     assert r.status_code == 409
     await db_session.refresh(job)
     assert job.resolved_at is None
+
+
+# ── The guest role belongs to the shared guest account only ───────────────────
+
+
+async def _make_shared_guest(db: AsyncSession) -> User:
+    guest = await _make_user(db, UserRole.GUEST)
+    guest.email = GUEST_EMAIL
+    await db.flush()
+    return guest
+
+
+async def test_nobody_can_be_given_the_guest_role(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    admin = await _make_user(db_session, UserRole.BUREAU)
+    student = await _make_user(db_session, UserRole.STUDENT)
+    await db_session.commit()
+
+    single = await client.patch(
+        f"/api/admin/users/{student.id}/role?role=guest", headers=_auth(admin)
+    )
+    bulk = await client.post(
+        "/api/admin/users/bulk",
+        json={"user_ids": [str(student.id)], "action": "set_role", "role": "guest"},
+        headers=_auth(admin),
+    )
+
+    assert (single.status_code, bulk.status_code) == (400, 400)
+    await db_session.refresh(student)
+    assert student.role == UserRole.STUDENT
+
+
+async def test_the_shared_guest_account_cannot_be_changed_or_deleted(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    admin = await _make_user(db_session, UserRole.BUREAU)
+    guest = await _make_shared_guest(db_session)
+    await db_session.commit()
+
+    role = await client.patch(
+        f"/api/admin/users/{guest.id}/role?role=student", headers=_auth(admin)
+    )
+    delete = await client.delete(f"/api/admin/users/{guest.id}", headers=_auth(admin))
+    bulk = await client.post(
+        "/api/admin/users/bulk",
+        json={"user_ids": [str(guest.id)], "action": "delete"},
+        headers=_auth(admin),
+    )
+
+    assert (role.status_code, delete.status_code) == (400, 400)
+    assert bulk.json()["skipped_count"] == 1
+    await db_session.refresh(guest)
+    assert guest.role == UserRole.GUEST
+
+
+async def test_a_person_wrongly_given_the_guest_role_can_get_another(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    admin = await _make_user(db_session, UserRole.BUREAU)
+    person = await _make_user(db_session, UserRole.GUEST)
+    r = await client.patch(f"/api/admin/users/{person.id}/role?role=student", headers=_auth(admin))
+    assert r.status_code == 200

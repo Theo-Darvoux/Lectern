@@ -215,11 +215,16 @@ export const useNotificationStore = create<NotificationState>((set) => ({
 interface PRState {
     openPRCount: number;
     setOpenPRCount: (count: number) => void;
+    /** Query string of the last contribution list shown, for links back to it. */
+    listSearch: string;
+    setListSearch: (listSearch: string) => void;
 }
 
 export const usePRStore = create<PRState>((set) => ({
     openPRCount: 0,
     setOpenPRCount: (count) => set({ openPRCount: Math.max(0, count) }),
+    listSearch: "",
+    setListSearch: (listSearch) => set({ listSearch }),
 }));
 
 export interface PublicConfig {

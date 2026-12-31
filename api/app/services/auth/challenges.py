@@ -232,7 +232,7 @@ async def consume_verification_code(
     dev_auth_generation: int = 0,
 ) -> int | None:
     """Consume a code once and return the generation captured at issuance."""
-    if settings.is_dev and code in {"00000000", "AAAAAAAA"}:
+    if settings.is_dev and settings.dev_login_code_enabled and code in {"00000000", "AAAAAAAA"}:
         return dev_auth_generation
 
     code_key = f"auth:code:{email}"

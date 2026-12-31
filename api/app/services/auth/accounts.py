@@ -7,7 +7,7 @@ from datetime import UTC, datetime
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.models.user import User, UserRole
+from app.models.user import GUEST_EMAIL, User, UserRole
 
 
 async def get_or_create_user(
@@ -35,5 +35,7 @@ async def get_or_create_user(
 
 
 async def get_guest_user(db: AsyncSession) -> User | None:
-    """Return the single shared guest identity seeded by migration 012."""
-    return await db.scalar(select(User).where(User.role == UserRole.GUEST))
+    """Return the shared guest account, never a person's account that has the guest role."""
+    return await db.scalar(
+        select(User).where(User.email == GUEST_EMAIL, User.role == UserRole.GUEST)
+    )

@@ -4,12 +4,23 @@ from httpx import AsyncClient
 from sqlalchemy.ext.asyncio import AsyncSession
 
 
-async def test_health(client: AsyncClient) -> None:
+async def test_health(client: AsyncClient, mock_redis: AsyncMock) -> None:
+    from app.core.database import database
+
     response = await client.get("/api/health")
     assert response.status_code == 200
-    data = response.json()
-    assert data["status"] in ("ok", "degraded")
-    assert "details" in data
+    assert response.json()["status"] == "ok"
+
+    with patch.object(database, "async_session_factory", side_effect=OSError("down")):
+        response = await client.get("/api/health")
+    assert response.status_code == 503
+    assert response.json()["status"] == "degraded"
+    assert response.json()["details"]["database"] == "disconnected"
+
+    mock_redis.ping.side_effect = ConnectionError("down")
+    response = await client.get("/api/health")
+    assert response.status_code == 503
+    assert response.json()["details"]["redis"] == "disconnected"
 
 
 async def test_request_code_invalid_domain(client: AsyncClient) -> None:

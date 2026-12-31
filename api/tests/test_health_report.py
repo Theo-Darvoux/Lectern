@@ -22,6 +22,7 @@ def services():
     with (
         patch(f"{_CHECKS}.storage.get_s3_client") as get_s3_client,
         patch(f"{_CHECKS}.storage.get_storage_usage", AsyncMock(return_value=42)),
+        patch(f"{_CHECKS}.storage.get_bucket_bytes", AsyncMock(return_value=50)),
         patch(f"{_CHECKS}.search.get_search_index", return_value=index),
         patch(f"{_CHECKS}.email.settings") as smtp,
         patch(f"{_CHECKS}.scanner.settings") as scan,
@@ -48,6 +49,7 @@ async def test_report_lists_services_in_order(db_session: AsyncSession, services
         "scanner",
     ]
     assert report.services["storage"].metadata["usage_bytes"] == 42
+    assert report.services["storage"].metadata["bucket_bytes"] == 50
     assert report.services["email"].status == "degraded"
     assert report.services["email"].latency_ms is None
     assert report.status == "degraded"

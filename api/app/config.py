@@ -3,6 +3,7 @@ from typing import Literal
 
 from pydantic import AliasChoices, Field, SecretStr, model_validator
 from pydantic_settings import BaseSettings
+from sqlalchemy.engine import make_url
 
 
 class Settings(BaseSettings):
@@ -35,6 +36,8 @@ class Settings(BaseSettings):
     allow_all_domains: bool = False
     auto_approve_all_domains: bool = False
     guest_access_enabled: bool = False
+    # Development only: 00000000 or AAAAAAAA signs in to any account.
+    dev_login_code_enabled: bool = False
 
     # Feature toggles
     # Set TUTORIALS_ENABLED=false to disable the in-app guided tours platform-wide.
@@ -290,6 +293,9 @@ class Settings(BaseSettings):
         if self.is_dev:
             return self
 
+        if self.environment == "production" and self.dev_login_code_enabled:
+            raise ValueError("DEV_LOGIN_CODE_ENABLED is forbidden in production.")
+
         # Production guard for critical secrets
         _jwt_placeholders = {
             "change-this-to-a-secure-random-string-with-at-least-32-bytes",
@@ -303,7 +309,13 @@ class Settings(BaseSettings):
         if len(self.secret_key.get_secret_value().encode()) < 32:
             raise ValueError("SECRET_KEY must contain at least 32 bytes in production.")
 
-        if self.meili_master_key == "change-me":
+        if make_url(self.database_url).password in {"lectern", "lectern_dev_password"}:
+            raise ValueError(
+                "DATABASE_URL uses an example password, which is forbidden in production. "
+                "Change it in PostgreSQL first: ALTER ROLE lectern PASSWORD '...'."
+            )
+
+        if self.meili_master_key in {"change-me", "change-me-to-a-random-key"}:
             raise ValueError("MEILI_MASTER_KEY must be set to a secure value in production.")
 
         _known_placeholders = {

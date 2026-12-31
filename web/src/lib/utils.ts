@@ -41,8 +41,17 @@ export function sanitizeNameInput(v: string): string {
  */
 export function sanitizeNext(next: string | null | undefined): string | null {
   if (!next || !next.startsWith("/")) return null;
-  if (next.startsWith("//") || next.startsWith("/\\")) return null;
-  if (next === "/login" || next.startsWith("/login/") || next.startsWith("/login?")) return null;
+  // Browsers drop tabs and newlines and read "\\" as "/": only the parser that
+  // will follow the link can tell whether it stays on this site.
+  const base = "http://same-origin.invalid";
+  let url: URL;
+  try {
+    url = new URL(next, base);
+  } catch {
+    return null;
+  }
+  if (url.origin !== base) return null;
+  if (normalizePathname(url.pathname) === "/login" || url.pathname.startsWith("/login/")) return null;
   return next;
 }
 

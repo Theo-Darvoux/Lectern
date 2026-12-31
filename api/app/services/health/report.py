@@ -40,7 +40,7 @@ async def build_health_report(
     checks: list[HealthCheck] = [
         DatabaseCheck(db),
         RedisCheck(redis),
-        StorageCheck(db),
+        StorageCheck(db, redis),
         EmailCheck(),
         SearchCheck(),
         WorkersCheck(redis),

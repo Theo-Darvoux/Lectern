@@ -105,7 +105,7 @@ export function PendingFolders({
                                                 setEditingPath(path);
                                                 setEditValue(leafName);
                                             }}
-                                            className="opacity-0 group-hover/dir:opacity-100 transition-opacity shrink-0 text-green-500 hover:text-green-700 dark:hover:text-green-300"
+                                            className="opacity-0 group-hover/dir:opacity-100 no-hover:opacity-100 transition-opacity shrink-0 text-green-500 hover:text-green-700 dark:hover:text-green-300"
                                         >
                                             <Pencil className="h-2.5 w-2.5" />
                                         </button>

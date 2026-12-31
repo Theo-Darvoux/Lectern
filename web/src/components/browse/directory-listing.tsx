@@ -81,6 +81,8 @@ import {
   VirtualizedDirectoryList,
 } from "@/components/browse/virtualized-directory-items";
 
+const OVERLAY_SELECTOR = '[role="dialog"], [role="alertdialog"], [role="menu"], [role="listbox"]';
+
 interface DirectoryListingProps {
   directory: Record<string, unknown> | null;
   directories: Record<string, unknown>[];
@@ -393,6 +395,8 @@ export function DirectoryListing({
     const tag = (e.target as HTMLElement).tagName;
     if (["INPUT", "TEXTAREA", "SELECT"].includes(tag)) return;
     if ((e.target as HTMLElement).isContentEditable) return;
+    // Keys pressed in an open window or menu belong to it, not to the listing behind.
+    if ((e.target as HTMLElement).closest(OVERLAY_SELECTOR)) return;
     if (selectMode) return;
     if (flatItems.length === 0) return;
 
@@ -652,7 +656,7 @@ export function DirectoryListing({
                 <Button
                   variant="ghost"
                   size="icon"
-                  className="h-8 w-8 rounded-full text-muted-foreground hover:bg-muted opacity-0 group-hover/header:opacity-100 transition-opacity"
+                  className="h-8 w-8 rounded-full text-muted-foreground hover:bg-muted opacity-0 group-hover/header:opacity-100 no-hover:opacity-100 transition-opacity"
                   onClick={() => openSidebar("details", { type: "directory", id: String(directory.id), data: directory })}
                   title={t("directoryDetails")}
                 >

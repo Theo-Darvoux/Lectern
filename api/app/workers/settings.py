@@ -22,6 +22,7 @@ from app.workers.process_upload_post_scan import process_upload_post_scan
 from app.workers.reap_stuck_uploads import reap_stuck_uploads
 from app.workers.recalculate_thumbnail import recalculate_thumbnail
 from app.workers.reconcile_multipart import reconcile_multipart_uploads
+from app.workers.retention import purge_expired_history
 from app.workers.storage_ops import (
     delete_storage_objects,
     release_storage_reservations,
@@ -90,6 +91,11 @@ async def startup(ctx: dict[str, Any]) -> None:
     ctx["db_engine"] = engine
     ctx["db_sessionmaker"] = async_sessionmaker(engine, expire_on_commit=False)
 
+    from app.core.database.redis import redis_client
+    from app.core.observability.worker_metrics import start_metrics_publisher
+
+    ctx["metrics_task"] = start_metrics_publisher(redis_client)
+
     # Last, so the container only turns healthy once startup has finished.
     ctx["heartbeat_task"] = start_heartbeat()
 
@@ -103,6 +109,10 @@ async def shutdown(ctx: dict[str, Any]) -> None:
     heartbeat_task = ctx.get("heartbeat_task")
     if heartbeat_task is not None:
         await stop_heartbeat(heartbeat_task)
+
+    metrics_task = ctx.get("metrics_task")
+    if metrics_task is not None:
+        metrics_task.cancel()
 
     await stop_sse_pubsub()
     await close_arq_pool()
@@ -147,6 +157,7 @@ class WorkerSettings:
         cron(cleanup_uploads, hour=3, minute=0, timeout=CLEANUP_TIMEOUT_SECONDS),
         cron(reap_stuck_uploads, minute=set(range(2, 60, 5))),
         cron(gdpr_cleanup, hour=4, minute=0),
+        cron(purge_expired_history, hour=4, minute=30),
         cron(year_rollover, month={9}, day=1, hour=2, minute=0),
         cron(reconcile_multipart_uploads, hour={2, 14}, minute=0),
         cron(reset_daily_views, hour=0, minute=0),

@@ -1,11 +1,13 @@
 "use client";
 
+import { useEffect } from "react";
 import { usePathname } from "next/navigation";
 import { useQuery } from "@tanstack/react-query";
 import { useTranslations } from "next-intl";
 import { ProfileView, ProfileSkeleton, type UserProfile } from "@/components/profile/profile-view";
 import { QueryError } from "@/components/query-error";
 import { ApiError, apiFetch } from "@/lib/api-client";
+import { useConfigStore } from "@/lib/stores";
 
 export function ProfilePageContent() {
     const t = useTranslations("Profile");
@@ -15,6 +17,13 @@ export function ProfilePageContent() {
         queryKey: ["users", id],
         queryFn: ({ signal }) => apiFetch<UserProfile>(`/users/${id}`, { signal }),
     });
+
+    // The server only names a profile in the page head while guest access is on.
+    const siteName = useConfigStore((state) => state.config?.site_name);
+    const name = profile.data?.display_name;
+    useEffect(() => {
+        if (name) document.title = siteName ? `${name} • ${siteName}` : name;
+    }, [name, siteName]);
 
     // A malformed id (422) names no user either.
     if (profile.isError && profile.error instanceof ApiError && [404, 422].includes(profile.error.status)) {

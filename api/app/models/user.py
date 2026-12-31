@@ -28,6 +28,9 @@ class UserRole(enum.StrEnum):
 ADMIN_ROLES = (UserRole.BUREAU, UserRole.VIEUX)
 MODERATOR_ROLES = (UserRole.MODERATOR, *ADMIN_ROLES)
 
+# The one account behind every guest session, seeded by the migrations.
+GUEST_EMAIL = "guest@lectern.local"
+
 
 class User(UUIDMixin, Base):
     __tablename__ = "users"

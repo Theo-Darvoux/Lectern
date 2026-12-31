@@ -216,3 +216,39 @@ def test_storage_keys_drop_uploader_id() -> None:
     assert redact_user_scoped_key(key) == f"uploads/anonymous/{upload_id}/notes.md"
     assert anonymous_material_key(key) == f"materials/anonymous/{upload_id}/notes.md"
     assert redact_user_scoped_key("cas/abcdef") == "cas/abcdef"
+
+
+async def test_comments_of_the_hidden_author_do_not_name_them(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    author = await _create_user(db_session)
+    other = await _create_user(db_session)
+    moderator = await _create_user(db_session, UserRole.MODERATOR)
+    await db_session.commit()
+    pr = await _create_anonymous_pr(client, author)
+    url = f"/api/pull-requests/{pr['id']}/comments"
+
+    created = await client.post(url, json={"body": "Mine"}, headers=_auth_headers(author))
+    assert created.json()["author"] is None
+    assert created.json()["is_own"] is True
+    await client.post(url, json={"body": "Theirs"}, headers=_auth_headers(other))
+
+    seen = await client.get(url, headers=_auth_headers(other))
+    assert str(author.id) not in seen.text
+    assert author.display_name not in seen.text
+    flags = {c["body"]: (c["is_anonymous"], c["is_own"]) for c in seen.json()}
+    assert flags == {"Mine": (True, False), "Theirs": (False, True)}
+
+    staff = await client.get(url, headers=_auth_headers(moderator))
+    assert {c["author"]["display_name"] for c in staff.json()} == {
+        author.display_name,
+        other.display_name,
+    }
+
+    edited = await client.patch(
+        f"/api/pr-comments/{created.json()['id']}",
+        json={"body": "Edited"},
+        headers=_auth_headers(author),
+    )
+    assert edited.status_code == 200
+    assert edited.json()["author_id"] is None

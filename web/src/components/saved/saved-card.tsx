@@ -228,7 +228,7 @@ export const SavedCard = memo(function SavedCard({
           "absolute left-3 top-3 z-20 transition-opacity duration-200",
           selectMode || selected
             ? "opacity-100"
-            : "opacity-0 group-hover:opacity-100 focus-within:opacity-100",
+            : "opacity-0 group-hover:opacity-100 focus-within:opacity-100 no-hover:opacity-100",
         )}
       >
         <button
@@ -252,7 +252,7 @@ export const SavedCard = memo(function SavedCard({
       </div>
 
       {/* ── Quick Actions Corner ─────────────────────────────────────────── */}
-      <div className="absolute right-2 top-2 z-20 flex items-center gap-1 opacity-0 transition-opacity duration-200 group-hover:opacity-100 focus-within:opacity-100">
+      <div className="absolute right-2 top-2 z-20 flex items-center gap-1 opacity-0 transition-opacity duration-200 group-hover:opacity-100 focus-within:opacity-100 no-hover:opacity-100">
         <DropdownMenu>
           <DropdownMenuTrigger asChild>
             <Button

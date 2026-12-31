@@ -9,8 +9,9 @@ recognise it through ``is_own``.
 import re
 import typing
 
+from app.models.pull_request import PRComment, PullRequest
 from app.models.user import User
-from app.schemas.pull_request import PullRequestOut
+from app.schemas.pull_request import PRCommentOut, PullRequestOut
 
 # Staging and legacy storage keys embed the uploader's id as their second segment.
 _USER_SCOPED_KEY = re.compile(r"^(uploads|materials|quarantine)/[0-9a-fA-F-]{36}/")
@@ -62,3 +63,21 @@ def project_pr_for_viewer(pr: object, viewer: User | None) -> PullRequestOut:
         update["payload"] = _redact(out.payload)
         update["applied_result"] = _redact(out.applied_result)
     return out.model_copy(update=update)
+
+
+def project_pr_comment_for_viewer(
+    comment: PRComment, pr: PullRequest, viewer: User
+) -> PRCommentOut:
+    """Serialize a comment, hiding the PR's author when they answer on their anonymous PR."""
+    out = PRCommentOut.model_validate(comment)
+    out.is_own = comment.author_id == viewer.id
+    if (
+        pr.is_anonymous
+        and comment.author_id is not None
+        and comment.author_id == pr.author_id
+        and not can_see_anonymous_authors(viewer)
+    ):
+        out.is_anonymous = True
+        out.author_id = None
+        out.author = None
+    return out

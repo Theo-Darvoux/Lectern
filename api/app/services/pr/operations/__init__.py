@@ -9,6 +9,8 @@ from app.services.pr.operations.directories import (
 from app.services.pr.operations.materials import CreateMaterial, DeleteMaterial, EditMaterial
 from app.services.pr.operations.move import MoveItem
 from app.services.pr.operations.reversals import (
+    RevertCreateDirectory,
+    RevertCreateMaterial,
     RevertEditDirectory,
     RevertEditMaterial,
     RevertMoveItem,
@@ -26,10 +28,10 @@ FORWARD_OPERATIONS: dict[str, ForwardOperation] = {
     "move_item": MoveItem(),
 }
 
-# Keyed by the name of the reverse operation: reverting a create runs the forward delete.
+# Keyed by the name of the reverse operation: reverting a create is a `delete_*`.
 REVERSE_OPERATIONS: dict[str, Operation] = {
-    "delete_material": FORWARD_OPERATIONS["delete_material"],
-    "delete_directory": FORWARD_OPERATIONS["delete_directory"],
+    "delete_material": RevertCreateMaterial(),
+    "delete_directory": RevertCreateDirectory(),
     "edit_material": RevertEditMaterial(),
     "edit_directory": RevertEditDirectory(),
     "undelete_material": UndeleteMaterial(),

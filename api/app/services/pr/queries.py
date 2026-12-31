@@ -166,6 +166,7 @@ async def list_prs_for_item_service(
                     if (
                         op.get("material_id") == target_id
                         or op.get("parent_material_id") == target_id
+                        or op.get("target_id") == target_id
                     ):
                         match = True
                         break
@@ -183,6 +184,7 @@ async def list_prs_for_item_service(
                             op.get("directory_id") == target_id
                             or op.get("parent_id") == target_id
                             or op.get("new_parent_id") == target_id
+                            or op.get("target_id") == target_id
                         ):
                             match = True
                             break
@@ -196,7 +198,8 @@ async def list_prs_for_item_service(
                 text(
                     "EXISTS (SELECT 1 FROM jsonb_array_elements(payload) elem "
                     "WHERE elem->>'material_id' = :tid "
-                    "OR elem->>'parent_material_id' = :tid)"
+                    "OR elem->>'parent_material_id' = :tid "
+                    "OR elem->>'target_id' = :tid)"
                 ).bindparams(tid=target_id)
             )
         elif target_type == "directory":
@@ -215,7 +218,8 @@ async def list_prs_for_item_service(
                         "EXISTS (SELECT 1 FROM jsonb_array_elements(payload) elem "
                         "WHERE elem->>'directory_id' = :tid "
                         "OR elem->>'parent_id' = :tid "
-                        "OR elem->>'new_parent_id' = :tid)"
+                        "OR elem->>'new_parent_id' = :tid "
+                        "OR elem->>'target_id' = :tid)"
                     ).bindparams(tid=target_id)
                 )
         else:
@@ -266,9 +270,18 @@ async def _referenced_material_file(
 
 
 async def get_pr_preview_service(
-    db: AsyncSession, pr_id: uuid.UUID, op_index: int, current_user: User
+    db: AsyncSession,
+    pr_id: uuid.UUID,
+    op_index: int,
+    current_user: User,
+    *,
+    applied: bool = False,
 ) -> dict[str, typing.Any]:
-    """Resolve a presigned URL for a file in a PR operation."""
+    """Resolve a presigned URL for a file in a PR operation.
+
+    ``op_index`` counts in ``payload``, or in ``applied_result`` when ``applied`` is
+    set: approval reorders operations and drops the redundant ones.
+    """
     from app.core.storage.facade import generate_presigned_get
 
     pr = await db.scalar(select(PullRequest).where(PullRequest.id == pr_id))
@@ -279,10 +292,11 @@ async def get_pr_preview_service(
     if not pr.can_be_managed_by(current_user):
         raise ForbiddenError("You are not authorized to preview this pull request")
 
-    if op_index >= len(pr.payload):
+    operations = (pr.applied_result or []) if applied else pr.payload
+    if op_index >= len(operations):
         raise BadRequestError("Operation index out of range")
 
-    op = pr.payload[op_index]
+    op = operations[op_index]
 
     file_key = op.get("file_key")
     file_name = op.get("file_name")

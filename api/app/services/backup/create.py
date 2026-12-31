@@ -14,6 +14,7 @@ from typing import Any
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.storage.facade import download_file_raw, get_object_headers, list_objects
+from app.services.backup.archive_validation import validate_backup_archive
 from app.services.backup.limits import (
     BACKUP_DATABASE_MAX_BYTES,
     BACKUP_MAX_OBJECTS,
@@ -21,6 +22,7 @@ from app.services.backup.limits import (
     BACKUP_PREFIXES,
     BACKUP_VERSION,
 )
+from app.services.backup.schema_revision import read_schema_revision
 from app.services.backup.table_io import TABLE_INSERT_ORDER, dump_table_to_path
 
 
@@ -32,6 +34,9 @@ async def create_backup_zip(db: AsyncSession, dest_path: Path) -> dict[str, Any]
     (ContentType, ContentEncoding, ContentDisposition, CacheControl) is written
     to ``s3_metadata.json`` inside the ZIP so restore can reproduce the exact
     HTTP headers.
+
+    The archive goes through the checks of a restore before it is returned: a backup
+    that cannot be restored must fail here.
     """
     with tempfile.TemporaryDirectory() as tmp_dir:
         tmp = Path(tmp_dir)
@@ -85,6 +90,7 @@ async def create_backup_zip(db: AsyncSession, dest_path: Path) -> dict[str, Any]
         manifest: dict[str, Any] = {
             "version": BACKUP_VERSION,
             "created_at": datetime.now(UTC).isoformat(),
+            "schema_revision": await read_schema_revision(db),
             "tables": TABLE_INSERT_ORDER,
             "s3_prefixes": list(BACKUP_PREFIXES),
             "s3_object_count": len(s3_keys),
@@ -127,5 +133,7 @@ async def create_backup_zip(db: AsyncSession, dest_path: Path) -> dict[str, Any]
                         zf.write(str(local), f"s3/{key}")
 
         await asyncio.to_thread(_write)
+
+    await asyncio.to_thread(validate_backup_archive, dest_path)
 
     return manifest

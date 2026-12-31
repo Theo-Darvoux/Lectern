@@ -353,3 +353,25 @@ async def test_contributions_expire_after_the_configured_delay(
     await db_session.refresh(recent)
     await db_session.refresh(stale)
     assert (recent.status, stale.status) == (PRStatus.OPEN, PRStatus.REJECTED)
+
+
+async def test_orphan_thumbnails_are_deleted_and_owned_ones_kept(
+    storage: dict[str, Any], db_session: AsyncSession, fake_redis_setup: Any
+) -> None:
+    db_session.add_all(
+        [
+            _upload(status="pending", thumbnail_key="thumbnails/held.webp", cas_ref_count=1),
+            _upload(status="clean", thumbnail_key="thumbnails/released.webp", cas_ref_count=0),
+        ]
+    )
+    await db_session.commit()
+    storage["objects"] = [
+        "thumbnails/held.webp",
+        "thumbnails/released.webp",
+        "thumbnails/unknown.webp",
+    ]
+
+    await cleanup.cleanup_uploads({"redis": fake_redis_setup})
+
+    deleted = {call.args[0] for call in storage["delete"].await_args_list}
+    assert deleted == {"thumbnails/released.webp", "thumbnails/unknown.webp"}

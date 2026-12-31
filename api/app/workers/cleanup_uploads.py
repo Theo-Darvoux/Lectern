@@ -23,8 +23,8 @@ from app.core.storage.facade import (
 )
 from app.core.storage.liveness import (
     acquire_storage_lifecycle_xact_lock,
+    live_storage_keys,
     storage_key_is_live,
-    upload_holds_objects,
 )
 from app.models.cas_staging_claim import CasStagingClaim
 from app.models.dead_letter import DeadLetterJob
@@ -304,28 +304,14 @@ async def _reap_expired_cas_versions() -> None:
         logger.info("Reaped %d expired CAS MaterialVersion(s)", len(versions))
 
 
-async def _delete_cas_orphans(cas_objects: dict[str, datetime]) -> None:
-    now = datetime.now(UTC)
+async def _delete_orphans(prefix: str, objects: dict[str, datetime]) -> None:
+    """Delete the ``objects`` listed under ``prefix`` that no database row owns."""
     async with async_session_factory() as db:
-        material_keys = await db.scalars(
-            select(MaterialVersion.file_key)
-            .where(MaterialVersion.file_key.like("cas/%"))
-            .execution_options(include_deleted=True)
-        )
-        valid_cas_ids = {key.split("/", 1)[1] for key in material_keys if key}
-        upload_keys = await db.scalars(
-            select(Upload.final_key).where(
-                Upload.final_key.like("cas/%"), upload_holds_objects(now)
-            )
-        )
-        valid_cas_ids.update(key.split("/", 1)[1] for key in upload_keys if key)
+        live = await live_storage_keys(db, prefix)
 
     # The 48h safety margin prevents deleting objects that are mid-upload or mid-finalize.
-    orphans = [
-        key
-        for key, modified in cas_objects.items()
-        if modified < now - _ORPHAN_AGE and key.split("/")[-1] not in valid_cas_ids
-    ]
+    cutoff = datetime.now(UTC) - _ORPHAN_AGE
+    orphans = [key for key, modified in objects.items() if modified < cutoff and key not in live]
 
     async def delete_if_still_orphaned(key: str) -> None:
         # Candidate discovery is intentionally not deletion authority: the CAS key
@@ -334,14 +320,14 @@ async def _delete_cas_orphans(cas_objects: dict[str, datetime]) -> None:
         async with async_session_factory() as db:
             await acquire_storage_lifecycle_xact_lock(db, key)
             if await storage_key_is_live(db, key):
-                logger.info("Skipping orphan CAS deletion because key became live: %s", key)
+                logger.info("Skipping orphan deletion because key became live: %s", key)
             else:
                 await delete_object(key)
             await db.commit()
 
     await _for_each_key(orphans, delete_if_still_orphaned)
     if orphans:
-        logger.info("Checked %d orphaned CAS objects", len(orphans))
+        logger.info("Checked %d orphaned objects under %s", len(orphans), prefix)
 
 
 async def _delete_legacy_orphans(ctx: dict, protected_keys: set[str]) -> None:  # type: ignore[type-arg]
@@ -460,8 +446,11 @@ async def cleanup_uploads(ctx: dict) -> None:  # type: ignore[type-arg]
     await step("reap expired CAS versions", _reap_expired_cas_versions())
     cas_objects = await step("list CAS objects", _list_objects("cas/"))
     if cas_objects is not None:
-        await step("delete CAS orphans", _delete_cas_orphans(cas_objects))
+        await step("delete CAS orphans", _delete_orphans("cas/", cas_objects))
         await step("verify CAS objects", _verify_cas_objects(cas_objects.keys()))
+    thumbnails = await step("list thumbnails", _list_objects("thumbnails/"))
+    if thumbnails is not None:
+        await step("delete thumbnail orphans", _delete_orphans("thumbnails/", thumbnails))
 
     if failed_steps:
         raise RuntimeError(f"Upload cleanup steps failed: {', '.join(failed_steps)}")

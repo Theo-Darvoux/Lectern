@@ -27,6 +27,9 @@ if [ "$RUN_MIGRATIONS" = "true" ]; then
         echo "##   then redeploy. To bypass migrations entirely, set    ##"
         echo "##   RUN_MIGRATIONS=false.                                ##"
         echo "##                                                        ##"
+        echo "##   \"Can't locate revision\" means this image is older    ##"
+        echo "##   than the database: see \"Roll back\" in docs/setup.md. ##"
+        echo "##                                                        ##"
         echo "############################################################"
         echo ""
         exit 1

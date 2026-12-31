@@ -1,5 +1,7 @@
 import uuid
+from unittest.mock import patch
 
+import pytest
 from httpx import AsyncClient
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -123,3 +125,50 @@ async def test_resolve_paths_combined_budget_counts_both_namespaces(
         headers=_auth_headers(user),
     )
     assert response.status_code == 422
+
+
+@pytest.mark.parametrize("field", ["icon", "color"])
+async def test_directory_appearance_is_announced_after_the_commit(
+    client: AsyncClient, db_session: AsyncSession, field: str
+) -> None:
+    staff = await _create_user(db_session, UserRole.MODERATOR)
+    directory = await _create_directory(db_session, staff)
+    await db_session.commit()
+
+    with patch("app.routers.directories.add_post_commit_sse") as announce:
+        response = await client.patch(
+            f"/api/directories/{directory.id}/{field}",
+            json={field: "book"},
+            headers=_auth_headers(staff),
+        )
+
+    assert response.status_code == 200
+    _session, topic, event = announce.call_args.args
+    assert topic == str(directory.id)
+    assert event == {"type": f"directory_{field}_updated", field: "book"}
+
+
+async def test_content_status_reindexes_materials_and_directories(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    staff = await _create_user(db_session, UserRole.MODERATOR)
+    directory = await _create_directory(db_session, staff)
+    material = await _create_material(db_session, directory, staff)
+    await db_session.commit()
+
+    with patch("app.routers.admin_operations.add_post_commit_job") as enqueue:
+        response = await client.patch(
+            "/api/admin/content/status",
+            json={
+                "material_ids": [str(material.id)],
+                "directory_ids": [str(directory.id)],
+                "status": "archived",
+            },
+            headers=_auth_headers(staff),
+        )
+
+    assert response.status_code == 200
+    assert [call.args[1] for call in enqueue.call_args_list] == [
+        ("index_materials_batch", [str(material.id)]),
+        ("index_directories_batch", [str(directory.id)]),
+    ]

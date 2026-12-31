@@ -31,6 +31,20 @@ def _write_backup(
         archive.writestr("s3/cas/object", payload)
 
 
+@pytest.fixture
+def no_database():
+    """These tests cover the archive and the storage: replace the database steps."""
+    with (
+        patch("app.services.backup.restore._restore_database", new_callable=AsyncMock),
+        patch(
+            "app.services.backup.create.read_schema_revision",
+            new_callable=AsyncMock,
+            return_value="head",
+        ),
+    ):
+        yield
+
+
 async def _empty_table_dump(_db: object, _table: str, destination: Path) -> tuple[int, int]:
     destination.write_bytes(b"[]")
     return 0, 2
@@ -83,6 +97,7 @@ async def test_invalid_backup_is_rejected_before_destructive_restore_calls(tmp_p
     delete.assert_not_awaited()
 
 
+@pytest.mark.usefixtures("no_database")
 @pytest.mark.asyncio
 async def test_backup_uses_collision_free_workspace_paths(tmp_path: Path) -> None:
     destination = tmp_path / "backup.zip"
@@ -139,6 +154,7 @@ async def test_backup_fails_closed_when_an_object_cannot_be_captured(tmp_path: P
     assert not destination.exists()
 
 
+@pytest.mark.usefixtures("no_database")
 @pytest.mark.asyncio
 async def test_backup_starts_only_one_bounded_download_batch(tmp_path: Path) -> None:
     destination = tmp_path / "backup.zip"
@@ -214,6 +230,7 @@ async def test_backup_rejects_unbounded_object_cardinality_before_download(
     download.assert_not_awaited()
 
 
+@pytest.mark.usefixtures("no_database")
 @pytest.mark.asyncio
 async def test_restore_upload_failure_restores_the_storage_snapshot(tmp_path: Path) -> None:
     backup = tmp_path / "backup.zip"
@@ -239,11 +256,13 @@ async def test_restore_upload_failure_restores_the_storage_snapshot(tmp_path: Pa
             await restore_from_zip_path(AsyncMock(), backup)
 
     snapshot_key = copy.await_args_list[0].args[1]
+    assert snapshot_key.startswith("restore-rollback/") and snapshot_key.endswith("/cas/object")
     assert copy.await_args_list[0].args == ("cas/object", snapshot_key)
     assert copy.await_args_list[1].args == (snapshot_key, "cas/object")
     delete.assert_awaited_once_with(snapshot_key)
 
 
+@pytest.mark.usefixtures("no_database")
 @pytest.mark.asyncio
 async def test_restore_cancellation_waits_for_storage_compensation(tmp_path: Path) -> None:
     backup = tmp_path / "backup.zip"
@@ -273,6 +292,7 @@ async def test_restore_cancellation_waits_for_storage_compensation(tmp_path: Pat
     delete.assert_awaited_once_with(snapshot_key)
 
 
+@pytest.mark.usefixtures("no_database")
 @pytest.mark.asyncio
 async def test_restore_preserves_recovery_journal_when_commit_outcome_is_unknown(
     tmp_path: Path,
@@ -310,3 +330,61 @@ async def test_restore_preserves_recovery_journal_when_commit_outcome_is_unknown
     assert len(copy.await_args_list) == 1
     assert copy.await_args_list[0].args == ("cas/object", snapshot_key)
     delete.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("no_database")
+async def test_backup_accepts_a_very_compressible_object_and_no_storage_limit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A silent WAV file compresses about 1030 times; MAX_STORAGE_GB=0 means no limit."""
+    monkeypatch.setattr("app.services.backup.limits.settings.max_storage_gb", 0)
+    destination = tmp_path / "backup.zip"
+
+    async def list_objects(prefix: str):
+        if prefix == "cas/":
+            yield {"Key": "cas/silence"}
+
+    async def download(_key: str, path: Path) -> None:
+        path.write_bytes(bytes(8 * 1024 * 1024))
+
+    with (
+        patch("app.services.backup.create.dump_table_to_path", side_effect=_empty_table_dump),
+        patch("app.services.backup.create.list_objects", side_effect=list_objects),
+        patch("app.services.backup.create.download_file_raw", side_effect=download),
+        patch(
+            "app.services.backup.create.get_object_headers", new_callable=AsyncMock, return_value={}
+        ),
+    ):
+        await create_backup_zip(AsyncMock(), destination)
+
+    with zipfile.ZipFile(destination) as archive:
+        info = archive.getinfo("s3/cas/silence")
+    assert info.file_size / info.compress_size > 1_000
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("no_database")
+async def test_restore_leaves_prefixes_the_archive_does_not_cover(tmp_path: Path) -> None:
+    """A backup made before avatars were saved must not delete the avatars."""
+    backup = tmp_path / "backup.zip"
+    _write_backup(backup)
+    listed: list[str] = []
+
+    async def existing_objects(prefix: str):
+        listed.append(prefix)
+        yield {"Key": f"{prefix}object"}
+
+    delete = AsyncMock()
+    with (
+        patch("app.services.backup.restore.list_objects", side_effect=existing_objects),
+        patch("app.services.backup.restore.copy_object", new_callable=AsyncMock),
+        patch("app.services.backup.restore.delete_object", delete),
+        patch("app.services.backup.restore.upload_file", new_callable=AsyncMock),
+    ):
+        await restore_from_zip_path(AsyncMock(info={}), backup)
+
+    assert "avatars/" not in listed
+    deleted = {call.args[0] for call in delete.await_args_list}
+    assert "thumbnails/object" in deleted
+    assert not any(key.startswith("avatars/") for key in deleted)

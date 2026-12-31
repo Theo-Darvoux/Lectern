@@ -51,6 +51,13 @@ approved ──► reverted  (creates a new PR that undoes it)
 | `delete_directory` | Remove a directory (recursively) |
 | `move_item` | Move a material or directory to another parent directory |
 
+An `edit_material` that replaces the file must send the `version_lock` of the version it
+started from. It is refused on submission without one, and on approval if another
+contribution replaced the file in the meantime.
+
+An attachment is always in the directory of its document. It moves, is deleted and is
+restored with it, and cannot be moved alone.
+
 ### Moving items
 
 In the file browser, use **Move** from an item's menu (or select several items
@@ -82,6 +89,9 @@ on the same browser clears it.
   until it is removed from the draft; nothing is removed automatically.
 - A quiz saved to the draft is stored on the server like any staged file
   (`POST /api/qcm/stage`) and read back with `GET /api/qcm/staged?file_key=…`.
+- Until a quiz is saved or submitted, the editor keeps the edits in the browser
+  (IndexedDB, per account, 30 days) and restores them on the next visit. Two tabs
+  editing the same quiz share one copy: the last edit wins.
 - A contribution that refers to a temporary id (`$…`) nothing in it creates is
   rejected when submitted.
 
@@ -97,7 +107,27 @@ on the same browser clears it.
 | Reject PR | `moderator` |
 | Revert PR | `bureau` or `vieux` (admin) |
 
-Reverting creates a new PR containing the inverse operations and auto-approves it immediately.
+### Reverting
+
+Reverting creates a new PR containing the inverse operations and auto-approves it
+immediately. It is possible for `PR_REVERT_GRACE_DAYS` after the approval. It undoes what
+the contribution did and nothing else:
+
+| Reverted operation | Effect | Refused (`409`) when |
+|---|---|---|
+| `create_material` | The material and its own attachments are deleted | A later contribution attached something to it or replaced its file |
+| `create_directory` | The directory is deleted | It still contains something, added by another contribution |
+| `edit_material`, `edit_directory` | The changed fields get their old value back, and the added file version is removed. Other fields are left alone | A later contribution changed one of these fields, or the file, again |
+| `delete_material`, `delete_directory` | What this contribution deleted comes back. What was already deleted before stays deleted | For a directory: another directory or a document has taken its path in the meantime |
+| `move_item` | The item goes back to its previous directory | A later contribution moved it again |
+
+When a revert is refused, nothing changes: revert the later contribution first. A document
+whose name was taken in the meantime comes back with another address (`course-2`).
+
+A folder and a document of the same directory never share an address: the second one created
+gets a suffix, and moving a folder onto the address of a document is refused (`409`).
+
+Deleting an account cancels its open contributions.
 
 ---
 
@@ -121,8 +151,9 @@ When submitting from the review drawer, the author can tick **Submit anonymously
 - The `search` parameter of the PR list never matches an anonymous PR by its author's name,
   except for moderators and the author.
 - Anonymous PRs don't count in reputation or on the leaderboard.
-- Comments are unchanged: if the author comments on their own anonymous PR, the comment
-  shows their name.
+- When the author comments on their own anonymous PR, the comment is anonymous too: for
+  non-moderators it has `author: null`, `author_id: null` and `is_anonymous: true`. The
+  author recognises it through `is_own: true`.
 
 ---
 
@@ -134,9 +165,9 @@ When submitting from the review drawer, the author can tick **Submit anonymously
 | `GET` | `/api/pull-requests` | List PRs, paginated (`page`, `limit`; total in `X-Total-Count`). See [Listing filters](#listing-filters) |
 | `GET` | `/api/pull-requests/counts` | Number of PRs per status, plus the caller's own |
 | `GET` | `/api/pull-requests/{id}` | Fetch a single PR |
-| `GET` | `/api/pull-requests/for-item` | PRs affecting a specific material or directory |
+| `GET` | `/api/pull-requests/for-item` | Open PRs affecting a specific material or directory, moves included |
 | `GET` | `/api/pull-requests/{id}/diff` | Compute the diff |
-| `GET` | `/api/pull-requests/{id}/preview` | Preview state after applying operation N (`?opIndex=N`) |
+| `GET` | `/api/pull-requests/{id}/preview` | File of operation N (`?opIndex=N`). See [File previews](#file-previews) |
 | `POST` | `/api/pull-requests/{id}/approve` | Approve (moderator) |
 | `POST` | `/api/pull-requests/{id}/reject` | Reject with reason (moderator) |
 | `POST` | `/api/pull-requests/{id}/revert` | Revert (admin) |
@@ -164,19 +195,27 @@ notebooks (`.ipynb`) are shown as a read-only sequence of Markdown and code
 cells with common text, error, Markdown, and raster-image outputs. The preview
 never executes notebook code; active HTML and SVG outputs are not rendered.
 
+`opIndex` counts from 0 in `payload`. Approval stores its own list, in another
+order and without redundant deletes: add `applied=true` to count in
+`applied_result` instead. If the proposed file cannot be loaded, the page says
+so and never opens the current file in its place.
+
+The page also says when the details of an item could not be loaded, or when the
+item no longer exists. An open contribution is refreshed every 30 seconds, so a
+decision by another moderator shows up without a reload.
+
 ---
 
 ## Real-time updates (SSE)
 
-`GET /api/events/sse` is the only Server-Sent Events endpoint. The frontend elects one leader tab per browser, which holds one stream carrying the notification, PR, upload, material, and directory channels of all that browser's tabs. Each user may have one stream per browser (up to 8 per API process, so a laptop and a phone both receive live updates), and a reconnect from the same browser replaces its older stream. PR events use the `pull_requests` channel; entity interests are supplied as repeated `topic` query parameters, and topics that no longer exist are ignored. See [ADR 006](adr/006-single-sse-stream-per-browser.md).
+`GET /api/events/sse` is the only Server-Sent Events endpoint. The frontend elects one leader tab per browser, which holds one stream carrying the notification, PR, upload, material, and directory channels of all that browser's tabs. Each user may have one stream per browser (up to 8 per API process, so a laptop and a phone both receive live updates), and a reconnect from the same browser replaces its older stream. PR events go to the author's `pull_requests` channel and to the `directory` topics the PR touches; entity interests are supplied as repeated `topic` query parameters, and topics that no longer exist are ignored. See [ADR 006](adr/006-single-sse-stream-per-browser.md).
 
 | Event | Trigger |
 |---|---|
-| `pr_opened` | A PR is created |
-| `pr_approved` | A PR is approved |
-| `pr_rejected` | A PR is rejected |
-| `pr_reverted` | A PR is reverted |
-| `pr_cancelled` | A PR is cancelled |
+| `pr_opened` | A PR is created and stays open |
+| `pr_closed` | A PR is approved (auto-merge included), rejected or cancelled. Reload the PR to know which: the event only carries its `id` |
+
+Reverting a PR sends neither event; the changed materials and folders send their own.
 
 ---
 

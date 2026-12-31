@@ -8,9 +8,10 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.common.exceptions import ForbiddenError, NotFoundError
 from app.core.database.database import get_db
 from app.dependencies.auth import get_current_user
-from app.models.pull_request import PRComment
+from app.models.pull_request import PRComment, PullRequest
 from app.models.user import User, UserRole
 from app.schemas.pull_request import PRCommentCreate, PRCommentOut
+from app.services.pr_visibility import project_pr_comment_for_viewer
 
 router = APIRouter(prefix="/api/pr-comments", tags=["pr-comments"])
 
@@ -33,7 +34,8 @@ async def update_pr_comment(
 
     await db.commit()
     await db.refresh(comment, ["author", "updated_at"])
-    return PRCommentOut.model_validate(comment)
+    pr = await db.get_one(PullRequest, comment.pr_id)
+    return project_pr_comment_for_viewer(comment, pr, current_user)
 
 
 @router.delete("/{id}")

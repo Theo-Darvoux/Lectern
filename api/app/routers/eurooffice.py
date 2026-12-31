@@ -131,8 +131,9 @@ async def get_eurooffice_config(
         f"?grant={quote(file_grant, safe='')}"
     )
 
-    # Cache key: version_number invalidates on new uploads.
-    doc_key = f"{material_id_str}-v{version['version_number']}"
+    # EuroOffice caches the converted document under this key. A version number can be
+    # reused after a revert, the row id cannot.
+    doc_key = str(version["id"])
     config: dict[str, Any] = {
         "documentType": doc_type,
         "document": {

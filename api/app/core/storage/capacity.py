@@ -18,6 +18,7 @@ from app.config import settings
 from app.core.common.exceptions import BadRequestError
 from app.core.common.upload_errors import UploadErrorCode
 from app.core.database.redis import RedisClient
+from app.core.storage.facade import list_objects
 from app.core.storage.liveness import upload_holds_objects
 from app.models.cas_staging_claim import CasStagingClaim
 from app.models.material import MaterialVersion
@@ -39,6 +40,8 @@ _STORAGE_RESERVATION_KEYS = [
 _STORAGE_RESERVATION_TTL = 3 * 3600
 # The sum takes about 70 ms with 50,000 versions, and a batch ZIP checks every file.
 _USAGE_CACHE_SECONDS = 5.0
+_BUCKET_BYTES_KEY = "storage:bucket_bytes"
+_BUCKET_BYTES_TTL = 600
 _cached_usage: tuple[float, int] | None = None  # (monotonic deadline, bytes)
 
 
@@ -64,6 +67,27 @@ async def get_storage_usage(db: AsyncSession) -> int:
         select(func.sum(objects.c.size)).execution_options(include_deleted=True)
     )
     return int(usage or 0)
+
+
+async def get_bucket_bytes(redis: RedisClient) -> int:
+    """Return the size of every object in the bucket, as the storage provider counts it.
+
+    Unlike ``get_storage_usage`` this includes thumbnails, avatars, staging files and
+    orphans. It lists the whole bucket, so the result is reused for ten minutes.
+    """
+    cached = await redis.get(_BUCKET_BYTES_KEY)
+    if cached is not None:
+        return int(cached)
+    total = 0
+    async for obj in list_objects():
+        total += obj["Size"]
+    await redis.set(_BUCKET_BYTES_KEY, total, ex=_BUCKET_BYTES_TTL)
+    return total
+
+
+async def forget_bucket_bytes(redis: RedisClient) -> None:
+    """Make the next ``get_bucket_bytes`` list the bucket again."""
+    await redis.delete(_BUCKET_BYTES_KEY)
 
 
 async def _recent_storage_usage(db: AsyncSession) -> int:

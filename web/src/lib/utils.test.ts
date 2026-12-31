@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { compareNatural, normalizePathname } from "./utils";
+import { compareNatural, normalizePathname, sanitizeNext } from "./utils";
 import { compareMaterialStatus, getContentStatusRank } from "@/components/content-status-badge";
 
 describe("compareNatural", () => {
@@ -56,5 +56,26 @@ describe("normalizePathname", () => {
 
   it("preserves the root path", () => {
     expect(normalizePathname("/")).toBe("/");
+  });
+});
+
+describe("sanitizeNext", () => {
+  it.each(["/browse/maths?tab=1#top", "/logins", "/"])("keeps the local path %j", (next) => {
+    expect(sanitizeNext(next)).toBe(next);
+  });
+
+  it.each([
+    "//evil.example",
+    "/\\evil.example",
+    "/\t/evil.example",
+    "/\n/evil.example",
+    "https://evil.example",
+    "/login",
+    "/login/?next=/",
+    "/lo\tgin",
+    "",
+    null,
+  ])("rejects %j", (next) => {
+    expect(sanitizeNext(next)).toBeNull();
   });
 });

@@ -15,14 +15,19 @@ from app.core.database.post_commit import PostCommitKey
 from app.core.database.redis import RedisClient
 from app.core.storage.facade import object_exists
 from app.models.cas_staging_claim import CasStagingClaim
-from app.models.material import Material
+from app.models.material import Material, MaterialVersion
 from app.models.pull_request import PRFileClaim, PRStatus, PullRequest
 from app.models.security import VirusScanResult
 from app.models.upload import Upload
 from app.models.user import User
-from app.schemas.pull_request import PullRequestCreate
+from app.schemas.pull_request import EditMaterialOp, PullRequestCreate
 from app.services.pr.apply import apply_pr
-from app.services.pr.payload import assert_temp_refs_defined, pr_directory_topics
+from app.services.pr.payload import (
+    assert_temp_refs_defined,
+    is_temp_id,
+    pr_directory_topics,
+    resolve,
+)
 from app.services.pr.resources import _cleanup_pr_resources, _lock_and_validate_pr_cas_files
 from app.services.reaction_lock import acquire_reaction_toggle_lock
 
@@ -93,6 +98,22 @@ async def create_pull_request_service(
                 f"The changes in one of your files are too large ({len(ds.encode('utf-8'))} bytes). "
                 f"The current limit is {max_bytes // (1024 * 1024)} MB."
             )
+
+    # Approval refuses to replace a file without knowing which version was edited.
+    unlocked_material_ids = [
+        resolve(str(op.material_id), {})
+        for op in data.operations
+        if isinstance(op, EditMaterialOp)
+        and op.file_key
+        and op.version_lock is None
+        and not is_temp_id(str(op.material_id))
+    ]
+    if unlocked_material_ids and await db.scalar(
+        select(MaterialVersion.id)
+        .where(MaterialVersion.material_id.in_(unlocked_material_ids))
+        .limit(1)
+    ):
+        raise BadRequestError("version_lock is required to replace the file of a document")
 
     # Validate file_key ownership.
     user_upload_prefix = f"uploads/{current_user.id}/"

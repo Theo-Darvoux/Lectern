@@ -7,7 +7,7 @@ import Link from "next/link";
 import { useTranslations } from "next-intl";
 import { toast } from "sonner";
 import { AuthGuard } from "@/components/auth-guard";
-import { QCMEditor } from "@/components/qcm/qcm-editor";
+import { QCMAutosavedEditor } from "@/components/qcm/qcm-autosaved-editor";
 import { useStagedQcm } from "@/hooks/use-staged-qcm";
 import { submitDirectOperations } from "@/lib/pr-client";
 import { stageQcmFile } from "@/lib/qcm-draft";
@@ -65,13 +65,15 @@ function NewQCMPageInner() {
       );
       if (!pr) {
         setIsSubmitting(false);
-        return;
+        return false;
       }
       if (draftId) removeOperation(draftId);
       router.push(`/pull-requests/${pr.id}`);
+      return true;
     } catch (err) {
       toast.error(err instanceof Error ? err.message : t("submitFailed"));
       setIsSubmitting(false);
+      return false;
     }
   };
 
@@ -83,9 +85,11 @@ function NewQCMPageInner() {
       toast.success(t("saved"));
       if (window.history.length > 1) router.back();
       else router.push("/browse");
+      return true;
     } catch (err) {
       toast.error(err instanceof Error ? err.message : t("saveFailed"));
       setIsSavingDraft(false);
+      return false;
     }
   };
 
@@ -108,7 +112,8 @@ function NewQCMPageInner() {
         <span className="text-foreground font-medium">{t("createHeading")}</span>
       </nav>
       <h1 className="text-xl font-bold mb-6">{t("createHeading")}</h1>
-      <QCMEditor
+      <QCMAutosavedEditor
+        slot={draftId ? `draft:${draftId}` : `new:${directoryId ?? ""}`}
         targetDirectoryId={directoryId ?? undefined}
         initialData={draftQcm ?? undefined}
         initialMeta={initialMeta}

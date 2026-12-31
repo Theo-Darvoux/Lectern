@@ -22,6 +22,7 @@ from app.routers.eurooffice import (
 )
 
 _ALGORITHM = "HS256"
+VERSION_ID = uuid.uuid4()
 
 
 def _outgoing_token(url: str) -> str:
@@ -74,6 +75,7 @@ async def test_eurooffice_browser_config_contains_no_replayable_file_query_token
         AsyncMock(
             return_value={
                 "current_version_info": {
+                    "id": VERSION_ID,
                     "file_key": "cas/object",
                     "file_name": "document.docx",
                     "version_number": 1,
@@ -86,6 +88,8 @@ async def test_eurooffice_browser_config_contains_no_replayable_file_query_token
     config = await get_eurooffice_config(material_id, user, AsyncMock())
     file_url = config["document"]["url"]
 
+    # A version number can be reused after a revert, so it cannot be the cache key.
+    assert config["document"]["key"] == str(VERSION_ID)
     assert "?token=" not in file_url
     assert "token=" not in file_url
     parsed = urlparse(file_url)
@@ -193,6 +197,7 @@ def _mock_current_version(monkeypatch: pytest.MonkeyPatch, file_name: str) -> No
         AsyncMock(
             return_value={
                 "current_version_info": {
+                    "id": VERSION_ID,
                     "file_key": "cas/object",
                     "file_name": file_name,
                     "version_number": 1,

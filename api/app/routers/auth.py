@@ -53,6 +53,9 @@ from app.services.email import send_password_reset_email, send_verification_emai
 from app.services.notification import notify_admins_pending_user
 from app.services.user import get_user_by_id
 
+# Per IP address. A whole campus can share one, so the strict limits are per account.
+_LOGIN_SOURCE_LIMIT = "60/15minutes" if not settings.is_dev else "10000/minute"
+
 router = APIRouter(prefix="/api/auth", tags=["auth"])
 
 GUEST_SESSION_EXPIRE_DAYS = 1
@@ -277,7 +280,7 @@ async def guest_session(
 
 
 @router.post("/request-code")
-@limiter.limit("3/15minutes" if not settings.is_dev else "10000/minute")
+@limiter.limit(_LOGIN_SOURCE_LIMIT)
 async def request_code(
     request: Request,
     data: RequestCodeIn,
@@ -366,7 +369,7 @@ async def verify_code(
 
 
 @router.post("/verify-magic-link", response_model=TokenResponse)
-@limiter.limit("10/15minutes" if not settings.is_dev else "10000/minute")
+@limiter.limit(_LOGIN_SOURCE_LIMIT)
 async def verify_magic_link(
     request: Request,
     data: VerifyMagicLinkIn,
