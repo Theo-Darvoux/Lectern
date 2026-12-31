@@ -71,6 +71,11 @@ def _collect_temp_refs(op: dict[str, typing.Any]) -> set[str]:
     return refs
 
 
+def edited_fields(op: dict[str, typing.Any], *fields: str) -> dict[str, typing.Any]:
+    """The fields that an edit operation sets; None means "leave as it is"."""
+    return {field: op[field] for field in fields if op.get(field) is not None}
+
+
 _TEMP_REF_FIELDS = (
     "directory_id",
     "parent_id",

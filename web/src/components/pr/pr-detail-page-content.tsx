@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState, useMemo } from "react";
+import { useState, useMemo } from "react";
 import { usePathname } from "next/navigation";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { ApiError, apiFetch } from "@/lib/api-client";
@@ -66,12 +66,14 @@ import { formatDistanceToNow } from "date-fns";
 import { PRComments } from "@/components/pr/pr-comments";
 import { ExpandableText } from "@/components/ui/expandable-text";
 import Link from "next/link";
-import { useAuthStore } from "@/lib/stores";
+import { useAuthStore, usePRStore } from "@/lib/stores";
 import { toast } from "sonner";
 import { useTranslations } from "next-intl";
 import { type Operation } from "@/lib/staging-store";
 import { PROperationThumbnail } from "./pr-operation-thumbnail";
-import { PRLocationBreadcrumb, PRMoveTransition, type PathSegment } from "./pr-location-breadcrumb";
+import { PRLocationBreadcrumb, PRMoveTransition } from "./pr-location-breadcrumb";
+import { displayedOperations, operationPreviewPath } from "./pr-displayed-operations";
+import { locationLabel, resolveLocation, resolveOperationDetails } from "./pr-operation-details";
 import { formatFileSize, getFileBadgeColor, getFileBadgeLabel } from "@/lib/file-utils";
 import { translateDynamic } from "@/lib/i18n-dynamic";
 import { useDateLocale } from "@/hooks/use-date-locale";
@@ -123,6 +125,8 @@ interface PullRequestDetail {
     is_own?: boolean;
     created_at: string;
     updated_at: string;
+    /** Set while the contribution is open. */
+    expires_at?: string | null;
     payload: PullRequestOperation[] | PullRequestOperation;
     applied_result?: PullRequestOperation[] | null;
     summary_types?: string[];
@@ -135,6 +139,8 @@ interface PullRequestDetail {
 }
 
 /* ── Constants ──────────────────────────────────────── */
+
+const OPEN_PR_REFRESH_MS = 30_000;
 
 const OP_ICONS: Record<string, React.ElementType> = {
     create_material: FilePlus,
@@ -231,103 +237,6 @@ function getInitials(name: string): string {
         .toUpperCase();
 }
 
-async function resolveDirectoryPath(
-    dirId: string | null | undefined,
-    allOperations: PullRequestOperation[],
-    tRoot: string,
-): Promise<{ url: string; label: string; segments: PathSegment[]; isTemp: boolean }> {
-    if (!dirId) {
-        return { url: "/browse", label: tRoot, segments: [], isTemp: false };
-    }
-    const dirIdStr = String(dirId);
-    if (dirIdStr.startsWith("$")) {
-        const tempOp = allOperations.find(
-            (o) => {
-                const ro = o as unknown as Record<string, unknown>;
-                return ro.temp_id === dirIdStr && ro.op === "create_directory";
-            }
-        ) as unknown as Record<string, unknown> | undefined;
-
-        if (tempOp) {
-            const tempName = String(tempOp.name || "New folder");
-            const parentDirId = tempOp.parent_id ? String(tempOp.parent_id) : null;
-            if (parentDirId && !parentDirId.startsWith("$")) {
-                try {
-                    const parentPath = await apiFetch<{ name: string; slug: string }[]>(`/directories/${parentDirId}/path`);
-                    if (Array.isArray(parentPath) && parentPath.length > 0) {
-                        const slugs = parentPath.map((p) => p.slug).join("/");
-                        const segs: PathSegment[] = parentPath.map((p) => ({ name: p.name, slug: p.slug }));
-                        segs.push({ name: tempName, isTemp: true });
-                        return {
-                            url: slugs ? `/browse/${slugs}` : "/browse",
-                            label: `${parentPath.map((p) => p.name).join(" › ")} › ${tempName}`,
-                            segments: segs,
-                            isTemp: true,
-                        };
-                    }
-                } catch {
-                    // ignore
-                }
-            }
-            return {
-                url: "/browse",
-                label: `${tRoot} › ${tempName}`,
-                segments: [{ name: tempName, isTemp: true }],
-                isTemp: true,
-            };
-        }
-        return { url: "/browse", label: `${tRoot} › ${dirIdStr}`, segments: [{ name: dirIdStr, isTemp: true }], isTemp: true };
-    }
-
-    try {
-        const path = await apiFetch<{ name: string; slug: string }[]>(`/directories/${dirIdStr}/path`);
-        if (!Array.isArray(path) || path.length === 0) return { url: "/browse", label: tRoot, segments: [], isTemp: false };
-        const slugs = path.map((p) => p.slug).join("/");
-        const label = path.map((p) => p.name).join(" › ");
-        return {
-            url: `/browse/${slugs}`,
-            label,
-            segments: path.map((p) => ({ name: p.name, slug: p.slug })),
-            isTemp: false,
-        };
-    } catch {
-        return { url: "/browse", label: tRoot, segments: [], isTemp: false };
-    }
-}
-
-/* ── Operation Details State ─────────────────────────── */
-
-interface ResolvedItemState {
-    itemName?: string;
-    itemType?: string;
-    materialId?: string;
-    directoryId?: string;
-    fileName?: string;
-    fileSize?: number;
-    mimeType?: string;
-    tags?: string[];
-    description?: string;
-    metadata?: Record<string, unknown>;
-    targetUrl?: string;
-    attachmentCount?: number;
-    attachments?: Array<{
-        title: string;
-        type: string;
-        file_name?: string | null;
-        file_size?: number | null;
-        file_mime_type?: string | null;
-        material_id?: string;
-    }>;
-    // Tree locations
-    sourcePath?: string;
-    sourceUrl?: string;
-    sourceSegments?: PathSegment[];
-    destPath?: string;
-    destUrl?: string;
-    destSegments?: PathSegment[];
-    destIsTemp?: boolean;
-}
-
 /* ── OperationRow ────────────────────────────────────── */
 
 function OperationRow({
@@ -336,24 +245,36 @@ function OperationRow({
     prStatus,
     index,
     allOperations,
+    applied,
 }: {
     op: PullRequestOperation;
     prId: string;
     prStatus: string;
     index: number;
     allOperations: PullRequestOperation[];
+    /** Whether `index` counts in the applied operations, not the submitted ones. */
+    applied: boolean;
 }) {
     const t = useTranslations("PRDetails");
     const mt = useTranslations("MaterialTypes");
     const dt = useTranslations("DirectoryTypes");
     const rawOp = op as unknown as Record<string, unknown>;
 
-    const [itemDetails, setItemDetails] = useState<ResolvedItemState | null>(null);
+    const detailsQuery = useQuery({
+        queryKey: ["pull-requests", prId, "operation", applied, index],
+        queryFn: ({ signal }) =>
+            resolveOperationDetails(
+                rawOp,
+                allOperations as unknown as Record<string, unknown>[],
+                signal,
+            ),
+    });
+    const itemDetails = detailsQuery.data;
     const [previewModal, setPreviewModal] = useState<{ url: string; fileName?: string; mimeType?: string } | null>(null);
     const [previewLoading, setPreviewLoading] = useState(false);
 
     const baseOpType = String(rawOp.op || rawOp.pr_type || "unknown");
-    const targetUrl = String((rawOp.metadata as Record<string, unknown> | undefined)?.url || rawOp.url || itemDetails?.targetUrl || (itemDetails?.metadata as Record<string, unknown> | undefined)?.url || "").trim();
+    const targetUrl = String((rawOp.metadata as Record<string, unknown> | undefined)?.url || rawOp.url || (itemDetails?.metadata as Record<string, unknown> | undefined)?.url || "").trim();
     const isLink = rawOp.type === "link" || rawOp.material_type === "link" || itemDetails?.itemType === "link" || Boolean(targetUrl);
     const isInternalLink = isLink && !isExternalUrl(targetUrl);
     const isDirectoryOp = baseOpType.includes("directory") || rawOp.target_type === "directory";
@@ -375,226 +296,21 @@ function OperationRow({
             const path = String(rawOp.result_browse_path);
             return path ? `/browse/${path}` : "/browse";
         }
-        if (itemDetails?.sourceUrl && itemDetails?.itemName) {
+        if (itemDetails?.source && itemDetails.itemName) {
             if (opType.includes("material")) {
-                return `${itemDetails.sourceUrl}/${itemDetails.itemName}`;
+                return `${itemDetails.source.url}/${itemDetails.itemName}`;
             }
-            return itemDetails.sourceUrl;
+            return itemDetails.source.url;
         }
         return null;
     })();
 
-    // Resolve item information and tree locations
+    const isCreation = opType.startsWith("create_");
     const rootLabel = t("root");
-    useEffect(() => {
-        // Read the fields from `op` itself so the dependency list stays exact.
-        const rawOp = op as unknown as Record<string, unknown>;
-        let cancelled = false;
-
-        async function resolveAll() {
-            try {
-                // 1. New Creations (create_material, create_directory, create_link)
-                if (opType.startsWith("create_")) {
-                    const dirId = rawOp.directory_id ? String(rawOp.directory_id) : (rawOp.parent_id ? String(rawOp.parent_id) : null);
-                    const destInfo = await resolveDirectoryPath(dirId, allOperations, rootLabel);
-                    if (cancelled) return;
-                    setItemDetails({
-                        itemName: String(rawOp.title || rawOp.name || ""),
-                        itemType: String(rawOp.type || "document"),
-                        fileName: rawOp.file_name ? String(rawOp.file_name) : undefined,
-                        fileSize: typeof rawOp.file_size === "number" ? rawOp.file_size : undefined,
-                        mimeType: rawOp.file_mime_type ? String(rawOp.file_mime_type) : undefined,
-                        tags: Array.isArray(rawOp.tags) ? rawOp.tags as string[] : undefined,
-                        description: rawOp.description ? String(rawOp.description) : undefined,
-                        metadata: rawOp.metadata as Record<string, unknown> | undefined,
-                        destPath: destInfo.label,
-                        destUrl: destInfo.url,
-                        destSegments: destInfo.segments,
-                        destIsTemp: destInfo.isTemp,
-                    });
-                    return;
-                }
-
-                // 2. Edit Material or Delete Material
-                if (opType === "edit_material" || opType === "delete_material" || opType === "edit_link" || opType === "delete_link") {
-                    const matId = String(rawOp.material_id ?? "");
-                    if (matId && !matId.startsWith("$")) {
-                        try {
-                            const [mat, matAttachments] = await Promise.all([
-                                apiFetch<{
-                                    title: string;
-                                    type: string;
-                                    directory_id: string | null;
-                                    description: string | null;
-                                    tags: string[];
-                                    metadata: Record<string, unknown>;
-                                    attachment_count?: number;
-                                    current_version_info?: { file_mime_type?: string; file_name?: string; file_size?: number } | null;
-                                }>(`/materials/${matId}`).catch(() => null),
-                                apiFetch<Array<{
-                                    id: string;
-                                    title: string;
-                                    type: string;
-                                    current_version_info?: { file_mime_type?: string; file_name?: string; file_size?: number } | null;
-                                }>>(`/materials/${matId}/attachments`).catch(() => []),
-                            ]);
-                            if (cancelled) return;
-
-                            if (mat) {
-                                const srcInfo = await resolveDirectoryPath(mat.directory_id, allOperations, rootLabel);
-                                if (cancelled) return;
-
-                                const matTargetUrl = String((mat.metadata as Record<string, unknown> | undefined)?.url || "").trim();
-
-                                setItemDetails({
-                                    itemName: mat.title,
-                                    itemType: mat.type,
-                                    materialId: matId,
-                                    fileName: mat.current_version_info?.file_name ?? undefined,
-                                    fileSize: typeof mat.current_version_info?.file_size === "number" ? mat.current_version_info.file_size : undefined,
-                                    mimeType: mat.current_version_info?.file_mime_type ?? undefined,
-                                    tags: mat.tags,
-                                    description: mat.description ?? undefined,
-                                    metadata: mat.metadata,
-                                    targetUrl: matTargetUrl,
-                                    attachmentCount: mat.attachment_count || (matAttachments?.length ?? 0),
-                                    attachments: matAttachments?.map((a) => ({
-                                        title: a.title,
-                                        type: a.type,
-                                        file_name: a.current_version_info?.file_name,
-                                        file_size: a.current_version_info?.file_size,
-                                        file_mime_type: a.current_version_info?.file_mime_type,
-                                        material_id: a.id,
-                                    })) ?? [],
-                                    sourcePath: srcInfo.label,
-                                    sourceUrl: srcInfo.url,
-                                    sourceSegments: srcInfo.segments,
-                                });
-                            }
-                        } catch (e) {
-                            console.error("Failed to load material details for PR", e);
-                        }
-                    }
-                    return;
-                }
-
-                // 3. Edit Directory or Delete Directory
-                if (opType === "edit_directory" || opType === "delete_directory") {
-                    const dirId = String(rawOp.directory_id ?? "");
-                    if (dirId && !dirId.startsWith("$")) {
-                        const [dir, path] = await Promise.all([
-                            apiFetch<{ name: string; type: string; description: string | null; parent_id: string | null; metadata?: Record<string, unknown> }>(`/directories/${dirId}`).catch(() => null),
-                            apiFetch<{ name: string; slug: string }[]>(`/directories/${dirId}/path`).catch(() => []),
-                        ]);
-                        if (cancelled) return;
-
-                        const itemName = dir?.name || (path.length > 0 ? path[path.length - 1].name : rootLabel);
-                        const parentSegs = path.slice(0, -1);
-                        const sourcePath = parentSegs.length > 0
-                            ? parentSegs.map((p) => p.name).join(" › ")
-                            : rootLabel;
-                        const parentSlugs = parentSegs.map((p) => p.slug).join("/");
-
-                        setItemDetails({
-                            itemName,
-                            itemType: dir?.type || "folder",
-                            directoryId: dirId,
-                            description: dir?.description ?? undefined,
-                            metadata: dir?.metadata,
-                            sourcePath,
-                            sourceUrl: parentSlugs ? `/browse/${parentSlugs}` : "/browse",
-                            sourceSegments: parentSegs.map((p) => ({ name: p.name, slug: p.slug })),
-                        });
-                    }
-                    return;
-                }
-
-                // 4. Move Item
-                if (opType === "move_item") {
-                    const targetId = String(rawOp.target_id ?? "");
-                    const targetType = String(rawOp.target_type ?? "");
-                    const newParentId = rawOp.new_parent_id ? String(rawOp.new_parent_id) : null;
-
-                    let itemName: string | undefined = rawOp.target_title ? String(rawOp.target_title) : (rawOp.target_name ? String(rawOp.target_name) : undefined);
-                    let itemType: string | undefined = rawOp.target_material_type ? String(rawOp.target_material_type) : (targetType === "directory" ? "folder" : "document");
-                    let materialId: string | undefined;
-                    let directoryId: string | undefined;
-                    let fileName: string | undefined;
-                    let fileSize: number | undefined;
-                    let mimeType: string | undefined;
-                    let sourcePath: string = rootLabel;
-                    let sourceUrl: string = "/browse";
-                    let sourceSegments: PathSegment[] = [];
-
-                    if (targetType === "material" && targetId && !targetId.startsWith("$")) {
-                        try {
-                            const mat = await apiFetch<{
-                                title: string;
-                                type: string;
-                                directory_id: string | null;
-                                current_version_info?: { file_mime_type?: string; file_name?: string; file_size?: number } | null;
-                            }>(`/materials/${targetId}`);
-                            if (!cancelled) {
-                                itemName = mat.title;
-                                itemType = mat.type;
-                                materialId = targetId;
-                                fileName = mat.current_version_info?.file_name ?? undefined;
-                                fileSize = typeof mat.current_version_info?.file_size === "number" ? mat.current_version_info.file_size : undefined;
-                                mimeType = mat.current_version_info?.file_mime_type ?? undefined;
-
-                                const srcInfo = await resolveDirectoryPath(mat.directory_id, allOperations, rootLabel);
-                                sourcePath = srcInfo.label;
-                                sourceUrl = srcInfo.url;
-                                sourceSegments = srcInfo.segments;
-                            }
-                        } catch { /* ignore */ }
-                    } else if (targetType === "directory" && targetId && !targetId.startsWith("$")) {
-                        try {
-                            const [dir, path] = await Promise.all([
-                                apiFetch<{ name: string; type: string; parent_id: string | null }>(`/directories/${targetId}`).catch(() => null),
-                                apiFetch<{ name: string; slug: string }[]>(`/directories/${targetId}/path`).catch(() => []),
-                            ]);
-                            if (!cancelled) {
-                                itemName = dir?.name || (path.length > 0 ? path[path.length - 1].name : itemName);
-                                itemType = dir?.type || "folder";
-                                directoryId = targetId;
-                                const parentSegs = path.slice(0, -1);
-                                sourcePath = parentSegs.length > 0 ? parentSegs.map((p) => p.name).join(" › ") : rootLabel;
-                                const parentSlugs = parentSegs.map((p) => p.slug).join("/");
-                                sourceUrl = parentSlugs ? `/browse/${parentSlugs}` : "/browse";
-                                sourceSegments = parentSegs.map((p) => ({ name: p.name, slug: p.slug }));
-                            }
-                        } catch { /* ignore */ }
-                    }
-
-                    const destInfo = await resolveDirectoryPath(newParentId, allOperations, rootLabel);
-                    if (cancelled) return;
-
-                    setItemDetails({
-                        itemName,
-                        itemType,
-                        materialId,
-                        directoryId,
-                        fileName,
-                        fileSize,
-                        mimeType,
-                        sourcePath,
-                        sourceUrl,
-                        sourceSegments,
-                        destPath: destInfo.label,
-                        destUrl: destInfo.url,
-                        destSegments: destInfo.segments,
-                        destIsTemp: destInfo.isTemp,
-                    });
-                }
-            } catch {
-                // Silently fallback to basic payload
-            }
-        }
-
-        resolveAll();
-        return () => { cancelled = true; };
-    }, [op, opType, prId, allOperations, rootLabel]);
+    // null: the folder no longer exists. undefined: not known (yet).
+    const location = isCreation ? itemDetails?.destination : itemDetails?.source;
+    const pathOf = (place: typeof location) =>
+        place ? locationLabel(place, rootLabel) : place === null ? t("folderMissing") : t("unknown");
 
     // Handle Quick Preview action
     const handleQuickPreview = async (e?: React.MouseEvent) => {
@@ -615,7 +331,7 @@ function OperationRow({
         try {
             // 1. Try PR preview endpoint
             const res = await apiFetch<{ url: string; file_name?: string; file_mime_type?: string }>(
-                `/pull-requests/${prId}/preview?opIndex=${index}`,
+                operationPreviewPath(prId, index, applied),
             );
             if (res?.url) {
                 setPreviewModal({
@@ -626,6 +342,11 @@ function OperationRow({
                 return;
             }
         } catch {
+            // The current file must never pass for the proposed one.
+            if (rawOp.file_key) {
+                toast.error(t("proposedFileFailed"));
+                return;
+            }
             // 2. Fallback to existing material inline endpoint
             const matId = itemDetails?.materialId || (rawOp.material_id && !String(rawOp.material_id).startsWith("$") ? String(rawOp.material_id) : undefined);
             if (matId) {
@@ -804,24 +525,25 @@ function OperationRow({
                                 {/* Tree path preview */}
                                 {opType === "move_item" && itemDetails && (
                                     <div className="flex items-center gap-1 text-[11px] opacity-80 shrink-0">
-                                        <span className="truncate max-w-[100px]">{itemDetails.sourcePath || t("root")}</span>
+                                        <span className="truncate max-w-[100px]">{pathOf(itemDetails.source)}</span>
                                         <ArrowRight className="h-3 w-3 shrink-0 text-primary" />
-                                        <span className="truncate max-w-[100px] font-medium text-foreground">{itemDetails.destPath || t("root")}</span>
+                                        <span className="truncate max-w-[100px] font-medium text-foreground">{pathOf(itemDetails.destination)}</span>
                                     </div>
                                 )}
 
-                                {opType.startsWith("create_") && itemDetails?.destPath && (
+                                {opType !== "move_item" && location !== undefined && (
                                     <div className="flex items-center gap-1 text-[11px] opacity-80">
                                         <MapPin className="h-3 w-3 shrink-0 opacity-60" />
-                                        <span className="truncate max-w-[180px]">{itemDetails.destPath}</span>
+                                        <span className="truncate max-w-[180px]">{pathOf(location)}</span>
                                     </div>
                                 )}
 
-                                {(opType.startsWith("edit_") || opType.startsWith("delete_")) && itemDetails?.sourcePath && (
-                                    <div className="flex items-center gap-1 text-[11px] opacity-80">
-                                        <MapPin className="h-3 w-3 shrink-0 opacity-60" />
-                                        <span className="truncate max-w-[180px]">{itemDetails.sourcePath}</span>
-                                    </div>
+                                {(detailsQuery.isError || itemDetails?.itemMissing) && (
+                                    // An applied deletion leaves no item behind: only an open one is a problem.
+                                    <span className={`inline-flex items-center gap-1 text-[11px] font-medium ${prStatus === "open" || detailsQuery.isError ? "text-destructive" : ""}`}>
+                                        <AlertCircle className="h-3 w-3 shrink-0" />
+                                        {detailsQuery.isError ? t("detailsFailed") : t("itemMissing")}
+                                    </span>
                                 )}
                             </div>
                         </div>
@@ -1018,25 +740,38 @@ function OperationRow({
                             </div>
 
                             {/* Move Flow */}
-                            {opType === "move_item" ? (
+                            {detailsQuery.isPending ? (
+                                <Loader2 className="h-4 w-4 animate-spin text-muted-foreground" />
+                            ) : detailsQuery.isError ? (
+                                <QueryError
+                                    message={t("detailsFailed")}
+                                    onRetry={() => void detailsQuery.refetch()}
+                                />
+                            ) : opType === "move_item" ? (
                                 <PRMoveTransition
-                                    originPath={itemDetails?.sourcePath}
-                                    originUrl={itemDetails?.sourceUrl}
-                                    destPath={itemDetails?.destPath}
-                                    destUrl={itemDetails?.destUrl}
+                                    originPath={pathOf(itemDetails?.source)}
+                                    originUrl={itemDetails?.source?.url ?? ""}
+                                    destPath={pathOf(itemDetails?.destination)}
+                                    destUrl={itemDetails?.destination?.url ?? ""}
                                     rootLabel={t("root")}
                                     originLabel={t("originLocation")}
                                     destLabel={t("destinationLocation")}
                                 />
                             ) : (
                                 <div className="p-2.5 rounded-lg border bg-background text-xs space-y-1">
-                                    <PRLocationBreadcrumb
-                                        pathSegments={opType.startsWith("create_") ? itemDetails?.destSegments : itemDetails?.sourceSegments}
-                                        pathString={opType.startsWith("create_") ? itemDetails?.destPath : itemDetails?.sourcePath}
-                                        browseUrl={opType.startsWith("create_") ? itemDetails?.destUrl : itemDetails?.sourceUrl}
-                                        rootLabel={t("root")}
-                                        isNewFolder={itemDetails?.destIsTemp}
-                                    />
+                                    {location ? (
+                                        <PRLocationBreadcrumb
+                                            pathSegments={location.segments}
+                                            pathString={pathOf(location)}
+                                            browseUrl={location.url}
+                                            rootLabel={rootLabel}
+                                            isNewFolder={location.isTemp}
+                                        />
+                                    ) : (
+                                        <span className="text-muted-foreground">
+                                            {itemDetails?.itemMissing ? t("itemMissing") : pathOf(location)}
+                                        </span>
+                                    )}
                                 </div>
                             )}
 
@@ -1228,10 +963,14 @@ function PRDetailContent() {
     const tCommon = useTranslations("Common");
     const dateLocale = useDateLocale();
     const user = useAuthStore((state) => state.user);
+    const listSearch = usePRStore((state) => state.listSearch);
     const queryClient = useQueryClient();
     const prQuery = useQuery({
         queryKey: ["pull-requests", id],
         queryFn: ({ signal }) => apiFetch<PullRequestDetail>(`/pull-requests/${id}`, { signal }),
+        // Live events only reach the author: another moderator's decision has to be asked for.
+        refetchInterval: (query) => (query.state.data?.status === "open" ? OPEN_PR_REFRESH_MS : false),
+        refetchOnWindowFocus: true,
     });
     const pr = prQuery.data ?? null;
     const updatePr = (update: (current: PullRequestDetail) => PullRequestDetail) =>
@@ -1246,36 +985,21 @@ function PRDetailContent() {
     const [revertConfirmText, setRevertConfirmText] = useState("");
     const [revertUnderstood, setRevertUnderstood] = useState(false);
     const [expandedItems, setExpandedItems] = useState<string[]>([]);
-    const [previewDirId, setPreviewDirId] = useState<string | null>(null);
-    const [previewPath, setPreviewPath] = useState<string | null>(null);
 
-    const operations: PullRequestOperation[] = useMemo(() => {
-        if (!pr) return [];
-        return pr.status === "approved" && Array.isArray(pr.applied_result) && pr.applied_result.length > 0
-            ? pr.applied_result
-            : Array.isArray(pr.payload)
-                ? pr.payload
-                : [pr.payload] as PullRequestOperation[];
-    }, [pr]);
+    const { operations, applied } = useMemo(
+        () => (pr ? displayedOperations<PullRequestOperation>(pr) : { operations: [], applied: false }),
+        [pr],
+    );
 
-    const tRoot = t("root");
-    useEffect(() => {
-        if (!pr) return;
-        for (const op of operations) {
-            const rawOp = op as unknown as Record<string, unknown>;
-            const dirId = (rawOp.directory_id ?? rawOp.parent_id) as string | undefined;
-            if (dirId && typeof dirId === "string" && !dirId.startsWith("$")) {
-                setPreviewDirId(dirId);
-                return;
-            }
-        }
-    }, [pr, operations]);
-
-    useEffect(() => {
-        if (previewDirId) {
-            resolveDirectoryPath(previewDirId, operations, tRoot).then((info) => setPreviewPath(info.url));
-        }
-    }, [previewDirId, tRoot, operations]);
+    // The library button opens the first existing folder the contribution touches.
+    const previewDirId = operations
+        .map((op) => op.directory_id ?? op.parent_id)
+        .find((dirId) => dirId && !dirId.startsWith("$"));
+    const previewPath = useQuery({
+        queryKey: ["directories", previewDirId, "location"],
+        queryFn: ({ signal }) => resolveLocation(previewDirId, [], signal),
+        enabled: !!previewDirId,
+    }).data?.url;
 
     const allItemValues = useMemo(() => operations.map((_, i) => `op-${i}`), [operations]);
     const allExpanded = useMemo(() => expandedItems.length === allItemValues.length, [expandedItems, allItemValues]);
@@ -1284,9 +1008,12 @@ function PRDetailContent() {
         setActing("approve");
         try {
             await apiFetch(`/pull-requests/${id}/approve`, { method: "POST" });
-            updatePr((prev) => ({ ...prev, status: "approved" }));
             toast.success(t("publishedToast"));
+            // Approval stores the list of applied operations: show that one.
+            const { isError } = await prQuery.refetch();
+            if (isError) updatePr((prev) => ({ ...prev, status: "approved" }));
         } catch (e) {
+            void prQuery.refetch();
             toast.error(e instanceof Error ? e.message : t("publishFailed"));
         } finally {
             setActing(null);
@@ -1306,6 +1033,7 @@ function PRDetailContent() {
             setRejectReason("");
             toast(t("rejectedToast"));
         } catch (e) {
+            void prQuery.refetch();
             toast.error(e instanceof Error ? e.message : t("rejectFailed"));
         } finally {
             setActing(null);
@@ -1320,6 +1048,7 @@ function PRDetailContent() {
             updatePr((prev) => ({ ...prev, status: "cancelled" }));
             toast.success(t("cancelledToast"));
         } catch (e) {
+            void prQuery.refetch();
             toast.error(e instanceof Error ? e.message : t("cancelFailed"));
         } finally {
             setActing(null);
@@ -1336,6 +1065,7 @@ function PRDetailContent() {
             setRevertUnderstood(false);
             toast.success(t("revertedToast"));
         } catch (e) {
+            void prQuery.refetch();
             toast.error(e instanceof Error ? e.message : t("revertFailed"));
         } finally {
             setActing(null);
@@ -1362,7 +1092,7 @@ function PRDetailContent() {
                 <XCircle className="h-10 w-10" />
                 <p className="text-sm">{t("notFound")}</p>
                 <Button variant="ghost" size="sm" asChild>
-                    <Link href="/pull-requests">← {t("backToList")}</Link>
+                    <Link href={`/pull-requests${listSearch}`}>← {t("backToList")}</Link>
                 </Button>
             </div>
         );
@@ -1388,9 +1118,8 @@ function PRDetailContent() {
         ? getInitials(pr.author.display_name)
         : "?";
 
-    const updatedDate = new Date(pr.updated_at);
-    const expiresDate = new Date(updatedDate.getTime() + 7 * 24 * 60 * 60 * 1000);
-    const isExpiringSoon = pr.status === "open" && (expiresDate.getTime() - openedAt < 24 * 60 * 60 * 1000);
+    const expiresDate = pr.expires_at ? new Date(pr.expires_at) : null;
+    const isExpiringSoon = !!expiresDate && expiresDate.getTime() - openedAt < 24 * 60 * 60 * 1000;
 
     const isApproved = pr.status === "approved";
     const previewUrl = isApproved
@@ -1400,7 +1129,7 @@ function PRDetailContent() {
     return (
         <div className="container mx-auto max-w-5xl space-y-6 px-4 py-6 pb-36 sm:px-6 sm:py-8 sm:pb-12 lg:px-8">
             <Link
-                href="/pull-requests"
+                href={`/pull-requests${listSearch}`}
                 className="inline-flex items-center gap-1.5 text-xs font-medium text-muted-foreground hover:text-foreground transition-colors bg-muted/50 hover:bg-muted px-3 py-1.5 rounded-xl w-fit"
             >
                 <ArrowLeft className="h-3.5 w-3.5" />
@@ -1531,19 +1260,17 @@ function PRDetailContent() {
                                 }),
                             })}
                         </span>
-                        {pr.status === "open" && (
+                        {expiresDate && (
                             <>
                                 <span className="text-muted-foreground">·</span>
                                 <span className={`flex items-center gap-1 text-xs ${isExpiringSoon ? "text-amber-600 font-medium" : "text-muted-foreground"}`}>
                                     <Clock className="h-3 w-3" />
-                                    {isExpiringSoon
-                                        ? t("expiresSoon", {
-                                            time: formatDistanceToNow(expiresDate, {
-                                                addSuffix: true,
-                                                locale: dateLocale,
-                                            }),
-                                        })
-                                        : t("expiresDefault")}
+                                    {t(isExpiringSoon ? "expiresSoon" : "expiresDefault", {
+                                        time: formatDistanceToNow(expiresDate, {
+                                            addSuffix: true,
+                                            locale: dateLocale,
+                                        }),
+                                    })}
                                 </span>
                             </>
                         )}
@@ -1718,6 +1445,7 @@ function PRDetailContent() {
                             prStatus={pr.status}
                             index={i}
                             allOperations={operations}
+                            applied={applied}
                         />
                     ))}
                 </Accordion>
@@ -1734,7 +1462,7 @@ function PRDetailContent() {
             </div>
 
             {/* Reject Dialog */}
-            <Dialog open={showRejectDialog} onOpenChange={(open) => { setShowRejectDialog(open); if (!open) setRejectReason(""); }}>
+            <Dialog open={showRejectDialog && pr.status === "open"} onOpenChange={(open) => { setShowRejectDialog(open); if (!open) setRejectReason(""); }}>
                 <DialogContent className="sm:max-w-md">
                     <DialogHeader>
                         <DialogTitle>{t("rejectTitle")}</DialogTitle>
@@ -1773,7 +1501,7 @@ function PRDetailContent() {
             </Dialog>
 
             {/* Cancel Dialog */}
-            <Dialog open={showCancelDialog} onOpenChange={setShowCancelDialog}>
+            <Dialog open={showCancelDialog && pr.status === "open"} onOpenChange={setShowCancelDialog}>
                 <DialogContent className="sm:max-w-md">
                     <DialogHeader>
                         <DialogTitle>{t("cancelTitle")}</DialogTitle>

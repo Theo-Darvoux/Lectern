@@ -3,13 +3,12 @@
 from __future__ import annotations
 
 import json
-import re
 import uuid
 from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from sqlalchemy import text
+from sqlalchemy import Connection, DateTime, inspect, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.services.backup.limits import BACKUP_MAX_TABLE_ROWS, BACKUP_TABLE_MAX_BYTES
@@ -69,23 +68,37 @@ _SELF_REF_FK: dict[str, tuple[str, str]] = {
     "pr_comments": ("parent_id", "id"),
 }
 
-# pull_request cross-refs are inserted as NULL then updated to avoid circular FK issues.
-_PR_DEFERRED_COLS = ("reverts_pr_id", "reverted_by_pr_id")
+# Self-references the sort above cannot order (a second one, or a cycle): inserted
+# as NULL, then set once every row of the table exists.
+_DEFERRED_SELF_REFS: dict[str, tuple[str, ...]] = {
+    "pull_requests": ("reverts_pr_id", "reverted_by_pr_id"),
+    "annotations": ("reply_to_id",),
+}
 
-# SQLite stores UUIDs as 32-char hex without dashes.
-_BARE_UUID_RE = re.compile(r"^[0-9a-f]{32}$", re.IGNORECASE)
-_ISO_DT_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T")
+# Column name → whether it holds a timestamp, for each table of the live schema.
+TableColumns = dict[str, dict[str, bool]]
+
+
+async def read_table_columns(db: AsyncSession) -> TableColumns:
+    """Read the columns from the database: during a restore, its schema can be older
+    than the models."""
+
+    def read(connection: Connection) -> TableColumns:
+        inspector = inspect(connection)
+        return {
+            table: {
+                column["name"]: isinstance(column["type"], DateTime)
+                for column in inspector.get_columns(table)
+            }
+            for table in inspector.get_table_names()
+        }
+
+    return await (await db.connection()).run_sync(read)
 
 
 def _serialize_value(v: Any) -> Any:
     if isinstance(v, uuid.UUID):
         return str(v)
-    if isinstance(v, str) and _BARE_UUID_RE.match(v):
-        # SQLite stores UUID columns as 32-char hex without dashes.
-        try:
-            return str(uuid.UUID(v))
-        except ValueError:
-            pass
     if isinstance(v, datetime):
         return v.isoformat()
     return v
@@ -95,25 +108,24 @@ def _serialize_row(row: dict[str, Any]) -> dict[str, Any]:
     return {k: _serialize_value(v) for k, v in row.items()}
 
 
-def _deserialize_value(v: Any) -> Any:
-    """Convert JSON strings to datetime where appropriate.
+def _deserialize_row(
+    table_name: str, row: dict[str, Any], columns: dict[str, bool]
+) -> dict[str, Any]:
+    """Convert the ISO strings of timestamp columns, and only those, to datetime.
 
-    UUID strings are intentionally kept as strings: SQLite doesn't accept
-    uuid.UUID objects in bound parameters, and PostgreSQL accepts string UUIDs
-    via implicit text→uuid casting in parameterized queries.
+    UUID strings stay strings: both SQLite and asyncpg accept them.
     """
-    if not isinstance(v, str):
-        return v
-    if _ISO_DT_RE.match(v):
-        try:
-            return datetime.fromisoformat(v)
-        except ValueError:
-            pass
-    return v
-
-
-def _deserialize_row(row: dict[str, Any]) -> dict[str, Any]:
-    return {k: _deserialize_value(v) for k, v in row.items()}
+    unknown = row.keys() - columns.keys()
+    if unknown:
+        raise ValueError(
+            f"Backup table {table_name!r} has columns the database does not: {sorted(unknown)}. "
+            "The backup was made on another schema: pass its Alembic revision with "
+            "--schema-revision"
+        )
+    return {
+        k: datetime.fromisoformat(v) if columns[k] and isinstance(v, str) else v
+        for k, v in row.items()
+    }
 
 
 async def dump_table_to_path(
@@ -189,40 +201,28 @@ def _build_insert(table_name: str, row: dict[str, Any]) -> tuple[str, dict[str, 
     return f'INSERT INTO "{table_name}" ({cols}) VALUES ({placeholders})', params
 
 
-async def restore_table(db: AsyncSession, table_name: str, rows: list[dict[str, Any]]) -> None:
-    if not rows:
-        return
-
-    deserialized = [_deserialize_row(r) for r in rows]
+async def restore_table(
+    db: AsyncSession, table_name: str, rows: list[dict[str, Any]], columns: dict[str, bool]
+) -> None:
+    rows = [_deserialize_row(table_name, row, columns) for row in rows]
 
     if table_name in _SELF_REF_FK:
         fk_col, pk_col = _SELF_REF_FK[table_name]
-        deserialized = _topological_sort(deserialized, pk_col, fk_col)
+        rows = _topological_sort(rows, pk_col, fk_col)
 
-    if table_name == "pull_requests":
-        # Insert PRs with circular self-refs nulled, update them after.
-        deferred: dict[str, dict[str, Any]] = {}
-        cleaned: list[dict[str, Any]] = []
-        for row in deserialized:
-            refs = {c: row[c] for c in _PR_DEFERRED_COLS if row.get(c) is not None}
-            if refs:
-                deferred[str(row["id"])] = refs
-            cleaned.append({k: (None if k in _PR_DEFERRED_COLS else v) for k, v in row.items()})
-
-        for row in cleaned:
-            sql, params = _build_insert(table_name, row)
-            await db.execute(text(sql), params)
-
-        for pr_id, refs in deferred.items():
-            set_clause = ", ".join(f'"{c}" = :p_{c}' for c in refs)
-            up_params: dict[str, Any] = {f"p_{c}": v for c, v in refs.items()}
-            up_params["p_id"] = pr_id  # string UUID — both SQLite and PostgreSQL accept this
-            await db.execute(
-                text(f'UPDATE "pull_requests" SET {set_clause} WHERE "id" = :p_id'),
-                up_params,
-            )
-        return
-
-    for row in deserialized:
+    deferred_cols = _DEFERRED_SELF_REFS.get(table_name, ())
+    deferred: list[tuple[str, dict[str, Any]]] = []
+    for row in rows:
+        refs = {c: row[c] for c in deferred_cols if row.get(c) is not None}
+        if refs:
+            deferred.append((row["id"], refs))
+            row = {**row, **dict.fromkeys(refs)}
         sql, params = _build_insert(table_name, row)
         await db.execute(text(sql), params)
+
+    for row_id, refs in deferred:
+        set_clause = ", ".join(f'"{c}" = :p_{c}' for c in refs)
+        await db.execute(
+            text(f'UPDATE "{table_name}" SET {set_clause} WHERE "id" = :p_id'),  # noqa: S608
+            {"p_id": row_id, **{f"p_{c}": v for c, v in refs.items()}},
+        )

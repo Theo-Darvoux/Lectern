@@ -698,7 +698,8 @@
     "writeAnAnnotation": "Écrire une annotation...",
     "failedToSubmit": "Échec de l'envoi",
     "shiftEnterForNewLine": "Maj+Entrée pour une nouvelle ligne",
-    "replyCount": "{count, plural, =1 {1 réponse} other {# réponses}}"
+    "replyCount": "{count, plural, =1 {1 réponse} other {# réponses}}",
+    "deleteFailed": "Impossible de supprimer l'annotation"
   },
   "GlobalDropZone": {
     "root": "Racine",
@@ -840,7 +841,8 @@
     "characterLimit": "Le commentaire dépasse la limite de {limit} caractères",
     "failedToPost": "Échec de l'envoi du commentaire",
     "failedToEdit": "Échec de la modification du commentaire",
-    "failedToDelete": "Échec de la suppression du commentaire"
+    "failedToDelete": "Échec de la suppression du commentaire",
+    "anonymous": "Auteur anonyme"
   },
   "PRs": {
     "contributions": "Contributions",
@@ -973,7 +975,12 @@
     "changes": "Modifications",
     "submitted": "soumis {time}",
     "expiresSoon": "Expire {time}",
-    "expiresDefault": "Expire dans 7 jours si non examiné",
+    "expiresDefault": "Expire {time} si non examiné",
+    "detailsFailed": "Les détails de cet élément n'ont pas pu être chargés.",
+    "itemMissing": "Cet élément n'existe plus.",
+    "folderMissing": "Dossier supprimé",
+    "unknown": "Inconnu",
+    "proposedFileFailed": "Le fichier proposé n'a pas pu être affiché.",
     "proposedChanges": "Modifications proposées",
     "changeCount": "{count, plural, =1 {# modification} other {# modifications}}",
     "collapseAll": "Tout réduire",
@@ -989,8 +996,8 @@
     "cancelContribution": "Annuler la contribution",
     "revertTitle": "Annuler (revert) cette contribution",
     "revertDesc": "Cela annulera toutes les opérations de cette contribution. Les éléments créés seront supprimés, les éléments supprimés seront restaurés, et les modifications seront annulées.",
-    "revertWarning": "Toute modification apportée aux éléments concernés après l'approbation de cette contribution sera également perdue. Cette action est irréversible.",
-    "revertUnderstood": "Je comprends que cette annulation est permanente et peut affecter les changements ultérieurs.",
+    "revertWarning": "Si une contribution plus récente a modifié les mêmes éléments, l'annulation est refusée : annulez d'abord la plus récente. Cette action est irréversible.",
+    "revertUnderstood": "Je comprends que cette annulation est permanente.",
     "revertConfirmLabel": "Tapez {text} pour confirmer",
     "revertConfirmText": "ANNULER",
     "revertGrace": "Annulable pendant {time}",
@@ -1092,11 +1099,8 @@
       "empty": "Ce notebook ne contient aucune cellule.",
       "imageOutput": "Résultat du notebook"
     },
-    "videoTitle": "Lecteur Vidéo",
     "videoNotSupported": "Votre navigateur ne supporte pas la balise vidéo.",
     "audioNotSupported": "Votre navigateur ne supporte pas l'élément audio.",
-    "preparingAudio": "Préparation du moteur audio",
-    "analyzingFrequencies": "Analyse des fréquences et construction de la forme d'onde...",
     "waveformAnalysis": "Analyse de la forme d'onde",
     "csv": {
       "truncated": "Le fichier dépasse 10 Mo — seules les {rows} premières lignes sont affichées. Téléchargez pour voir le fichier complet.",
@@ -1154,7 +1158,9 @@
     "rotateCcw": "Pivoter de -90°",
     "rotateCw": "Pivoter de +90°",
     "epub": {
-      "renderFailed": "Impossible d'afficher cet EPUB."
+      "renderFailed": "Impossible d'afficher cet EPUB.",
+      "previousChapter": "Chapitre précédent",
+      "nextChapter": "Chapitre suivant"
     }
   },
   "MissingImage": {
@@ -1309,6 +1315,8 @@
   },
   "FileEdit": {
     "tooLargeToEdit": "Ce fichier dépasse 10 Mo : il ne peut pas être modifié ici. Remplacez le fichier à la place.",
+    "discardTitle": "Abandonner ces modifications ?",
+    "discardDescription": "Ce que vous avez saisi sera définitivement perdu.",
     "title": "Modifier {type}",
     "description": "Modification de {name}. Les changements peuvent être ajoutés au brouillon ou soumis directement.",
     "editText": "Modifier le texte",
@@ -2259,6 +2267,7 @@
       "export": "Exporter CSV",
       "confirmReject": "Rejeter les comptes sélectionnés ? Les comptes en attente seront supprimés.",
       "confirmDelete": "Supprimer les comptes sélectionnés ? Cette action est définitive.",
+      "confirmSetRole": "Donner le rôle {role} à {count, plural, one {# compte} other {# comptes}} ?",
       "confirmTitle": "Confirmer l'action en masse",
       "updated": "{count, plural, one {# compte mis à jour} other {# comptes mis à jour}}",
       "skipped": "{count, plural, one {# compte ignoré} other {# comptes ignorés}}",
@@ -2336,8 +2345,8 @@
       "deleteChapter": "Supprimer le chapitre",
       "deleteQuestion": "Supprimer la question",
       "deleteAnswer": "Supprimer la réponse",
-      "maxAnswers": "Maximum 4 réponses par question",
-      "maxQuestions": "Maximum 100 questions",
+      "maxAnswers": "Maximum {max} réponses par question",
+      "maxQuestions": "Maximum {max} questions",
       "maxChapters": "Maximum 20 chapitres",
       "addImage": "Ajouter une image",
       "imageTooLarge": "Image trop volumineuse, même après compression. Essayez une image plus petite.",
@@ -2348,7 +2357,8 @@
       "moodleImported": "Import Moodle réussi",
       "moodleApplied": "Import Moodle appliqué",
       "importFailed": "Erreur lors de l'import",
-      "defaultChapter": "Chapitre {number}"
+      "defaultChapter": "Chapitre {number}",
+      "moodleSkipped": "Import incomplet : {questions, plural, =0 {aucune question ignorée} one {# question ignorée} other {# questions ignorées}}, {images, plural, =0 {aucune image ignorée} one {# image ignorée} other {# images ignorées}}. Seules les questions à choix avec au moins une réponse sont importées, dans la limite d'un QCM."
     },
     "viewer": {
       "chapter": "Chapitre",
@@ -2383,6 +2393,13 @@
       "delete": "Supprimer",
       "deleteTitle": "Supprimer le brouillon ?",
       "deleteDescription": "Le brouillon « {title} » sera définitivement supprimé des modifications en attente."
+    },
+    "autosave": {
+      "restored": "Vos modifications non enregistrées du {date} ont été récupérées.",
+      "outdated": "Ce QCM a changé depuis : ces modifications ne pourront pas être approuvées telles quelles. Recopiez-les après être reparti de la version enregistrée.",
+      "discard": "Repartir de la version enregistrée",
+      "discardTitle": "Abandonner ces modifications ?",
+      "discardDescription": "Les modifications récupérées seront définitivement perdues."
     }
   },
   "Tutorials": {

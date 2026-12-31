@@ -4,7 +4,7 @@ from fastapi import APIRouter, Depends, Query
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.database.database import get_db
-from app.dependencies.auth import OnboardedUser, require_moderator
+from app.dependencies.auth import CurrentUser, require_moderator
 from app.dependencies.pagination import PaginationParams
 from app.models.user import User
 from app.schemas.common import PaginatedResponse
@@ -18,7 +18,7 @@ router = APIRouter(prefix="/api/flags", tags=["flags"])
 @router.post("", response_model=FlagOut, status_code=201)
 async def add_flag(
     data: FlagCreateIn,
-    user: OnboardedUser,
+    user: CurrentUser,
     db: Annotated[AsyncSession, Depends(get_db)],
 ) -> FlagOut:
     flag = await create_flag(

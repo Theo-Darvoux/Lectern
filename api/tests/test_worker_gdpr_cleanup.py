@@ -18,6 +18,7 @@ import uuid
 from datetime import UTC, datetime, timedelta
 from unittest.mock import AsyncMock, patch
 
+import pytest
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -147,3 +148,81 @@ async def test_hard_delete_defers_owned_avatar_removal_until_database_commit(
 
     delete.assert_not_awaited()
     assert ("delete_storage_objects", [user.avatar_url]) in db_session.info[PostCommitKey.JOBS]
+
+
+async def test_one_failing_account_does_not_stop_the_others(db_session: AsyncSession) -> None:
+    broken = await _make_user(db_session, deleted_at=_past(GDPR_RETENTION_DAYS + 1))
+    other = await _make_user(db_session, deleted_at=_past(GDPR_RETENTION_DAYS + 1))
+    purged: list[uuid.UUID] = []
+
+    async def purge(db: AsyncSession, user: User) -> None:
+        if user.id == broken.id:
+            raise RuntimeError("boom")
+        purged.append(user.id)
+
+    with (
+        patch("app.workers.gdpr_cleanup.hard_delete_user", side_effect=purge),
+        pytest.raises(RuntimeError, match="1 of 2"),
+    ):
+        await gdpr_cleanup({})
+
+    assert purged == [other.id]
+
+
+async def test_hard_delete_withdraws_likes_and_refreshes_search(db_session: AsyncSession) -> None:
+    from app.core.database.post_commit import PostCommitKey
+    from app.models.directory import Directory, DirectoryLike, DirectoryType
+    from app.models.material import Material, MaterialLike
+    from app.services.account_data import hard_delete_user
+
+    user = await _make_user(db_session)
+    directory = Directory(name="Maths", slug="maths", type=DirectoryType.FOLDER, like_count=2)
+    db_session.add(directory)
+    await db_session.flush()
+    written, liked = (
+        Material(title=t, slug=t, type="document", directory_id=directory.id, like_count=n)
+        for t, n in (("written", 0), ("liked", 3))
+    )
+    written.author_id = user.id
+    db_session.add_all([written, liked])
+    await db_session.flush()
+    db_session.add_all(
+        [
+            MaterialLike(user_id=user.id, material_id=liked.id),
+            DirectoryLike(user_id=user.id, directory_id=directory.id),
+        ]
+    )
+    await db_session.flush()
+    db_session.info[PostCommitKey.JOBS] = []
+
+    await hard_delete_user(db_session, user)
+
+    await db_session.refresh(liked)
+    await db_session.refresh(directory)
+    assert (liked.like_count, directory.like_count) == (2, 1)
+    jobs = db_session.info[PostCommitKey.JOBS]
+    assert ("index_materials_batch", [str(written.id)]) in jobs
+    assert ("index_materials_batch", [str(liked.id)]) in jobs
+    assert ("index_directories_batch", [str(directory.id)]) in jobs
+
+
+async def test_renaming_refreshes_the_authors_documents_in_search(
+    db_session: AsyncSession,
+) -> None:
+    from app.core.database.post_commit import PostCommitKey
+    from app.models.material import Material
+    from app.services.user import update_user_profile
+
+    user = await _make_user(db_session)
+    named = Material(title="Named", slug="named", type="document", author_id=user.id)
+    hidden = Material(
+        title="Hidden", slug="hidden", type="document", author_id=user.id, is_anonymous=True
+    )
+    db_session.add_all([named, hidden])
+    await db_session.flush()
+    db_session.info[PostCommitKey.JOBS] = []
+
+    await update_user_profile(db_session, user, display_name="Test")
+    assert db_session.info[PostCommitKey.JOBS] == []
+    await update_user_profile(db_session, user, display_name="Renamed")
+    assert db_session.info[PostCommitKey.JOBS] == [("index_materials_batch", [str(named.id)])]

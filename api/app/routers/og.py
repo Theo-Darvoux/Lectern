@@ -44,9 +44,12 @@ SitePath = Annotated[str, Query(max_length=1024, pattern=r"^/")]
 async def _resolve_resource(db: AsyncSession, path: str) -> tuple[str, str | None, str, str] | None:
     """Best-effort per-resource (title, description, badge, footer_tags) for a known route.
 
-    Resolved as an anonymous viewer would see it, so private resources simply
-    fall through to site branding. Any failure returns None (fall back).
+    Resolved as an anonymous visitor would see it: nothing while guest access is off,
+    and private resources fall through to site branding. Any failure returns None.
     """
+    if not settings.guest_access_enabled:
+        return None
+
     segments = [s for s in path.strip("/").split("/") if s]
     if not segments:
         return None

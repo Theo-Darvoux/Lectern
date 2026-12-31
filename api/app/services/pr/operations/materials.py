@@ -14,7 +14,6 @@ from app.core.events.coalesce import JobKind
 from app.models.directory import Directory
 from app.models.material import Material, MaterialVersion
 from app.models.pull_request import PullRequest
-from app.models.tag import Tag
 from app.services.pr.contracts import ForwardOperation
 from app.services.pr.hierarchy import (
     acquire_directory_tree_lock,
@@ -22,14 +21,21 @@ from app.services.pr.hierarchy import (
     enqueue_index_once,
     unique_material_slug,
 )
-from app.services.pr.payload import resolve
+from app.services.pr.payload import edited_fields, resolve
 from app.services.pr.versions import _make_version_for_file
-from app.services.tag import get_or_create_tags, prune_orphan_tags
+from app.services.tag import prune_orphan_tags, resolve_tags
 
 
-async def soft_delete_material_tree(db: AsyncSession, mat: Material) -> None:
-    """Soft-delete a material and all its attachments."""
-    now = datetime.now(UTC)
+def _inline_attachment_id(material_id: uuid.UUID, index: int) -> uuid.UUID:
+    """Id of the nth `attachments` entry, so that a revert can tell it from later ones."""
+    return uuid.uuid5(material_id, f"attachment-{index}")
+
+
+async def soft_delete_material_tree(
+    db: AsyncSession, mat: Material, now: datetime | None = None
+) -> None:
+    """Soft-delete a material and all its attachments, with the same `deleted_at`."""
+    now = now or datetime.now(UTC)
     mat.deleted_at = now
 
     broadcasts = db.info.setdefault(PostCommitKey.SSE, [])
@@ -40,9 +46,7 @@ async def soft_delete_material_tree(db: AsyncSession, mat: Material) -> None:
     )
 
     versions = await db.scalars(
-        select(MaterialVersion)
-        .where(MaterialVersion.material_id == mat.id)
-        .execution_options(include_deleted=True)
+        select(MaterialVersion).where(MaterialVersion.material_id == mat.id)
     )
     for v in versions:
         v.deleted_at = now
@@ -54,9 +58,7 @@ async def soft_delete_material_tree(db: AsyncSession, mat: Material) -> None:
         att.deleted_at = now
         broadcasts.append((str(att.id), {"type": "material_deleted"}))
         att_versions = await db.scalars(
-            select(MaterialVersion)
-            .where(MaterialVersion.material_id == att.id)
-            .execution_options(include_deleted=True)
+            select(MaterialVersion).where(MaterialVersion.material_id == att.id)
         )
         for av in att_versions:
             av.deleted_at = now
@@ -70,13 +72,7 @@ class CreateMaterial(ForwardOperation):
         pr: PullRequest,
         id_map: dict[str, uuid.UUID],
     ) -> uuid.UUID:
-        tags = op.get("tags", [])
-        await get_or_create_tags(db, tags)
-        normalized = [t.strip().lower() for t in tags if t.strip()]
-        tag_objs = []
-        if normalized:
-            tag_result = await db.execute(select(Tag).where(Tag.name.in_(normalized)))
-            tag_objs = list(tag_result.scalars().all())
+        tag_objs = await resolve_tags(db, op.get("tags", []))
 
         mat_id = uuid.uuid4()
         directory_id = resolve(
@@ -96,12 +92,14 @@ class CreateMaterial(ForwardOperation):
         )
         if parent_material_id is not None:
             parent_mat = await db.scalar(
-                select(Material.id).where(
+                select(Material).where(
                     Material.id == parent_material_id, Material.deleted_at.is_(None)
                 )
             )
             if parent_mat is None:
                 raise NotFoundError("Parent material not found")
+            # An attachment is always in the directory of its document.
+            directory_id = parent_mat.directory_id
 
         slug = await unique_material_slug(db, directory_id, op["title"])
         m = Material(
@@ -138,13 +136,12 @@ class CreateMaterial(ForwardOperation):
                 is_anonymous=pr.is_anonymous,
             )
 
-        for att in op.get("attachments") or []:
-            att_tags = att.get("tags", [])
-            await get_or_create_tags(db, att_tags)
-            att_slug = await unique_material_slug(db, None, att["title"])
+        for index, att in enumerate(op.get("attachments") or []):
+            att_tags = await resolve_tags(db, att.get("tags", []))
+            att_slug = await unique_material_slug(db, directory_id, att["title"])
             att_m = Material(
-                id=uuid.uuid4(),
-                directory_id=None,
+                id=_inline_attachment_id(m.id, index),
+                directory_id=directory_id,
                 title=att["title"],
                 slug=att_slug,
                 type=att["type"],
@@ -156,6 +153,7 @@ class CreateMaterial(ForwardOperation):
             )
             db.add(att_m)
             await db.flush()
+            enqueue_index_once(db, JobKind.INDEX_MATERIAL, att_m.id)
 
             if att.get("file_key"):
                 await _make_version_for_file(
@@ -203,7 +201,16 @@ class CreateMaterial(ForwardOperation):
         return None
 
     def reverse(self, enriched: dict[str, typing.Any]) -> dict[str, typing.Any]:
-        return {"op": "delete_material", "material_id": enriched.get("result_id")}
+        reverse: dict[str, typing.Any] = {
+            "op": "delete_material",
+            "material_id": enriched.get("result_id"),
+        }
+        if attachments := enriched.get("attachments"):
+            material_id = uuid.UUID(str(enriched["result_id"]))
+            reverse["attachment_ids"] = [
+                str(_inline_attachment_id(material_id, index)) for index in range(len(attachments))
+            ]
+        return reverse
 
 
 class EditMaterial(ForwardOperation):
@@ -233,10 +240,7 @@ class EditMaterial(ForwardOperation):
         if op.get("description") is not None:
             mat.description = op["description"]
         if op.get("tags") is not None:
-            await get_or_create_tags(db, op["tags"])
-            normalized = [t.strip().lower() for t in op["tags"] if t.strip()]
-            tag_result = await db.execute(select(Tag).where(Tag.name.in_(normalized)))
-            mat.tags = list(tag_result.scalars().all())
+            mat.tags = await resolve_tags(db, op["tags"])
             await db.flush()
             await prune_orphan_tags(db)
         if op.get("metadata") is not None:
@@ -333,6 +337,8 @@ class EditMaterial(ForwardOperation):
             "op": "edit_material",
             "material_id": enriched.get("result_id"),
             "pre_state": enriched.get("pre_state"),
+            "edited": edited_fields(enriched, "title", "type", "description", "metadata", "tags"),
+            "added_version": bool(enriched.get("file_key")),
         }
 
 

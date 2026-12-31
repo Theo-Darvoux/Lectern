@@ -1,17 +1,21 @@
+import asyncio
 import logging
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
+from typing import Annotated
 
-from fastapi import FastAPI, Request, Response
+from fastapi import Depends, FastAPI, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.openapi.docs import get_swagger_ui_html
 from slowapi.errors import RateLimitExceeded
+from sqlalchemy import text
 from starlette.responses import HTMLResponse, JSONResponse
 from uvicorn.middleware.proxy_headers import ProxyHeadersMiddleware
 
 from app.config import settings
 from app.core.common.exceptions import AppError
+from app.core.database.redis import RedisClient, get_redis
 from app.core.events.limiter import limiter
 from app.core.http.body_limit import RequestBodyLimitMiddleware
 from app.core.observability.telemetry import instrument_fastapi, setup_telemetry
@@ -283,20 +287,46 @@ async def log_requests(
     return response
 
 
+# Below the 5 s timeout of the container healthcheck in compose.yaml.
+_HEALTH_CHECK_TIMEOUT_SECONDS = 3.0
+
+
+async def _responds(probe: Callable[[], Awaitable[object]]) -> bool:
+    # Not asyncio.timeout: a cancelled query first tries to close its connection, which
+    # hangs as long as a frozen database does.
+    task = asyncio.ensure_future(probe())
+    done, _pending = await asyncio.wait({task}, timeout=_HEALTH_CHECK_TIMEOUT_SECONDS)
+    if not done:
+        task.cancel()
+        logger.warning("Health check timed out")
+        return False
+    if error := task.exception():
+        logger.warning("Health check failed: %s: %s", type(error).__name__, error)
+        return False
+    return True
+
+
 @app.get("/api/health", response_model=HealthResponse, tags=["health"])
-async def health() -> HealthResponse:
+async def health(response: Response) -> HealthResponse:
+    """Answer 503 when the database, Redis or the job queue client is unavailable."""
+    from app.core.database import database
     from app.core.database.redis import arq_pool, redis_client
 
-    redis_ok = False
-    try:
-        await redis_client.ping()
-        redis_ok = True
-    except Exception:
-        pass
+    async def query_database() -> None:
+        async with database.async_session_factory() as session:
+            await session.execute(text("SELECT 1"))
+
+    database_ok, redis_ok = await asyncio.gather(
+        _responds(query_database), _responds(redis_client.ping)
+    )
+    healthy = database_ok and redis_ok and arq_pool is not None
+    if not healthy:
+        response.status_code = 503
 
     return HealthResponse(
-        status="ok" if redis_ok and arq_pool else "degraded",
+        status="ok" if healthy else "degraded",
         details={
+            "database": "connected" if database_ok else "disconnected",
             "redis": "connected" if redis_ok else "disconnected",
             "arq_pool": "initialized" if arq_pool else "not_initialized",
         },
@@ -304,15 +334,15 @@ async def health() -> HealthResponse:
 
 
 @app.get("/metrics", include_in_schema=False)
-async def metrics(request: Request) -> Response:
-    """Prometheus metrics scrape endpoint.
+async def metrics(request: Request, redis: Annotated[RedisClient, Depends(get_redis)]) -> Response:
+    """Prometheus metrics scrape endpoint, for this process and every worker.
 
     Protected by a bearer token when ``METRICS_TOKEN`` is set in config.
     Leave unset (default) for unauthenticated scraping inside private networks.
     """
-    from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
+    from prometheus_client import CONTENT_TYPE_LATEST
 
-    from app.core.observability.metrics import REGISTRY
+    from app.core.observability.worker_metrics import render_metrics
 
     if settings.metrics_token:
         import hmac
@@ -321,8 +351,7 @@ async def metrics(request: Request) -> Response:
         if not hmac.compare_digest(token, settings.metrics_token):
             return Response(status_code=403, content="Forbidden")
 
-    data = generate_latest(REGISTRY)
-    return Response(content=data, media_type=CONTENT_TYPE_LATEST)
+    return Response(content=await render_metrics(redis), media_type=CONTENT_TYPE_LATEST)
 
 
 @app.get("/api/openapi.json", include_in_schema=False)

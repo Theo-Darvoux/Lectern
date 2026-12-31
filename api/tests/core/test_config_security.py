@@ -10,6 +10,7 @@ def _production_settings(**overrides: object) -> Settings:
     values: dict[str, object] = {
         "environment": "production",
         "secret_key": "j" * 32,
+        "database_url": "postgresql+asyncpg://lectern:production-password@postgres/lectern",
         "meili_master_key": "production-meili-key",
         "eurooffice_jwt_secret": "o" * 32,
         "eurooffice_file_token_secret": "f" * 32,
@@ -34,6 +35,13 @@ def _production_settings(**overrides: object) -> Settings:
             "short",
             "EUROOFFICE_FILE_TOKEN_SECRET must contain at least 32 bytes",
         ),
+        (
+            "database_url",
+            "postgresql+asyncpg://lectern:lectern_dev_password@postgres/lectern",
+            "DATABASE_URL uses an example password",
+        ),
+        ("meili_master_key", "change-me-to-a-random-key", "MEILI_MASTER_KEY must be set"),
+        ("dev_login_code_enabled", True, "DEV_LOGIN_CODE_ENABLED is forbidden"),
         ("s3_access_key", "minioadmin", "development credentials are forbidden"),
         ("s3_secret_key", "minioadmin", "development credentials are forbidden"),
         (
@@ -50,7 +58,7 @@ def _production_settings(**overrides: object) -> Settings:
 )
 def test_production_rejects_weak_or_development_secrets(
     field: str,
-    value: str,
+    value: object,
     message: str,
 ) -> None:
     with pytest.raises(ValidationError, match=message):

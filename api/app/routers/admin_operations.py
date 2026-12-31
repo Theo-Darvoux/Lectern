@@ -15,10 +15,14 @@ from app.dependencies.auth import require_moderator, require_role
 from app.models.content_status import ContentStatus
 from app.models.directory import Directory
 from app.models.material import Material
-from app.models.user import ADMIN_ROLES, User, UserRole
+from app.models.user import ADMIN_ROLES, GUEST_EMAIL, User, UserRole
 from app.services.account_data import hard_delete_user
 from app.services.admin_overview import build_admin_overview
-from app.services.auth import ensure_admin_removal_safe, lock_admin_authority_change
+from app.services.auth import (
+    change_user_role,
+    ensure_admin_removal_safe,
+    lock_admin_authority_change,
+)
 from app.services.directory import get_directory_paths
 from app.services.notification import notify_user
 
@@ -71,6 +75,8 @@ async def admin_bulk_users(
             raise BadRequestError("role is required for set_role")
         if body.role == UserRole.PENDING:
             raise BadRequestError("PENDING can only be entered through account approval")
+        if body.role == UserRole.GUEST:
+            raise BadRequestError("The guest role is reserved for the shared guest account")
 
     updated: list[str] = []
     skipped: list[dict[str, str]] = []
@@ -88,6 +94,9 @@ async def admin_bulk_users(
         )
         if target is None:
             skipped.append({"id": str(user_id), "reason": "User not found"})
+            continue
+        if target.email == GUEST_EMAIL:
+            skipped.append({"id": str(user_id), "reason": "Shared guest account"})
             continue
 
         if body.action == "approve":
@@ -112,12 +121,7 @@ async def admin_bulk_users(
             await hard_delete_user(db, target)
         elif body.action == "set_role":
             assert body.role is not None
-            if target.is_admin and body.role not in ADMIN_ROLES:
-                await ensure_admin_removal_safe(db, target.id)
-            if target.role != body.role:
-                target.role = body.role
-                target.auth_generation += 1
-                await db.flush()
+            await change_user_role(db, target, body.role)
         elif body.action == "delete":
             if target.is_admin:
                 await ensure_admin_removal_safe(db, target.id)
@@ -235,6 +239,11 @@ async def admin_update_content_status(
         add_post_commit_job(
             db,
             ("index_materials_batch", [str(material.id) for material in materials]),
+        )
+    if directories:
+        add_post_commit_job(
+            db,
+            ("index_directories_batch", [str(directory.id) for directory in directories]),
         )
 
     return {

@@ -29,6 +29,7 @@ from app.services.material import (
     get_liked_favourited_sets,
     material_orm_to_dict,
 )
+from app.services.search_documents import reindex_materials_of_author
 
 logger = logging.getLogger(__name__)
 
@@ -255,6 +256,8 @@ async def update_user_profile(
     auto_approve: bool | None = UNSET,
 ) -> User:
     if display_name is not UNSET and display_name is not None:
+        if display_name != user.display_name:
+            await reindex_materials_of_author(db, user.id)
         user.display_name = display_name
     if bio is not UNSET:
         user.bio = bio

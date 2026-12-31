@@ -34,6 +34,11 @@ export function createEmptyAnswer(): QCMAnswer {
   };
 }
 
+/** Letter shown before an answer: A, B, C… */
+export function answerLetter(index: number): string {
+  return String.fromCharCode(65 + index);
+}
+
 export function countQCMQuestions(qcm: QCMFile): number {
   return qcm.chapters.reduce((sum, ch) => sum + ch.questions.length, 0);
 }

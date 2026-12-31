@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo } from "react";
 import { keepPreviousData, useQuery, useQueryClient } from "@tanstack/react-query";
 import Link from "next/link";
 import { apiFetch, apiFetchWithResponse } from "@/lib/api-client";
@@ -46,10 +46,7 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { Badge } from "@/components/ui/badge";
 import { useTranslations } from "next-intl";
 import { cn } from "@/lib/utils";
-import { useDebouncedValue } from "@/hooks/use-debounced-value";
-
-type StatusFilter = "open" | "approved" | "rejected" | "cancelled" | null;
-type OpFilter = "all" | "create_material" | "edit_material" | "delete_material" | "directory" | "move_item" | "revert";
+import { usePRListFilters, type OpFilter, type SortOption, type StatusFilter } from "@/hooks/use-pr-list-filters";
 
 const OP_FILTER_LABELS = {
   create_material: "filterDocuments",
@@ -59,7 +56,6 @@ const OP_FILTER_LABELS = {
   move_item: "filterMoves",
   revert: "filterReverts",
 } as const;
-type SortOption = "newest" | "oldest" | "changes";
 
 const PAGE_SIZE = 20;
 
@@ -81,14 +77,16 @@ export function PRList() {
       { value: "cancelled", labelKey: "cancelled", icon: Ban },
     ];
 
-  const [page, setPage] = useState(1);
-  const [filterStatus, setFilterStatus] = useState<StatusFilter>(null);
-  const [filterScope, setFilterScope] = useState<"all" | "mine">("all");
-  const [filterOpType, setFilterOpType] = useState<OpFilter>("all");
-  const [sortBy, setSortBy] = useState<SortOption>("newest");
-  const [viewMode, setViewMode] = useState<"list" | "graph">("graph");
-  const [searchQuery, setSearchQuery] = useState("");
-  const debouncedSearch = useDebouncedValue(searchQuery.trim(), 300);
+  const { filters, debouncedSearch, setFilters, setPage, setViewMode } = usePRListFilters();
+  const {
+    page,
+    status: filterStatus,
+    scope: filterScope,
+    opType: filterOpType,
+    sort: sortBy,
+    view: viewMode,
+    search: searchQuery,
+  } = filters;
   const userId = user?.id;
   const queryClient = useQueryClient();
 
@@ -138,6 +136,12 @@ export function PRList() {
   const loading = listQuery.isFetching;
   const error = listQuery.isError;
 
+  // A page kept in the URL may have emptied since: go back to the first one.
+  const pageEmptied = !listQuery.isPlaceholderData && listQuery.data?.items.length === 0 && page > 1;
+  useEffect(() => {
+    if (pageEmptied) setPage(1);
+  }, [pageEmptied, setPage]);
+
   // Live updates: any PR change invalidates the list and the counts.
   useEffect(() => {
     const refresh = () => void queryClient.invalidateQueries({ queryKey: ["pull-requests"] });
@@ -150,9 +154,7 @@ export function PRList() {
   }, [queryClient]);
 
   const switchTab = (status: StatusFilter) => {
-    if (status === filterStatus) return;
-    setFilterStatus(status);
-    setPage(1);
+    if (status !== filterStatus) setFilters({ status });
   };
 
   const changePage = (nextPage: number) => setPage(nextPage);
@@ -162,32 +164,14 @@ export function PRList() {
     void countsQuery.refetch();
   };
 
-  // Every filter change starts again from the first page.
-  const changeSearch = (value: string) => {
-    setSearchQuery(value);
-    setPage(1);
-  };
-  const changeOpType = (value: OpFilter) => {
-    setFilterOpType(value);
-    setPage(1);
-  };
-  const changeSort = (value: SortOption) => {
-    setSortBy(value);
-    setPage(1);
-  };
-  const changeScope = (value: "all" | "mine") => {
-    setFilterScope(value);
-    setPage(1);
-  };
+  const changeSearch = (search: string) => setFilters({ search });
+  const changeOpType = (opType: OpFilter) => setFilters({ opType });
+  const changeSort = (sort: SortOption) => setFilters({ sort });
+  const changeScope = (scope: "all" | "mine") => setFilters({ scope });
 
   const hasActiveFilters = searchQuery.trim() !== "" || filterOpType !== "all" || filterScope !== "all";
 
-  const clearAllFilters = () => {
-    setSearchQuery("");
-    setFilterOpType("all");
-    setFilterScope("all");
-    setPage(1);
-  };
+  const clearAllFilters = () => setFilters({ search: "", opType: "all", scope: "all" });
 
   const emptyStatusMessage = filterStatus
     ? t("noContributions", {
@@ -536,7 +520,7 @@ export function PRList() {
             <Skeleton key={i} className="h-16 w-full rounded-xl" />
           ))}
         </div>
-      ) : error && !hasLoaded ? null : prs.length === 0 ? (
+      ) : error && !hasLoaded ? null : prs.length === 0 && !hasActiveFilters ? (
         /* Empty status tab state */
         <div
           className={cn(

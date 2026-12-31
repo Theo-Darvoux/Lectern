@@ -14,7 +14,6 @@ from app.core.events.coalesce import JobKind
 from app.models.directory import Directory
 from app.models.material import Material
 from app.models.pull_request import PullRequest
-from app.models.tag import Tag
 from app.services.pr.contracts import ForwardOperation
 from app.services.pr.hierarchy import (
     acquire_directory_tree_lock,
@@ -24,12 +23,16 @@ from app.services.pr.hierarchy import (
     unique_directory_slug,
 )
 from app.services.pr.operations.materials import soft_delete_material_tree
-from app.services.pr.payload import resolve
-from app.services.tag import get_or_create_tags, prune_orphan_tags
+from app.services.pr.payload import edited_fields, resolve
+from app.services.tag import prune_orphan_tags, resolve_tags
 
 
 async def _soft_delete_directory_tree(db: AsyncSession, directory_id: uuid.UUID) -> None:
-    """Soft-delete a directory and its entire subtree (children, materials, versions)."""
+    """Soft-delete a directory and its entire subtree (children, materials, versions).
+
+    Every row gets the same `deleted_at`: the undelete uses it to leave out what was
+    already deleted before.
+    """
     now = datetime.now(UTC)
 
     dir_cte = (
@@ -55,10 +58,14 @@ async def _soft_delete_directory_tree(db: AsyncSession, directory_id: uuid.UUID)
         broadcasts.append((str(did), {"type": "directory_deleted"}))
 
     mat_rows = (
-        await db.scalars(select(Material).where(Material.directory_id.in_(all_dir_ids)))
+        await db.scalars(
+            select(Material).where(
+                Material.directory_id.in_(all_dir_ids), Material.parent_material_id.is_(None)
+            )
+        )
     ).all()
     for mat in mat_rows:
-        await soft_delete_material_tree(db, mat)
+        await soft_delete_material_tree(db, mat, now)
 
 
 class CreateDirectory(ForwardOperation):
@@ -71,12 +78,7 @@ class CreateDirectory(ForwardOperation):
     ) -> uuid.UUID:
         await acquire_directory_tree_lock(db)
         tags = op.get("tags", [])
-        tag_objs = []
-        if tags:
-            await get_or_create_tags(db, tags)
-            normalized = [t.strip().lower() for t in tags if t.strip()]
-            tag_result = await db.execute(select(Tag).where(Tag.name.in_(normalized)))
-            tag_objs = list(tag_result.scalars().all())
+        tag_objs = await resolve_tags(db, tags)
 
         dir_id = uuid.uuid4()
         parent_id = resolve(str(op["parent_id"]) if op.get("parent_id") else None, id_map)
@@ -156,10 +158,7 @@ class EditDirectory(ForwardOperation):
         if op.get("description") is not None:
             dir_obj.description = op["description"]
         if op.get("tags") is not None:
-            await get_or_create_tags(db, op["tags"])
-            normalized = [t.strip().lower() for t in op["tags"] if t.strip()]
-            tag_result = await db.execute(select(Tag).where(Tag.name.in_(normalized)))
-            dir_obj.tags = list(tag_result.scalars().all())
+            dir_obj.tags = await resolve_tags(db, op["tags"])
         if op.get("metadata") is not None:
             dir_obj.metadata_ = op["metadata"]
 
@@ -205,6 +204,7 @@ class EditDirectory(ForwardOperation):
             "op": "edit_directory",
             "directory_id": enriched.get("result_id"),
             "pre_state": enriched.get("pre_state"),
+            "edited": edited_fields(enriched, "name", "type", "description", "metadata", "tags"),
         }
 
 

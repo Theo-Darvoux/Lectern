@@ -2489,6 +2489,10 @@ export interface paths {
          * Parse Moodle Xml
          * @description Parse a Moodle XML quiz export and return a QCMFile JSON object.
          *
+         *     ``skipped_questions`` and ``skipped_images`` count what could not be imported; the
+         *     caller removes them before staging the QCM. Images may exceed ``QCM_MAX_IMAGE_CHARS``:
+         *     the browser re-encodes them, as it does for an image the user adds.
+         *
          *     Nothing is saved to storage — the caller must submit the result to
          *     ``POST /api/qcm/stage`` to persist it.
          */
@@ -3883,6 +3887,16 @@ export interface components {
              */
             updated_at: string;
             author: components["schemas"]["PublicUserBrief"] | null;
+            /**
+             * Is Own
+             * @default false
+             */
+            is_own: boolean;
+            /**
+             * Is Anonymous
+             * @default false
+             */
+            is_anonymous: boolean;
         };
         /** PaginatedResponse[CommentOut] */
         PaginatedResponse_CommentOut_: {
@@ -8663,6 +8677,7 @@ export interface operations {
         parameters: {
             query?: {
                 opIndex?: number;
+                applied?: boolean;
             };
             header?: never;
             path: {

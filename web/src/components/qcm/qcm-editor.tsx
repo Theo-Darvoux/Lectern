@@ -6,6 +6,7 @@ import React, {
   useCallback,
   useEffect,
   useContext,
+  useLayoutEffect,
   useMemo,
   createContext,
 } from "react";
@@ -72,7 +73,7 @@ import {
   pruneQcmImages,
   qcmImageUrlTransform,
 } from "@/lib/qcm-image-utils";
-import { apiFetch } from "@/lib/api-client";
+import { importMoodleQcm } from "@/lib/qcm-moodle";
 import { useUIStore } from "@/lib/stores";
 import { useTranslations } from "next-intl";
 
@@ -82,38 +83,66 @@ import { useTranslations } from "next-intl";
 
 interface QCMImagesContextValue {
   images: Record<string, string>;
-  /** Embed a processed data URL; returns its id, or "" when the limit is hit. */
-  addImage: (dataUrl: string) => string;
+  /** Embed processed data URLs; returns their ids, fewer than given at the limit. */
+  addImages: (dataUrls: string[]) => string[];
 }
 
 const QCMImagesContext = createContext<QCMImagesContextValue>({
   images: {},
-  addImage: () => "",
+  addImages: () => [],
 });
 
 const useQCMImages = () => useContext(QCMImagesContext);
 
 /**
  * Wires image insertion (button / paste / drop) onto a single markdown text
- * field. Inserts `![](qcmimg:<id>)` at the caret after embedding the image.
+ * field. Inserts `![](qcmimg:<id>)` at the caret after embedding the images.
  */
 function useImageInsert(
   value: string,
   onChange: (next: string) => void,
   textareaRef: React.RefObject<HTMLTextAreaElement | null>,
 ) {
-  const { addImage } = useQCMImages();
+  const { addImages } = useQCMImages();
   const t = useTranslations("QCM.editor");
   const [busy, setBusy] = useState(false);
 
-  const insertRef = useCallback(
-    (id: string) => {
-      const snippet = `\n![](${qcmImageRef(id)})\n`;
+  // Encoding takes time, and the text may change meanwhile: insert into the current one.
+  const current = useRef({ value, onChange, addImages });
+  useLayoutEffect(() => {
+    current.current = { value, onChange, addImages };
+  });
+
+  const handleFiles = useCallback(
+    async (files: FileList | File[]) => {
+      const images = Array.from(files).filter((f) => f.type.startsWith("image/"));
+      if (images.length === 0) return;
+      setBusy(true);
+      const dataUrls: string[] = [];
+      for (const file of images) {
+        try {
+          dataUrls.push(await processQcmImageFile(file));
+        } catch (err) {
+          toast.error(
+            err instanceof QcmImageError && err.code === "too-large"
+              ? t("imageTooLarge")
+              : t("imageError"),
+          );
+        }
+      }
+      setBusy(false);
+      if (dataUrls.length === 0) return;
+
+      const { value, onChange, addImages } = current.current;
+      const ids = addImages(dataUrls);
+      if (ids.length < dataUrls.length) toast.error(t("imageTooMany", { max: MAX_IMAGES_PER_QCM }));
+      if (ids.length === 0) return;
+
+      const snippet = ids.map((id) => `\n![](${qcmImageRef(id)})\n`).join("");
       const ta = textareaRef.current;
       const start = ta?.selectionStart ?? value.length;
       const end = ta?.selectionEnd ?? value.length;
-      const next = value.slice(0, start) + snippet + value.slice(end);
-      onChange(next);
+      onChange(value.slice(0, start) + snippet + value.slice(end));
       requestAnimationFrame(() => {
         if (!ta) return;
         ta.focus();
@@ -121,37 +150,7 @@ function useImageInsert(
         ta.setSelectionRange(caret, caret);
       });
     },
-    [value, onChange, textareaRef],
-  );
-
-  const handleFiles = useCallback(
-    async (files: FileList | File[]) => {
-      const images = Array.from(files).filter((f) => f.type.startsWith("image/"));
-      if (images.length === 0) return;
-      setBusy(true);
-      try {
-        for (const file of images) {
-          try {
-            const dataUrl = await processQcmImageFile(file);
-            const id = addImage(dataUrl);
-            if (!id) {
-              toast.error(t("imageTooMany", { max: MAX_IMAGES_PER_QCM }));
-              break;
-            }
-            insertRef(id);
-          } catch (err) {
-            toast.error(
-              err instanceof QcmImageError && err.code === "too-large"
-                ? t("imageTooLarge")
-                : t("imageError"),
-            );
-          }
-        }
-      } finally {
-        setBusy(false);
-      }
-    },
-    [addImage, insertRef, t],
+    [t, textareaRef],
   );
 
   const onPaste = useCallback(
@@ -232,6 +231,8 @@ export interface QCMEditorProps {
   onSubmit: (qcm: QCMFile, meta: QCMMeta) => Promise<void>;
   isSubmitting?: boolean;
   onSaveDraft?: (qcm: QCMFile, meta: QCMMeta) => Promise<void>;
+  /** Called after each edit, not for the initial content. */
+  onChange?: (qcm: QCMFile, meta: QCMMeta) => void;
   isSavingDraft?: boolean;
 }
 
@@ -447,7 +448,7 @@ function QuestionEditor({
 
   const addAnswer = () => {
     if (question.answers.length >= MAX_ANSWERS_PER_QUESTION) {
-      toast.warning(t("maxAnswers"));
+      toast.warning(t("maxAnswers", { max: MAX_ANSWERS_PER_QUESTION }));
       return;
     }
     onChange({ ...question, answers: [...question.answers, createEmptyAnswer()] });
@@ -644,7 +645,7 @@ function ChapterEditor({
 
   const addQuestion = () => {
     if (totalQuestions >= MAX_QUESTIONS_PER_QCM) {
-      toast.warning(t("maxQuestions"));
+      toast.warning(t("maxQuestions", { max: MAX_QUESTIONS_PER_QCM }));
       return;
     }
     onChange({ ...chapter, questions: [...chapter.questions, createEmptyQuestion()] });
@@ -751,6 +752,7 @@ export function QCMEditor({
   isSubmitting = false,
   onSaveDraft,
   isSavingDraft = false,
+  onChange,
 }: QCMEditorProps) {
   const t = useTranslations("QCM.editor");
   const setHideFooter = useUIStore((state) => state.setHideFooter);
@@ -765,19 +767,19 @@ export function QCMEditor({
   );
 
   const images = qcm.images;
-  const addImage = useCallback(
-    (dataUrl: string): string => {
-      if (Object.keys(images ?? {}).length >= MAX_IMAGES_PER_QCM) return "";
-      const id = generateQcmImageId();
-      setQcm((prev) => ({ ...prev, images: { ...(prev.images ?? {}), [id]: dataUrl } }));
-      return id;
+  const addImages = useCallback(
+    (dataUrls: string[]): string[] => {
+      const free = Math.max(0, MAX_IMAGES_PER_QCM - Object.keys(images ?? {}).length);
+      const added = dataUrls.slice(0, free).map((url) => [generateQcmImageId(), url] as const);
+      setQcm((prev) => ({ ...prev, images: { ...prev.images, ...Object.fromEntries(added) } }));
+      return added.map(([id]) => id);
     },
     [images],
   );
 
   const imagesContextValue = useMemo<QCMImagesContextValue>(
-    () => ({ images: qcm.images ?? {}, addImage }),
-    [qcm.images, addImage],
+    () => ({ images: qcm.images ?? {}, addImages }),
+    [qcm.images, addImages],
   );
 
   const [meta, setMeta] = useState<QCMMeta>({
@@ -786,6 +788,11 @@ export function QCMEditor({
     description: initialMeta?.description ?? "",
     tags: initialMeta?.tags ?? [],
   });
+
+  const [initial] = useState({ qcm, meta });
+  useEffect(() => {
+    if (qcm !== initial.qcm || meta !== initial.meta) onChange?.(qcm, meta);
+  }, [qcm, meta, initial, onChange]);
 
   const [previewOpen, setPreviewOpen] = useState(false);
 
@@ -842,12 +849,13 @@ export function QCMEditor({
     if (!file) return;
     setIsImporting(true);
     try {
-      const formData = new FormData();
-      formData.append("file", file);
-      const result = await apiFetch<QCMFile>("/qcm/parse-moodle", {
-        method: "POST",
-        body: formData,
-      });
+      const { qcm: result, skippedQuestions, skippedImages } = await importMoodleQcm(file);
+      if (skippedQuestions > 0 || skippedImages > 0) {
+        toast.warning(
+          t("moodleSkipped", { questions: skippedQuestions, images: skippedImages }),
+          { duration: 15_000 },
+        );
+      }
       const hasContent = countQCMQuestions(qcm) > 0;
       if (hasContent) {
         setImportConfirmData(result);

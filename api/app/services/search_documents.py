@@ -1,5 +1,10 @@
 import re
+import uuid
 
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.core.database.post_commit import add_post_commit_job
 from app.models.directory import Directory
 from app.models.material import Material
 
@@ -95,3 +100,16 @@ def build_directory_search_document(
         "like_count": directory.like_count,
         "metadata": metadata,
     }
+
+
+async def reindex_materials_of_author(db: AsyncSession, author_id: uuid.UUID) -> None:
+    """Refresh the author name of a member's documents once the transaction commits."""
+    material_ids = (
+        await db.scalars(
+            select(Material.id).where(
+                Material.author_id == author_id, Material.is_anonymous.is_(False)
+            )
+        )
+    ).all()
+    if material_ids:
+        add_post_commit_job(db, ("index_materials_batch", [str(i) for i in material_ids]))

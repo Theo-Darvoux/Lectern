@@ -2,17 +2,18 @@
 
 Creates ZIP snapshots of the platform state:
   - DB tables: all application tables in FK-safe insertion order
-  - S3 prefixes: cas/, uploads/, thumbnails/, branding/
+  - S3 prefixes: every one of BACKUP_PREFIXES (quarantine/ is left out: unscanned files)
 
 ZIP layout (v2):
-  manifest.json          – summary + version
+  manifest.json          – summary, version, Alembic revision of the schema
   s3_metadata.json       – per-object HTTP headers (ContentType, ContentEncoding, …)
   db/{table_name}.json   – rows for every table
   s3/{key}               – raw object bytes (gzip-encoded objects are NOT decompressed)
 
 Version history:
   1.0  – original: 10 tables, 3 prefixes, no metadata sidecar, gzip decompressed
-  2.0  – lossless: all current application tables, 4 prefixes, metadata sidecar, raw bytes preserved
+  2.0  – lossless: all current application tables, metadata sidecar, raw bytes preserved.
+         Later 2.0 archives also record schema_revision and cover materials/ and avatars/
 """
 
 from app.services.backup.create import (

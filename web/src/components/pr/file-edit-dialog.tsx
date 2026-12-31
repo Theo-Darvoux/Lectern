@@ -11,6 +11,7 @@ import {
     DialogDescription,
     DialogFooter,
 } from "@/components/ui/dialog";
+import { useConfirmDialog } from "@/components/confirm-dialog";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
@@ -419,6 +420,7 @@ export function FileEditDialog({
     const tAuto = useTranslations("AutoTitle");
     const tLink = useTranslations("NewLink");
 
+    const confirm = useConfirmDialog((s) => s.show);
     const addOperation = useStagingStore((s) => s.addOperation);
     const { resolvedTheme } = useTheme();
     const isDark = resolvedTheme === "dark";
@@ -486,23 +488,6 @@ export function FileEditDialog({
     // ── Submission state ──────────────────────────────────────────────────
     const [submitting, setSubmitting] = useState(false);
 
-    // ── Reset on open ─────────────────────────────────────────────────────
-    const handleOpenChange = (next: boolean) => {
-        if (next) {
-            setTitle(currentTitle);
-            setUrl(currentUrl);
-            setDescription(currentDescription);
-            setTags(currentTags);
-            setActiveTab(isMaterial && !isLink ? "content" : "metadata");
-            setEditorText("");
-            setLoadError("");
-            setDiffSummary("");
-            setReplacementFile(null);
-            setOriginalText(null);
-        }
-        onOpenChange(next);
-    };
-
     // ── Load text when content tab is selected ────────────────────────────
     useEffect(() => {
         if (!open || activeTab !== "content" || !canEditText) return;
@@ -548,6 +533,36 @@ export function FileEditDialog({
     const hasChanges = metadataChanged || contentChanged;
     const canSubmit = hasChanges && title.trim().length > 0 && !submitting && !savingText;
     const isDraftTarget = target.id.startsWith("$");
+    const isLoading = submitting || savingText;
+
+    /** Escape, a click outside and both close buttons: typed changes need a confirmation. */
+    const requestClose = () => {
+        if (isLoading) return;
+        if (hasChanges || diffSummary.trim()) {
+            confirm(t("discardTitle"), t("discardDescription"), () => onOpenChange(false));
+        } else {
+            onOpenChange(false);
+        }
+    };
+
+    // ── Reset on open ─────────────────────────────────────────────────────
+    const handleOpenChange = (next: boolean) => {
+        if (!next) {
+            requestClose();
+            return;
+        }
+        setTitle(currentTitle);
+        setUrl(currentUrl);
+        setDescription(currentDescription);
+        setTags(currentTags);
+        setActiveTab(isMaterial && !isLink ? "content" : "metadata");
+        setEditorText("");
+        setLoadError("");
+        setDiffSummary("");
+        setReplacementFile(null);
+        setOriginalText(null);
+        onOpenChange(true);
+    };
 
     // ── Build the operation ───────────────────────────────────────────────
     const buildMetadataOp = (): Operation | null => {
@@ -722,7 +737,6 @@ export function FileEditDialog({
     };
 
     const Icon = isMaterial ? FilePenLine : FolderPen;
-    const isLoading = submitting || savingText;
     const monacoLang = monacoLanguage(logicalFileName, currentMime);
 
     return (
@@ -973,7 +987,7 @@ export function FileEditDialog({
                 <DialogFooter className="mt-2 shrink-0 flex-wrap gap-2">
                     <Button
                         variant="ghost"
-                        onClick={() => onOpenChange(false)}
+                        onClick={requestClose}
                         disabled={isLoading}
                         className="sm:mr-auto"
                     >

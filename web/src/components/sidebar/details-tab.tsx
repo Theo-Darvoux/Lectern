@@ -976,7 +976,7 @@ function MaterialDetails({ data }: { data: Record<string, unknown> }) {
                             </p>
                           )}
                         </div>
-                        <div className="flex items-center gap-1 shrink-0 opacity-0 group-hover:opacity-100 transition-opacity">
+                        <div className="flex items-center gap-1 shrink-0 opacity-0 group-hover:opacity-100 no-hover:opacity-100 transition-opacity">
                           {attVersion && (
                             <>
                               <button

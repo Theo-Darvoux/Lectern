@@ -43,6 +43,7 @@ from app.services import qcm_moodle
 from app.services.material import get_material_with_version
 from app.services.qcm_moodle import (
     QCM_MAX_ANSWERS_PER_QUESTION,
+    QCM_MAX_IMAGES,
     QCM_MAX_QUESTIONS,
     generate_moodle_xml,
 )
@@ -56,7 +57,6 @@ router = APIRouter(prefix="/api/qcm", tags=["qcm"])
 # ---------------------------------------------------------------------------
 
 # Embedded image limits (kept in sync with the web client's qcm-types constants).
-QCM_MAX_IMAGES: int = int(os.environ.get("QCM_MAX_IMAGES", "30"))
 QCM_MAX_IMAGE_CHARS: int = int(os.environ.get("QCM_MAX_IMAGE_CHARS", "500000"))
 QCM_MAX_BYTES = 20 * 1024 * 1024
 MOODLE_XML_MAX_BYTES = 10 * 1024 * 1024
@@ -134,6 +134,11 @@ def _validate_qcm_structure(data: dict[str, Any]) -> None:
             if not isinstance(question.get("text"), str):
                 raise HTTPException(
                     status_code=422, detail=f"Question {qi} in chapter {ci} missing 'text'"
+                )
+            if not isinstance(question.get("explanation"), str | None):
+                raise HTTPException(
+                    status_code=422,
+                    detail=f"'explanation' of question {qi} in chapter {ci} must be a string",
                 )
 
             answers = question.get("answers")
@@ -412,6 +417,10 @@ async def parse_moodle_xml(
 ) -> dict[str, Any]:
     """Parse a Moodle XML quiz export and return a QCMFile JSON object.
 
+    ``skipped_questions`` and ``skipped_images`` count what could not be imported; the
+    caller removes them before staging the QCM. Images may exceed ``QCM_MAX_IMAGE_CHARS``:
+    the browser re-encodes them, as it does for an image the user adds.
+
     Nothing is saved to storage — the caller must submit the result to
     ``POST /api/qcm/stage`` to persist it.
     """
@@ -424,5 +433,5 @@ async def parse_moodle_xml(
 
     try:
         return qcm_moodle.parse_moodle_xml(content)
-    except ElementTree.ParseError as exc:
+    except (ElementTree.ParseError, ValueError, LookupError) as exc:
         raise HTTPException(status_code=422, detail=f"Invalid XML: {exc}") from exc

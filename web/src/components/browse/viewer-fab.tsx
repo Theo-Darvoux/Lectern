@@ -560,12 +560,15 @@ export function ViewerFab({
         </div>
       </DrawerContent>
     </Drawer>
-    {/* Explicitly modal dialog triggered from the FAB grid */}
-    <FileEditDialog
-        open={editDialogOpen}
+    {/* Mounted only while open, and once per material: its form state is read at mount */}
+    {editDialogOpen && (
+      <FileEditDialog
+        key={materialId}
+        open
         onOpenChange={setEditDialogOpen}
         target={{ type: "material", id: materialId, data: material }}
-    />
+      />
+    )}
     </>
   );
 }

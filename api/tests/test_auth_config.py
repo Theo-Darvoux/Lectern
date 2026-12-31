@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import uuid
-from unittest.mock import patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 from httpx import AsyncClient
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -350,7 +350,10 @@ async def test_new_user_gets_pending_role_when_domain_not_auto_approve(
     original_env = settings.environment
     settings.environment = "development"
     try:
-        with patch("app.services.email.send_verification_email", new_callable=AsyncMock):
+        with (
+            patch("app.services.email.send_verification_email", new_callable=AsyncMock),
+            patch.object(settings, "dev_login_code_enabled", True),
+        ):
             # Use dev-bypass sentinel "AAAAAAAA" which is valid per schema pattern
             r = await client.post(
                 "/api/auth/verify-code",
@@ -361,3 +364,20 @@ async def test_new_user_gets_pending_role_when_domain_not_auto_approve(
 
     assert r.status_code == 200
     assert r.json()["user"]["role"] == "pending"
+
+
+async def test_dev_login_code_needs_its_own_setting() -> None:
+    from app.config import settings
+    from app.services.auth import consume_verification_code
+
+    redis = MagicMock()
+    redis.register_script.return_value = AsyncMock(return_value=[0])
+    with patch.object(settings, "environment", "development"):
+        assert await consume_verification_code(redis, "a@example.com", "00000000") is None
+        with patch.object(settings, "dev_login_code_enabled", True):
+            assert await consume_verification_code(redis, "a@example.com", "00000000") == 0
+    with (
+        patch.object(settings, "environment", "test"),
+        patch.object(settings, "dev_login_code_enabled", True),
+    ):
+        assert await consume_verification_code(redis, "a@example.com", "00000000") is None

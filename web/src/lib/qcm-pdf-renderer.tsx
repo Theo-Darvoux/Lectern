@@ -13,6 +13,7 @@ import {
 import katex from "katex";
 import type { QCMFile } from "./qcm-types";
 import { collectReferencedQcmImageIds } from "./qcm-image-utils";
+import { answerLetter } from "./qcm-utils";
 
 // ─── KaTeX CSS with inlined fonts ────────────────────────────────────────────
 
@@ -95,9 +96,12 @@ async function renderMathToImage(
   }
 
   const measurer = document.createElement("div");
-  measurer.style.cssText = `position:absolute;left:-9999px;top:0;font-size:${RENDER_FONT_SIZE}px;white-space:nowrap;visibility:hidden`;
+  measurer.style.cssText = `position:absolute;left:-9999px;top:0;font-size:${RENDER_FONT_SIZE}px;line-height:1.2;white-space:nowrap;visibility:hidden`;
   measurer.innerHTML = mathHtml;
   document.body.appendChild(measurer);
+  // The first layout requests the KaTeX fonts. Measured without them, the formula is cut.
+  measurer.getBoundingClientRect();
+  await document.fonts.ready;
   const rect = measurer.getBoundingClientRect();
   document.body.removeChild(measurer);
 
@@ -109,40 +113,41 @@ async function renderMathToImage(
     `<style>${katexCss}</style>`,
     `<foreignObject width="${w}" height="${h}">`,
     `<div xmlns="http://www.w3.org/1999/xhtml"`,
-    ` style="font-size:${RENDER_FONT_SIZE}px;padding:4px 6px;line-height:1.2;color:#111111;background:white;">`,
+    ` style="font-size:${RENDER_FONT_SIZE}px;padding:4px 6px;line-height:1.2;white-space:nowrap;color:#111111;background:white;">`,
     mathHtml,
     `</div>`,
     `</foreignObject>`,
     `</svg>`,
   ].join("");
 
-  const svgBlob = new Blob([svgSrc], { type: "image/svg+xml" });
-  const svgUrl = URL.createObjectURL(svgBlob);
+  // Chromium taints the canvas when an SVG with a foreignObject comes from a blob: URL.
+  const svgUrl = `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svgSrc)}`;
 
   const pdfScale = displayMode ? DISPLAY_PDF_SCALE : INLINE_PDF_SCALE;
 
   return new Promise((resolve, reject) => {
     const img = new window.Image();
     img.onload = () => {
-      const canvas = document.createElement("canvas");
-      canvas.width = w * RETINA;
-      canvas.height = h * RETINA;
-      const ctx = canvas.getContext("2d")!;
-      ctx.fillStyle = "#ffffff";
-      ctx.fillRect(0, 0, canvas.width, canvas.height);
-      ctx.scale(RETINA, RETINA);
-      ctx.drawImage(img, 0, 0);
-      URL.revokeObjectURL(svgUrl);
-      resolve({
-        dataUrl: canvas.toDataURL("image/png"),
-        widthPt: w * pdfScale,
-        heightPt: h * pdfScale,
-      });
+      try {
+        const canvas = document.createElement("canvas");
+        canvas.width = w * RETINA;
+        canvas.height = h * RETINA;
+        const ctx = canvas.getContext("2d")!;
+        ctx.fillStyle = "#ffffff";
+        ctx.fillRect(0, 0, canvas.width, canvas.height);
+        ctx.scale(RETINA, RETINA);
+        ctx.drawImage(img, 0, 0);
+        resolve({
+          dataUrl: canvas.toDataURL("image/png"),
+          widthPt: w * pdfScale,
+          heightPt: h * pdfScale,
+        });
+      } catch (err) {
+        // An exception thrown in an event handler would leave the promise pending.
+        reject(err);
+      }
     };
-    img.onerror = () => {
-      URL.revokeObjectURL(svgUrl);
-      reject(new Error(`Failed to render math: ${latex}`));
-    };
+    img.onerror = () => reject(new Error(`Failed to render math: ${latex}`));
     img.src = svgUrl;
   });
 }
@@ -232,7 +237,7 @@ function parseMathSegments(text: string): Segment[] {
   // $$...$$  $...$  \[...\]  \(...\)  \begin{env}...\end{env} (same env via \5 backref)
   // The $...$ pattern allows single newlines (e.g. inside \begin{cases}) but not paragraph breaks.
   const MATH =
-    /\$\$([\s\S]*?)\$\$|\$((?:[^$\n]|\n(?!\n))+?)\$|\\\[([\s\S]*?)\\\]|\\\(([^)]*?)\\\)|\\begin\{([^}]+)\}([\s\S]*?)\\end\{\5\}/g;
+    /\$\$([\s\S]*?)\$\$|\$((?:[^$\n]|\n(?!\n))+?)\$|\\\[([\s\S]*?)\\\]|\\\(([\s\S]*?)\\\)|\\begin\{([^}]+)\}([\s\S]*?)\\end\{\5\}/g;
   const out: Segment[] = [];
   let cursor = 0;
   let m: RegExpExecArray | null;
@@ -298,12 +303,14 @@ const styles = StyleSheet.create({
   page: {
     fontFamily: "Helvetica",
     fontSize: BODY_PT,
-    lineHeight: 1.5,
     color: "#111111",
     paddingTop: 52,
     paddingBottom: 52,
     paddingHorizontal: 52,
   },
+  // Not set on the page: react-pdf multiplies an inherited lineHeight again on every page
+  // for the page number, until its position overflows and the export fails.
+  body: { fontSize: BODY_PT, lineHeight: 1.5 },
   // ── Header
   headerContainer: { alignItems: "center", marginBottom: 22 },
   title: {
@@ -540,8 +547,6 @@ function RichText({
 
 // ─── PDF Document ─────────────────────────────────────────────────────────────
 
-const ANSWER_LETTERS = ["A", "B", "C", "D"] as const;
-
 function QCMDocument({
   qcm,
   title,
@@ -560,7 +565,7 @@ function QCMDocument({
     for (const q of ch.questions) {
       globalQ++;
       const letters = q.answers
-        .map((a, i) => (a.correct ? ANSWER_LETTERS[i] : null))
+        .map((a, i) => (a.correct ? answerLetter(i) : null))
         .filter(Boolean)
         .join(", ");
       answerKey.push({ num: globalQ, letters: letters || "—" });
@@ -580,7 +585,7 @@ function QCMDocument({
         />
 
         {/* Header */}
-        <View style={styles.headerContainer}>
+        <View style={[styles.body, styles.headerContainer]}>
           <Text style={styles.title}>{title || "QCM"}</Text>
           <Text style={styles.meta}>
             {totalQ} question{totalQ !== 1 ? "s" : ""}
@@ -590,7 +595,7 @@ function QCMDocument({
 
         {/* Questions */}
         {qcm.chapters.map((ch) => (
-          <View key={ch.id}>
+          <View key={ch.id} style={styles.body}>
             {ch.title ? <Text style={styles.chapterTitle}>{ch.title}</Text> : null}
 
             {ch.questions.map((q) => {
@@ -611,7 +616,7 @@ function QCMDocument({
                     <View key={a.id} style={styles.answerRow}>
                       <View style={a.correct ? styles.answerCheckboxCorrect : styles.answerCheckbox} />
                       <Text style={a.correct ? styles.answerLetterCorrect : styles.answerLetter}>
-                        {ANSWER_LETTERS[ai]})
+                        {answerLetter(ai)})
                       </Text>
                       <RichText
                         text={a.text}
@@ -627,7 +632,6 @@ function QCMDocument({
                         text={q.explanation}
                         cache={cache}
                         imageCache={imageCache}
-                        outerStyle={{ flex: 1 }}
                       />
                     </View>
                   ) : null}
@@ -638,7 +642,7 @@ function QCMDocument({
         ))}
 
         {/* Answer key */}
-        <View style={styles.answerKeySection} break>
+        <View style={[styles.body, styles.answerKeySection]} break>
           <Text style={styles.answerKeyTitle}>Corrigé</Text>
           <View style={styles.answerKeyGrid}>
             {answerKey.map((entry) => (

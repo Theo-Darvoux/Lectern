@@ -434,7 +434,7 @@ const TreeNode = memo(function TreeNode({
           className={cn(
             "flex h-5 w-5 shrink-0 items-center justify-center rounded-sm",
             "text-muted-foreground hover:text-foreground",
-            "opacity-0 group-hover/node:opacity-100 transition-opacity",
+            "opacity-0 group-hover/node:opacity-100 no-hover:opacity-100 transition-opacity",
           )}
           title={node.name}
           aria-label={t("navigateTo")}

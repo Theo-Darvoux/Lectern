@@ -455,5 +455,8 @@ class PRCommentOut(BaseModel):
     created_at: datetime
     updated_at: datetime
     author: PublicUserBrief | None
+    is_own: bool = False
+    # Written by the hidden author of an anonymous PR: ``author`` is empty on purpose.
+    is_anonymous: bool = False
 
     model_config = {"from_attributes": True}

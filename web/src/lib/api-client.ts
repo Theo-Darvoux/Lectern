@@ -147,12 +147,14 @@ export function registerTokenRefreshCallback(cb: (token: string) => void) {
     _onTokenRefreshed = cb;
 }
 
-export async function lockedRefresh(): Promise<RefreshResult | null> {
+/** `rejectedToken` is the token the API just refused. It can be revoked long before it
+ *  expires (role change, approval), so its `exp` alone does not make it reusable. */
+export async function lockedRefresh(rejectedToken?: string | null): Promise<RefreshResult | null> {
     if (typeof navigator !== "undefined" && navigator.locks) {
         return navigator.locks.request("lectern_refresh", async () => {
             // Another tab may have refreshed while we waited for the lock
             const existing = getAccessToken();
-            if (existing) {
+            if (existing && existing !== rejectedToken) {
                 const decoded = decodeToken(existing);
                 if (decoded && decoded.exp > Date.now() / 1000 + 30) {
                     return { accessToken: existing, user: null };
@@ -167,9 +169,9 @@ export async function lockedRefresh(): Promise<RefreshResult | null> {
 
 let refreshPromise: Promise<RefreshResult | null> | null = null;
 
-function refreshTokenOnce(): Promise<RefreshResult | null> {
+function refreshTokenOnce(rejectedToken: string | null): Promise<RefreshResult | null> {
     if (!refreshPromise) {
-        refreshPromise = lockedRefresh().finally(() => { refreshPromise = null; });
+        refreshPromise = lockedRefresh(rejectedToken).finally(() => { refreshPromise = null; });
     }
     return refreshPromise;
 }
@@ -179,7 +181,7 @@ export async function ensureFreshAccessToken(): Promise<void> {
     const token = getAccessToken();
     const decoded = token ? decodeToken(token) : null;
     if (!decoded || decoded.exp > Date.now() / 1000 + 60) return;
-    const refreshed = await refreshTokenOnce();
+    const refreshed = await refreshTokenOnce(token);
     if (refreshed) {
         setAccessToken(refreshed.accessToken);
         _onTokenRefreshed?.(refreshed.accessToken);
@@ -208,11 +210,9 @@ export async function apiRequest(
 
     headers.set("X-Client-ID", getClientId());
 
-    if (!skipAuth) {
-        const token = getAccessToken();
-        if (token) {
-            headers.set("Authorization", `Bearer ${token}`);
-        }
+    const sentToken = skipAuth ? null : getAccessToken();
+    if (sentToken) {
+        headers.set("Authorization", `Bearer ${sentToken}`);
     }
 
     if (!headers.has("Content-Type") && fetchOptions.body && typeof fetchOptions.body === "string") {
@@ -243,7 +243,7 @@ export async function apiRequest(
     if (res.status === 401 && !skipAuth) {
         console.debug("[api-client] 401 Unauthorized, attempting token refresh...");
         try {
-            const refreshed = await refreshTokenOnce();
+            const refreshed = await refreshTokenOnce(sentToken);
             if (refreshed) {
                 console.debug("[api-client] Token refreshed successfully, retrying request.");
                 const newToken = refreshed.accessToken;

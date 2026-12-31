@@ -25,6 +25,9 @@ interface PRComment {
     body: string;
     author_id: string | null;
     author: { id: string; display_name: string } | null;
+    is_own: boolean;
+    /** Written by the hidden author of an anonymous contribution. */
+    is_anonymous: boolean;
     created_at: string;
 }
 
@@ -113,7 +116,6 @@ export function PRComments({ prId }: { prId: string }) {
             .slice(0, 2)
             .toUpperCase();
 
-    const currentUserId = user?.id ?? null;
     const isModerator = isStaff(user);
 
     return (
@@ -132,9 +134,8 @@ export function PRComments({ prId }: { prId: string }) {
             )}
 
             {comments.map((c) => {
-                const isAuthor = currentUserId && c.author_id === currentUserId;
-                const canEdit = isAuthor;
-                const canDelete = isAuthor || isModerator;
+                const canEdit = c.is_own;
+                const canDelete = c.is_own || isModerator;
 
                 if (editingId === c.id) {
                     return (
@@ -199,7 +200,7 @@ export function PRComments({ prId }: { prId: string }) {
                                     </Link>
                                 ) : (
                                     <span className="text-sm font-medium text-muted-foreground">
-                                        {tCommon("deletedUser")}
+                                        {c.is_anonymous ? t("anonymous") : tCommon("deletedUser")}
                                     </span>
                                 )}
                                 <span className="text-xs text-muted-foreground">

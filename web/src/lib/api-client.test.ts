@@ -1,4 +1,4 @@
-import { describe, it, expect, vi, beforeEach } from "vitest";
+import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { apiRequest, apiFetchRetry, isRetriableError, getClientId, getMaterialFileUrl, invalidateMaterialFileUrl, ApiError } from "./api-client";
 import { getAccessToken, setAccessToken, clearAccessToken } from "./auth-tokens";
 
@@ -102,6 +102,42 @@ describe("api-client", () => {
       // Verify retry used the new token
       const lastCallHeaders = vi.mocked(fetch).mock.calls[2][1]?.headers as Headers;
       expect(lastCallHeaders.get("Authorization")).toBe("Bearer new-token");
+    });
+
+    describe("with Web Locks", () => {
+      beforeEach(() => {
+        vi.stubGlobal("navigator", {
+          locks: { request: (_name: string, run: () => Promise<unknown>) => run() },
+        });
+      });
+      afterEach(() => vi.unstubAllGlobals());
+
+      it("does not reuse the unexpired token the API just refused", async () => {
+        vi.mocked(getAccessToken).mockReturnValue("revoked-token");
+        vi.mocked(fetch)
+          .mockResolvedValueOnce(jsonResponse(401, {}))
+          .mockResolvedValueOnce(jsonResponse(200, { access_token: "new-token" }))
+          .mockResolvedValueOnce(jsonResponse(200, {}));
+
+        await apiRequest("/test");
+
+        expect(vi.mocked(fetch).mock.calls[1][0]).toContain("/auth/refresh");
+        const retry = vi.mocked(fetch).mock.calls[2][1]?.headers as Headers;
+        expect(retry.get("Authorization")).toBe("Bearer new-token");
+      });
+
+      it("reuses a token that another request obtained in the meantime", async () => {
+        vi.mocked(getAccessToken).mockReturnValueOnce("old-token").mockReturnValue("newer-token");
+        vi.mocked(fetch)
+          .mockResolvedValueOnce(jsonResponse(401, {}))
+          .mockResolvedValueOnce(jsonResponse(200, {}));
+
+        await apiRequest("/test");
+
+        expect(fetch).toHaveBeenCalledTimes(2);
+        const retry = vi.mocked(fetch).mock.calls[1][1]?.headers as Headers;
+        expect(retry.get("Authorization")).toBe("Bearer newer-token");
+      });
     });
 
     it("handles 401 and fails on transient refresh errors without clearing session", async () => {

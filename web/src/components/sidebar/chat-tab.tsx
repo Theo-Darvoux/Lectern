@@ -129,7 +129,7 @@ function CommentItem({
           text={comment.body}
           className="text-xs text-foreground/90 leading-relaxed mt-0.5"
         />
-        <div className={`mt-1 flex flex-wrap gap-2 opacity-0 transition-opacity group-hover:opacity-100 focus-within:opacity-100 ${guest ? "hidden" : ""}`}>
+        <div className={`mt-1 flex flex-wrap gap-2 opacity-0 transition-opacity group-hover:opacity-100 focus-within:opacity-100 no-hover:opacity-100 ${guest ? "hidden" : ""}`}>
           {canEdit && (
             <button
               onClick={() => onEdit(comment.id, comment.body)}

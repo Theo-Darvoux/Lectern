@@ -22,9 +22,20 @@ from app.core.storage.facade import (
     upload_file,
     upload_file_multipart,
 )
-from app.services.backup.archive_validation import validate_backup_archive
-from app.services.backup.limits import BACKUP_MAX_OBJECTS, BACKUP_PREFIXES
-from app.services.backup.table_io import TABLE_DELETE_ORDER, TABLE_INSERT_ORDER, restore_table
+from app.services.auth import mark_installation_bootstrapped
+from app.services.backup.archive_validation import archived_prefixes, validate_backup_archive
+from app.services.backup.limits import BACKUP_MAX_OBJECTS
+from app.services.backup.schema_revision import (
+    check_restorable_revision,
+    downgrade_schema,
+    read_schema_revision,
+    upgrade_schema,
+)
+from app.services.backup.table_io import (
+    TABLE_DELETE_ORDER,
+    read_table_columns,
+    restore_table,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -33,8 +44,50 @@ logger = logging.getLogger(__name__)
 _RESTORE_MULTIPART_THRESHOLD = 5 * 1024 * 1024  # 5 MiB
 
 
-async def restore_from_zip_path(db: AsyncSession, zip_path: Path) -> dict[str, Any]:
+async def _restore_database(
+    db: AsyncSession, db_data: dict[str, list[dict[str, Any]]], backup_revision: str | None
+) -> None:
+    """Replace every row, inserting them on the schema they were read from.
+
+    A backup made on an older schema goes back to it with the tables empty, then the
+    usual migrations convert the restored rows.
+    """
+    live_revision = await read_schema_revision(db)
+    backup_revision = backup_revision or live_revision
+    if backup_revision is not None and backup_revision != live_revision:
+        check_restorable_revision(backup_revision, live_revision)
+
+    for tbl in TABLE_DELETE_ORDER:
+        # Never continue from a partial wipe. PostgreSQL also marks the entire
+        # transaction failed after a statement error, so "skip and continue"
+        # cannot provide compatibility and only hides destructive failures.
+        await db.execute(text(f'DELETE FROM "{tbl}"'))
+
+    if backup_revision is not None and backup_revision != live_revision:
+        await downgrade_schema(db, backup_revision)
+
+    columns = await read_table_columns(db)
+    for tbl, rows in db_data.items():
+        if tbl not in columns:
+            raise ValueError(f"Backup table {tbl!r} does not exist in the database")
+        await restore_table(db, tbl, rows, columns[tbl])
+
+    if live_revision is not None and backup_revision != live_revision:
+        await upgrade_schema(db, live_revision)
+
+    if "installation_state" not in db_data:
+        # Old backups have no bootstrap marker. Never turn a restore into a fresh
+        # installation that a remote visitor can claim.
+        await mark_installation_bootstrapped(db)
+    await db.flush()
+
+
+async def restore_from_zip_path(
+    db: AsyncSession, zip_path: Path, *, schema_revision: str | None = None
+) -> dict[str, Any]:
     """Full-replacement restore from a local ZIP file. Returns the manifest.
+
+    ``schema_revision`` is the Alembic revision of an archive that does not record it.
 
     Supports both v1.0 and v2.0 backup archives.  v1 archives lack the
     ``s3_metadata.json`` sidecar; objects are restored with safe defaults
@@ -58,24 +111,14 @@ async def restore_from_zip_path(db: AsyncSession, zip_path: Path) -> dict[str, A
             "full metadata."
         )
 
-    # Wipe existing DB rows (reverse FK order)
-    for tbl in TABLE_DELETE_ORDER:
-        # Never continue from a partial wipe. PostgreSQL also marks the entire
-        # transaction failed after a statement error, so "skip and continue"
-        # cannot provide compatibility and only hides destructive failures.
-        await db.execute(text(f'DELETE FROM "{tbl}"'))
-
-    # Restore DB rows (forward FK order)
-    for tbl in TABLE_INSERT_ORDER:
-        await restore_table(db, tbl, db_data.get(tbl, []))
-
-    await db.flush()
+    await _restore_database(db, db_data, manifest.get("schema_revision") or schema_revision)
 
     # Snapshot every managed object before changing storage. S3 has no
     # multi-object transaction, so these server-side copies are the rollback
-    # journal for upload/delete failures during full replacement.
+    # journal for upload/delete failures during full replacement. Each copy keeps
+    # its key as a suffix: if the process is killed, copying the prefix back is enough.
     existing_keys: list[str] = []
-    for prefix in BACKUP_PREFIXES:
+    for prefix in archived_prefixes(manifest):
         async for obj in list_objects(prefix):
             existing_keys.append(obj["Key"])
             if len(existing_keys) > BACKUP_MAX_OBJECTS:
@@ -83,7 +126,7 @@ async def restore_from_zip_path(db: AsyncSession, zip_path: Path) -> dict[str, A
     existing_keys = sorted(set(existing_keys))
 
     rollback_prefix = f"restore-rollback/{uuid.uuid4()}/"
-    rollback_keys = {key: f"{rollback_prefix}{index}" for index, key in enumerate(existing_keys)}
+    rollback_keys = {key: f"{rollback_prefix}{key}" for key in existing_keys}
     restored_keys: set[str] = set()
     attempted_keys: set[str] = set()
     rollback_completed = False

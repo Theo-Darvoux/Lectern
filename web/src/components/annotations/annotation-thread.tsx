@@ -176,7 +176,7 @@ function AnnotationItem({
                             </button>
                         )}
                         {canDelete && (
-                            <div className="opacity-0 group-hover:opacity-100 transition-opacity flex items-center">
+                            <div className="opacity-0 group-hover:opacity-100 no-hover:opacity-100 transition-opacity flex items-center">
                                 <ConfirmDeleteDialog
                                     onConfirm={() => onDelete(annotation.id)}
                                     title={t("deleteAnnotation")}

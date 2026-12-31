@@ -6,6 +6,7 @@ from __future__ import annotations
 import uuid
 from unittest.mock import patch
 
+import pytest
 from httpx import AsyncClient
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -93,7 +94,12 @@ async def test_og_meta_per_resource_directory_title(
         patch.object(settings, "site_name", "Mon Wiki"),
         patch.object(settings, "site_description", "Default desc"),
     ):
-        resp = await client.get("/api/og/meta", params={"path": "/browse/maths/"})
+        closed = await client.get("/api/og/meta", params={"path": "/browse/maths/"})
+        with patch.object(settings, "guest_access_enabled", True):
+            resp = await client.get("/api/og/meta", params={"path": "/browse/maths/"})
+    # Without guest access, nothing about the content is readable before signing in.
+    assert closed.json()["title"] == "Mon Wiki"
+    assert "maths" not in closed.json()["description"]
     assert resp.status_code == 200
     body = resp.json()
     assert body["title"] == "Mathématiques • Mon Wiki"
@@ -153,8 +159,11 @@ async def test_og_image_ignores_free_text_parameters(client: AsyncClient) -> Non
 
 
 async def test_og_meta_qcm_and_user_profile_resources(
-    client: AsyncClient, db_session: AsyncSession
+    client: AsyncClient, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    from app.config import settings
+
+    monkeypatch.setattr(settings, "guest_access_enabled", True)
     user_id = uuid.uuid4()
     user = User(
         id=user_id,

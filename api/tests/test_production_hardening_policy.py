@@ -64,6 +64,8 @@ def test_production_compose_is_accepted_by_the_real_compose_cli(tmp_path: Path) 
         text=True,
     )
     config = json.loads(rendered.stdout)
+    assert not config["services"]["postgres"].get("ports")
+    assert [port["published"] for port in config["services"]["nginx"]["ports"]] == ["9080"]
     delivery = config["services"]["selfhost-worker"]
     assert delivery["environment"]["S3_ENDPOINT"] == "seaweedfs-s3:8333"
     assert delivery["environment"]["WORKER_ZIP_HMAC_SECRET"] == "compose-hmac-test-secret"
@@ -163,7 +165,8 @@ def test_self_hosted_delivery_uses_hardened_runtime_and_production_storage_endpo
     assert "- no-new-privileges:true" in block
     assert "cap_drop:\n      - ALL" in block
     assert "pids: 128" in block
-    assert "WORKER_ZIP_HMAC_SECRET must be set" in block
+    # Compose reads this even with the profile off: the worker itself refuses a missing secret.
+    assert "WORKER_ZIP_HMAC_SECRET: ${WORKER_ZIP_HMAC_SECRET:-}" in block
 
     production = _read("compose.prod.yaml")
     production_block = production.split("  selfhost-worker:", 1)[1].split("\n  nginx:", 1)[0]

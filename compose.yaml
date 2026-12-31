@@ -16,12 +16,8 @@
 #     COMPOSE_PROFILES=seaweedfs-prod,selfhost-worker
 #
 # Key behavioral env vars (see .env.example for full docs and prod values):
-#   API_CMD             — API server command (default: uvicorn --reload)
-#   WEB_CMD             — web server command (default: next dev --turbopack)
 #   WEB_CPU_LIMIT       — CPU limit for web container (default: 4 cores for dev)
 #   WEB_MEMORY_LIMIT    — memory limit for web container (default: 4G for dev)
-#   NGINX_HOST_PORT     — host port nginx binds to (default: 80)
-#   NGINX_CONF_TEMPLATE — nginx config template path (default: dev template)
 #
 # Hot-reload in dev (Docker Compose v2.22+):
 #   docker compose up --watch
@@ -105,7 +101,7 @@ services:
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
       POSTGRES_DB: ${POSTGRES_DB}
     ports:
-      - "5432:5432"
+      - "127.0.0.1:5432:5432"
     volumes:
       - postgres_data:/var/lib/postgresql/data
       - ./infra/docker/postgres/init.sql:/docker-entrypoint-initdb.d/init.sql
@@ -403,10 +399,7 @@ services:
     restart: unless-stopped
     image: nginx:alpine
     entrypoint: []
-    command: >
-      /bin/sh -c "envsubst '$$CORS_ALLOWED_HEADERS' < /etc/nginx/templates/nginx.conf.template > /tmp/nginx.conf && exec nginx -c /tmp/nginx.conf -g 'daemon off;'"
-    environment:
-      CORS_ALLOWED_HEADERS: ${CORS_ALLOWED_HEADERS:-Content-Type,Authorization,X-Client-ID,X-Upload-ID,Accept,X-Requested-With,Upload-Checksum,Tus-Checksum-Algorithm}
+    command: [ "nginx", "-c", "/etc/nginx/templates/nginx.conf.template", "-g", "daemon off;" ]
     ports:
       - "80:80"
     volumes:
@@ -494,6 +487,10 @@ services:
       interval: 10s
       timeout: 5s
       retries: 6
+    deploy:
+      resources:
+        limits:
+          memory: 512M
 
   seaweedfs-volume1:
     profiles: [ seaweedfs-prod ]
@@ -508,6 +505,10 @@ services:
       volume -dir=/data -ip.bind=0.0.0.0 -mserver=seaweedfs-master:9333 -port=8081 -dataCenter=dc1 -rack=rack1
     volumes:
       - /opt/seaweedfs/volume1:/data
+    deploy:
+      resources:
+        limits:
+          memory: 1G
 
   seaweedfs-volume2:
     profiles: [ seaweedfs-prod ]
@@ -522,6 +523,10 @@ services:
       volume -dir=/data -ip.bind=0.0.0.0 -mserver=seaweedfs-master:9333 -port=8082 -dataCenter=dc1 -rack=rack2
     volumes:
       - /opt/seaweedfs/volume2:/data
+    deploy:
+      resources:
+        limits:
+          memory: 1G
 
   seaweedfs-filer:
     profiles: [ seaweedfs-prod ]
@@ -536,6 +541,10 @@ services:
       filer -ip.bind=0.0.0.0 -master=seaweedfs-master:9333 -defaultReplicaPlacement=010
     volumes:
       - /opt/seaweedfs/filer:/data
+    deploy:
+      resources:
+        limits:
+          memory: 1G
 
   seaweedfs-s3:
     profiles: [ seaweedfs-prod ]
@@ -551,7 +560,7 @@ services:
     volumes:
       - /opt/seaweedfs/s3.json:/etc/seaweedfs/s3.json:ro
     healthcheck:
-      test: [ "CMD-SHELL", "wget -q -O /dev/null http://localhost:8333/ 2>&1 | grep -q '' && exit 0 || exit 1" ]
+      test: [ "CMD-SHELL", "wget -q -O /dev/null http://localhost:8333/healthz || exit 1" ]
       interval: 10s
       timeout: 5s
       retries: 6
@@ -572,7 +581,7 @@ services:
       - frontend
     environment:
       PORT: "8788"
-      WORKER_ZIP_HMAC_SECRET: ${WORKER_ZIP_HMAC_SECRET:?WORKER_ZIP_HMAC_SECRET must be set}
+      WORKER_ZIP_HMAC_SECRET: ${WORKER_ZIP_HMAC_SECRET:-}
       S3_ENDPOINT: ${S3_ENDPOINT:-seaweedfs:8333}
       S3_USE_SSL: ${S3_USE_SSL:-false}
       S3_REGION: ${S3_REGION:-us-east-1}

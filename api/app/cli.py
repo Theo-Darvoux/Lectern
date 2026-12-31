@@ -59,15 +59,20 @@ def restore_backup_offline(
         "--confirm-offline",
         help="Confirm that every API and worker instance is stopped.",
     ),
+    schema_revision: str | None = typer.Option(
+        None,
+        "--schema-revision",
+        help="Alembic revision the backup was made on, for a backup that does not record it.",
+    ),
 ) -> None:
     """Restore a full backup while all mutating application processes are stopped."""
     if not confirm_offline:
         typer.echo("Refusing restore: stop every API/worker and pass --confirm-offline.")
         raise typer.Exit(code=2)
-    asyncio.run(_restore_backup_offline(path.resolve()))
+    asyncio.run(_restore_backup_offline(path.resolve(), schema_revision))
 
 
-async def _restore_backup_offline(path: Path) -> None:
+async def _restore_backup_offline(path: Path, schema_revision: str | None = None) -> None:
     from app.core.database.database import async_session_factory
     from app.core.database.post_commit import (
         PostCommitKey,
@@ -81,7 +86,7 @@ async def _restore_backup_offline(path: Path) -> None:
         session.info[PostCommitKey.MANAGED_TRANSACTION] = True
         commit_attempted = False
         try:
-            manifest = await restore_from_zip_path(session, path)
+            manifest = await restore_from_zip_path(session, path, schema_revision=schema_revision)
             commit_attempted = True
             await session.commit()
         except BaseException:
@@ -118,6 +123,17 @@ async def _restore_backup_offline(path: Path) -> None:
             session.info.pop(PostCommitKey.MANAGED_TRANSACTION, None)
     typer.echo(f"Offline restore complete (backup version {manifest.get('version')}).")
 
+    from app.workers.index_content import reconcile_search_documents
+
+    try:
+        await _reindex()
+        # Reindexing only adds: also drop what the restored database does not have.
+        await reconcile_search_documents({"db_sessionmaker": async_session_factory})
+    except Exception as exc:
+        typer.echo(f"The data is restored, but the search index is not: {exc}")
+        typer.echo("Start MeiliSearch, then run: python -m app.cli reindex")
+        raise typer.Exit(code=1) from exc
+
 
 @app.command()
 def seed(
@@ -148,9 +164,12 @@ async def _seed(email: str, role: str) -> None:
 
     async with async_session_factory() as session:
         role_enum = UserRole(role)
+        if role_enum == UserRole.GUEST:
+            typer.echo("Refusing seed: the guest role is reserved for the shared guest account.")
+            raise typer.Exit(code=2)
         from app.services.auth import (
             acquire_setup_lock,
-            ensure_admin_removal_safe,
+            change_user_role,
             mark_installation_bootstrapped,
         )
 
@@ -164,9 +183,7 @@ async def _seed(email: str, role: str) -> None:
             .execution_options(populate_existing=True)
         )
         if user is not None:
-            if user.is_admin and role_enum not in ADMIN_ROLES:
-                await ensure_admin_removal_safe(session, user.id)
-            user.role = role_enum
+            await change_user_role(session, user, role_enum)
             typer.echo(f"Updated {email} to role '{role}'")
         else:
             user = User(email=email, role=role_enum)

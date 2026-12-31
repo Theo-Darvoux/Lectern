@@ -7,7 +7,6 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.common.exceptions import BadRequestError, NotFoundError
-from app.core.events.coalesce import JobKind
 from app.models.directory import Directory
 from app.models.material import Material
 from app.models.pull_request import PullRequest
@@ -15,8 +14,8 @@ from app.services.pr.contracts import ForwardOperation
 from app.services.pr.hierarchy import (
     acquire_directory_tree_lock,
     assert_directory_slug_available,
-    enqueue_index_once,
     enqueue_reindex_directory_recursive,
+    relocate_material,
     unique_material_slug,
     validate_directory_parent,
 )
@@ -72,11 +71,10 @@ class MoveItem(ForwardOperation):
                 )
                 if parent_dir is None:
                     raise NotFoundError("Parent directory not found")
-            mat.directory_id = new_parent
-            # Re-slug to ensure uniqueness in new location
-            mat.slug = await unique_material_slug(db, new_parent, mat.title, exclude_id=mat.id)
-            await db.flush()
-            enqueue_index_once(db, JobKind.INDEX_MATERIAL, mat.id)
+            if mat.parent_material_id is not None:
+                raise BadRequestError("An attachment moves with its document")
+            slug = await unique_material_slug(db, new_parent, mat.title, exclude_id=mat.id)
+            await relocate_material(db, mat, new_parent, slug)
             return mat.id
 
     def changes_directory_tree(self, op: dict[str, typing.Any]) -> bool:
@@ -86,6 +84,8 @@ class MoveItem(ForwardOperation):
         self, db: AsyncSession, op: dict[str, typing.Any], id_map: dict[str, uuid.UUID]
     ) -> dict[str, typing.Any] | None:
         target_id = resolve(str(op["target_id"]), id_map)
+        new_parent_id = resolve(op.get("new_parent_id"), id_map)
+        moved_to = str(new_parent_id) if new_parent_id else None
         if op["target_type"] == "directory":
             d = await db.scalar(
                 select(Directory).where(Directory.id == target_id).with_for_update()
@@ -94,6 +94,7 @@ class MoveItem(ForwardOperation):
                 return {
                     "target_type": "directory",
                     "prev_parent_id": str(d.parent_id) if d.parent_id else None,
+                    "moved_to": moved_to,
                 }
         else:
             mat = await db.scalar(
@@ -104,6 +105,7 @@ class MoveItem(ForwardOperation):
                     "target_type": "material",
                     "prev_directory_id": str(mat.directory_id) if mat.directory_id else None,
                     "prev_slug": mat.slug,
+                    "moved_to": moved_to,
                 }
 
         return None

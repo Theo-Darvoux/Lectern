@@ -83,7 +83,14 @@ The platform supports several login methods; turn on the ones you want.
 - **Email + password** — `CLASSIC_AUTH_ENABLED=true`.
 - **Two-factor (TOTP)** — on by default (`TOTP_ENABLED=true`).
 - **Guest browsing** — `GUEST_ACCESS_ENABLED=true` for read-only access without
-  an account.
+  an account. While it is off, link previews show only the site's name and
+  description.
+
+A new account must accept the privacy terms on its first visit. Until then the API
+refuses every change except giving that consent, signing out and deleting the account.
+
+Sign-in codes are limited to 3 per email address every 15 minutes, and to 60 requests
+per IP address, so that a campus behind one address can sign in at the same time.
 
 When email + password login is enabled, users who originally registered with an
 email code or Google can create their first password under **Settings →
@@ -128,11 +135,18 @@ with the `bureau` role. The screen is only reachable while no admin exists; once
 one does, the setup endpoint permanently returns a conflict and the screen
 redirects to the login page.
 
+In production the screen also asks for `BOOTSTRAP_TOKEN`: generate it with
+`openssl rand -hex 32`, set it in `.env` and restart the API before you open the
+screen. Without it, the setup is refused. You can remove it once the account exists.
+
 Prefer the CLI? You can still seed an admin directly:
 
 ```bash
-docker compose exec api uv run python -m app.cli seed --email you@yourorg.com
+docker compose exec api python -m app.cli seed --email you@yourorg.com
 ```
+
+In production, stop the API and the workers first and add `--confirm-offline`;
+the command refuses to run otherwise.
 
 This promotes (or creates) that user to the `bureau` role. Need to log someone
 in without sending mail? `... app.cli magic-link you@yourorg.com`.
@@ -140,7 +154,7 @@ in without sending mail? `... app.cli magic-link you@yourorg.com`.
 Typed the wrong email during setup? Fix it without recreating the account:
 
 ```bash
-docker compose exec api uv run python -m app.cli change-email wrong@yourorg.com you@yourorg.com
+docker compose exec api python -m app.cli change-email wrong@yourorg.com you@yourorg.com
 ```
 
 ---
@@ -302,12 +316,15 @@ memory-hungry, and the per-service resource limits in the compose file assume th
 
 ## Observability
 
-- **Metrics** — Prometheus scrapes `GET /metrics`. Inside a private network you
+- **Metrics** — Prometheus scrapes `GET /metrics` on the API. It covers every worker,
+  each with its own `worker` label (the container ID). Nginx does not expose it: scrape
+  `127.0.0.1:8000` on the host, or `api:8000` from the Compose network. Inside a private network you
   can leave it open; otherwise set `METRICS_TOKEN` and send it as
   `Authorization: Bearer <value>`. Secrets are not accepted in query strings.
 - **Tracing** — point `OTEL_ENDPOINT` at your OTLP collector (e.g.
   `localhost:4317`) to export OpenTelemetry traces. Empty disables it.
-- **Health** — `GET /api/health` is an unauthenticated liveness check.
+- **Health** — `GET /api/health` needs no authentication. It answers `503` when the
+  database, Redis or the job queue client is unavailable, and names which one.
 
 ---
 

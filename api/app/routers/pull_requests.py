@@ -44,7 +44,7 @@ from app.services.pr import (
     reject_pr_service,
     revert_pr_service,
 )
-from app.services.pr_visibility import project_pr_for_viewer
+from app.services.pr_visibility import project_pr_comment_for_viewer, project_pr_for_viewer
 
 logger = logging.getLogger(__name__)
 
@@ -148,7 +148,7 @@ async def approve_pull_request(
 async def reject_pull_request(
     id: uuid.UUID,
     data: RejectRequest,
-    db: Annotated[AsyncSession, Depends(get_db)],
+    db: CommittedDb,
     current_user: Annotated[User, Depends(require_moderator())],
 ) -> dict[str, Any]:
     await reject_pr_service(db, id, data.reason, current_user)
@@ -177,7 +177,7 @@ async def revert_pull_request(
 @router.post("/{id}/cancel")
 async def cancel_pull_request(
     id: uuid.UUID,
-    db: Annotated[AsyncSession, Depends(get_db)],
+    db: CommittedDb,
     current_user: Annotated[User, Depends(get_current_user)],
 ) -> dict[str, Any]:
     """Author cancels their own open pull request."""
@@ -201,8 +201,9 @@ async def get_pull_request_preview(
     db: Annotated[AsyncSession, Depends(get_db)],
     current_user: Annotated[User, Depends(require_not_guest())],
     op_index: int = Query(0, ge=0, alias="opIndex"),
+    applied: bool = Query(False),
 ) -> dict[str, Any]:
-    preview = await get_pr_preview_service(db, id, op_index, current_user)
+    preview = await get_pr_preview_service(db, id, op_index, current_user, applied=applied)
     return preview
 
 
@@ -212,6 +213,10 @@ async def list_pull_request_comments(
     db: Annotated[AsyncSession, Depends(get_db)],
     current_user: Annotated[User, Depends(require_not_guest())],
 ) -> list[PRCommentOut]:
+    pr = await db.scalar(select(PullRequest).where(PullRequest.id == id))
+    if not pr:
+        raise NotFoundError("Pull request not found")
+
     stmt = (
         select(PRComment)
         .options(joinedload(PRComment.author))
@@ -220,7 +225,7 @@ async def list_pull_request_comments(
     )
     res = await db.execute(stmt)
     comments = list(res.scalars().all())
-    return [PRCommentOut.model_validate(c) for c in comments]
+    return [project_pr_comment_for_viewer(c, pr, current_user) for c in comments]
 
 
 @router.post("/{id}/comments", response_model=PRCommentOut)
@@ -267,4 +272,4 @@ async def create_pull_request_comment(
             link=f"/pull-requests/{pr.id}",
         )
 
-    return PRCommentOut.model_validate(c)
+    return project_pr_comment_for_viewer(c, pr, current_user)

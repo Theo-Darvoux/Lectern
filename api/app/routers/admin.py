@@ -17,11 +17,11 @@ from app.core.database.redis import RedisClient, get_redis
 from app.dependencies.auth import require_role
 from app.models.auth_config import AllowedDomain
 from app.models.dead_letter import DeadLetterJob
-from app.models.user import ADMIN_ROLES, User, UserRole
+from app.models.user import ADMIN_ROLES, GUEST_EMAIL, User, UserRole
 from app.schemas.common import DetailedHealthResponse
 from app.services.account_data import hard_delete_user
 from app.services.auth import (
-    ensure_admin_removal_safe,
+    change_user_role,
     get_full_auth_config,
     lock_admin_authority_change,
 )
@@ -131,12 +131,7 @@ async def admin_update_role(
     )
     if not target:
         raise NotFoundError("User not found")
-    if target.is_admin and new_role not in ADMIN_ROLES:
-        await ensure_admin_removal_safe(db, target.id)
-    if target.role != new_role:
-        target.role = new_role
-        target.auth_generation += 1
-    await db.flush()
+    await change_user_role(db, target, new_role)
     return {"status": "ok", "role": new_role.value}
 
 
@@ -154,6 +149,8 @@ async def admin_delete_user(
     )
     if not target:
         raise NotFoundError("User not found")
+    if target.email == GUEST_EMAIL:
+        raise BadRequestError("The shared guest account cannot be deleted")
     await hard_delete_user(db, target)
     return {"status": "ok"}
 

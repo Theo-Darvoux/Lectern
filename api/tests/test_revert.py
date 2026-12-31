@@ -1542,10 +1542,10 @@ class TestRevertEdgeCases:
         result = await db_session.execute(select(Directory).where(Directory.name == "AutoApproved"))
         assert result.scalar_one_or_none() is None
 
-    async def test_revert_edit_overwrites_later_edits(
+    async def test_revert_edit_is_refused_after_a_later_edit(
         self, client: AsyncClient, db_session: AsyncSession
     ) -> None:
-        """If a later PR edits the same material, revert still restores pre-PR-A state."""
+        """If a later PR edits the same field, reverting the first would discard that work."""
         student = await _create_user(db_session, UserRole.STUDENT)
         admin = await _create_user(db_session, UserRole.BUREAU)
         d = await _create_directory(db_session, "Dir")
@@ -1576,15 +1576,14 @@ class TestRevertEdgeCases:
         await db_session.refresh(m)
         assert m.title == "V3Title"
 
-        # Revert PR A — should go back to V1, destroying V3
         resp = await client.post(
             f"/api/pull-requests/{pr_a['id']}/revert",
             headers=_auth_headers(admin),
         )
-        assert resp.status_code == 201
+        assert resp.status_code == 409
 
         await db_session.refresh(m)
-        assert m.title == "V1Title"
+        assert m.title == "V3Title"
 
     async def test_slug_uniqueness_after_soft_delete(
         self, client: AsyncClient, db_session: AsyncSession

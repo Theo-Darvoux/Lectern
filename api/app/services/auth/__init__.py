@@ -8,6 +8,7 @@ from app.services.auth.accounts import (
     get_or_create_user,
 )
 from app.services.auth.admin_authority import (
+    change_user_role,
     ensure_admin_removal_safe,
     lock_admin_authority_change,
 )
@@ -97,6 +98,7 @@ __all__ = [
     "authenticate_user",
     "blacklist_token",
     "bootstrap_token_required",
+    "change_user_role",
     "check_rate_limit",
     "check_verify_rate_limit",
     "consume_classic_login_budget",

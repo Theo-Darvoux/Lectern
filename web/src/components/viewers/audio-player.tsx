@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useRef, useState, useCallback } from "react";
+import { useEffect, useEffectEvent, useRef, useState, useCallback } from "react";
 import { 
     Play, 
     Pause, 
@@ -24,6 +24,10 @@ import { API_BASE, fetchMaterialBlob } from "@/lib/api-client";
 import { ViewerShell } from "./viewer-shell";
 import { useTranslations } from "next-intl";
 
+// Decoding for the waveform keeps the whole recording in memory as raw samples, about
+// 20 MB per minute in stereo. Longer recordings play without a waveform.
+const MAX_WAVEFORM_SECONDS = 15 * 60;
+
 interface AudioPlayerProps {
     fileKey: string;
     materialId: string;
@@ -32,7 +36,6 @@ interface AudioPlayerProps {
 export function AudioPlayer({ materialId, fileKey }: AudioPlayerProps) {
     const t = useTranslations("Viewers");
     const { resolvedTheme } = useTheme();
-    const [isLoading, setIsLoading] = useState(true);
     const [isPlaying, setIsPlaying] = useState(false);
     const [currentTime, setCurrentTime] = useState(0);
     const [duration, setDuration] = useState(0);
@@ -40,6 +43,8 @@ export function AudioPlayer({ materialId, fileKey }: AudioPlayerProps) {
     const [isMuted, setIsMuted] = useState(false);
     const [playbackRate, setPlaybackRate] = useState(1);
     const [audioBuffer, setAudioBuffer] = useState<AudioBuffer | null>(null);
+    // The file whose metadata announced a recording short enough to decode.
+    const [waveformUrl, setWaveformUrl] = useState<string | null>(null);
  
     const streamUrl = `${API_BASE}/materials/${materialId}/file?v=${fileKey}`;
  
@@ -50,39 +55,27 @@ export function AudioPlayer({ materialId, fileKey }: AudioPlayerProps) {
     const isDark = resolvedTheme === "dark";
  
     useEffect(() => {
+        setAudioBuffer(null);
+        if (waveformUrl !== streamUrl) return;
         let cancelled = false;
- 
-        const loadAudio = async () => {
+
+        const loadWaveform = async () => {
             try {
-                setIsLoading(true);
                 const blob = await fetchMaterialBlob(materialId);
                 if (cancelled) return;
- 
-                const arrayBuffer = await blob.arrayBuffer();
+                const data = await blob.arrayBuffer();
                 if (cancelled) return;
- 
-                try {
-                    const offlineCtx = new OfflineAudioContext(1, 1, 44100);
-                    const decodedData = await offlineCtx.decodeAudioData(arrayBuffer);
-                    if (cancelled) return;
- 
-                    setAudioBuffer(decodedData);
-                    setDuration(decodedData.duration);
-                } catch (decodeErr) {
-                    console.error("Waveform decode failed:", decodeErr);
-                }
-                
-                setIsLoading(false);
+                const decoded = await new OfflineAudioContext(1, 1, 44100).decodeAudioData(data);
+                if (!cancelled) setAudioBuffer(decoded);
             } catch (error) {
                 console.error("Failed to load audio waveform:", error);
-                if (!cancelled) setIsLoading(false);
             }
         };
- 
-        loadAudio();
- 
+
+        void loadWaveform();
+
         return () => { cancelled = true; };
-    }, [materialId, fileKey]);
+    }, [materialId, streamUrl, waveformUrl]);
 
     const drawWaveform = useCallback((buffer: AudioBuffer, color: string, canvasEl: HTMLCanvasElement) => {
         const ctx = canvasEl.getContext("2d");
@@ -157,8 +150,21 @@ export function AudioPlayer({ materialId, fileKey }: AudioPlayerProps) {
     };
 
     const handleLoadedMetadata = () => {
-        if (audioRef.current) setDuration(audioRef.current.duration);
+        const audio = audioRef.current;
+        if (!audio) return;
+        setDuration(audio.duration);
+        audio.playbackRate = playbackRate;
+        audio.volume = volume;
+        audio.muted = isMuted;
+        // A stream without a known length reports Infinity.
+        if (audio.duration <= MAX_WAVEFORM_SECONDS) setWaveformUrl(streamUrl);
     };
+
+    // A small or cached file can announce its metadata before React listens to the event.
+    const readEarlyMetadata = useEffectEvent(() => {
+        if (audioRef.current && audioRef.current.readyState >= 1) handleLoadedMetadata();
+    });
+    useEffect(() => readEarlyMetadata(), [streamUrl]);
 
     const handleSeek = (time: number) => {
         if (audioRef.current) {
@@ -199,32 +205,10 @@ export function AudioPlayer({ materialId, fileKey }: AudioPlayerProps) {
         }
     };
 
-    useEffect(() => {
-        if (!isLoading && audioRef.current) {
-            audioRef.current.playbackRate = playbackRate;
-            audioRef.current.volume = volume;
-            audioRef.current.muted = isMuted;
-        }
-    }, [isLoading, playbackRate, volume, isMuted]);
-
     return (
         <ViewerShell loading={false} error={null}>
             <div className="flex-1 flex flex-col items-center justify-center p-4 md:p-8 w-full h-full">
                 <div className="w-full max-w-4xl mx-auto flex flex-col items-center justify-center">
-            {isLoading ? (
-                <div className="flex flex-col items-center gap-6">
-                    <div className="relative flex items-center justify-center">
-                         <div className="absolute h-24 w-24 blur-3xl bg-primary/20 rounded-full animate-pulse" />
-                         <div className="h-16 w-16 rounded-2xl bg-primary/10 flex items-center justify-center border border-primary/20">
-                            <Music className="h-8 w-8 text-primary animate-bounce" />
-                         </div>
-                    </div>
-                    <div className="text-center space-y-1">
-                        <p className="text-sm font-semibold">{t("preparingAudio")}</p>
-                        <p className="text-xs text-muted-foreground animate-pulse">{t("analyzingFrequencies")}</p>
-                    </div>
-                </div>
-            ) : (
                 <div className="w-full relative overflow-hidden bg-card text-card-foreground rounded-[2.5rem] border shadow-2xl transition-colors duration-300 border-border/50 dark:border-white/5">
                     <div className="absolute top-0 left-1/2 -translate-x-1/2 w-1/2 h-1/2 bg-primary/5 blur-[120px] pointer-events-none" />
 
@@ -344,7 +328,6 @@ export function AudioPlayer({ materialId, fileKey }: AudioPlayerProps) {
                         {t("audioNotSupported")}
                     </audio>
                 </div>
-            )}
                 </div>
             </div>
         </ViewerShell>

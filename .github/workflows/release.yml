@@ -53,8 +53,27 @@ jobs:
           platforms: linux/amd64
           push: true
           build-args: NEXT_PUBLIC_COMMIT_SHA=${{ github.sha }}
-          tags: |
-            ghcr.io/theo-darvoux/lectern/${{ matrix.image }}:sha-${{ github.sha }}
-            ghcr.io/theo-darvoux/lectern/${{ matrix.image }}:${{ github.ref_type == 'tag' && github.ref_name || 'latest' }}
+          tags: ghcr.io/theo-darvoux/lectern/${{ matrix.image }}:sha-${{ github.sha }}
           cache-from: type=gha,scope=${{ matrix.image }}
           cache-to: type=gha,scope=${{ matrix.image }},mode=max
+
+  # Moves `latest` (or the release tag) once every image exists, so a failed build
+  # never leaves the images on two different versions.
+  tag:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      packages: write
+    steps:
+      - uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4.6.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - env:
+          TAG: ${{ github.ref_type == 'tag' && github.ref_name || 'latest' }}
+        run: |
+          for image in api worker web selfhost-worker; do
+            name="ghcr.io/theo-darvoux/lectern/$image"
+            docker buildx imagetools create --tag "$name:$TAG" "$name:sha-$GITHUB_SHA"
+          done

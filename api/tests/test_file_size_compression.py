@@ -137,7 +137,7 @@ async def test_exec_create_material_fetches_db_size():
             "app.services.pr.operations.materials.unique_material_slug",
             AsyncMock(return_value="slug"),
         ),
-        patch("app.services.pr.operations.materials.Tag", MagicMock()),
+        patch("app.services.pr.operations.materials.resolve_tags", AsyncMock(return_value=[])),
         patch("app.services.pr.operations.materials.select", MagicMock()),
         patch("app.services.pr.versions.select", MagicMock()),
     ):

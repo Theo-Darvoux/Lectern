@@ -7,7 +7,7 @@ import Link from "next/link";
 import { useTranslations } from "next-intl";
 import { toast } from "sonner";
 import { AuthGuard } from "@/components/auth-guard";
-import { QCMEditor } from "@/components/qcm/qcm-editor";
+import { QCMAutosavedEditor } from "@/components/qcm/qcm-autosaved-editor";
 import { applyStagedEdits } from "@/hooks/use-augmented-listing";
 import { getMaterialFileUrl, apiFetch, invalidateMaterialFileUrl } from "@/lib/api-client";
 import { MIME_QCM } from "@/lib/file-utils";
@@ -86,7 +86,11 @@ function EditQCMPageInner() {
     };
   }, [materialId, t]);
 
-  const buildOperation = async (qcm: QCMFile, meta: QCMMeta): Promise<EditMaterialOp> => ({
+  const buildOperation = async (
+    qcm: QCMFile,
+    meta: QCMMeta,
+    baseVersion?: number,
+  ): Promise<EditMaterialOp> => ({
     op: "edit_material",
     material_id: materialId,
     target_title: materialTitle,
@@ -94,22 +98,22 @@ function EditQCMPageInner() {
     description: meta.description,
     tags: meta.tags ?? [],
     diff_summary: t("diffSummary"),
-    version_lock: versionLock,
+    version_lock: baseVersion,
     ...(await stageQcmFile(qcm, meta.title)),
   });
 
-  const handleSubmit = async (qcm: QCMFile, meta: QCMMeta) => {
+  const handleSubmit = async (qcm: QCMFile, meta: QCMMeta, baseVersion?: number) => {
     setIsSubmitting(true);
     try {
       const pr = await submitDirectOperations(
-        [await buildOperation(qcm, meta)],
+        [await buildOperation(qcm, meta, baseVersion)],
         t("editTitle", { title: meta.title }),
         undefined,
         tAuto,
       );
       if (!pr) {
         setIsSubmitting(false);
-        return;
+        return false;
       }
       const draft = findDraftEdit(materialId);
       if (draft) removeOperation(draft.id);
@@ -120,22 +124,26 @@ function EditQCMPageInner() {
       invalidateMaterialFileUrl(materialId);
 
       router.push(`/pull-requests/${pr.id}`);
+      return true;
     } catch (err) {
       toast.error(err instanceof Error ? err.message : t("submitFailed"));
       setIsSubmitting(false);
+      return false;
     }
   };
 
-  const handleSaveDraft = async (qcm: QCMFile, meta: QCMMeta) => {
+  const handleSaveDraft = async (qcm: QCMFile, meta: QCMMeta, baseVersion?: number) => {
     setIsSavingDraft(true);
     try {
-      addOperation(await buildOperation(qcm, meta));
+      addOperation(await buildOperation(qcm, meta, baseVersion));
       toast.success(t("saved"));
       if (window.history.length > 1) router.back();
       else router.push("/browse");
+      return true;
     } catch (err) {
       toast.error(err instanceof Error ? err.message : t("saveFailed"));
       setIsSavingDraft(false);
+      return false;
     }
   };
 
@@ -167,10 +175,12 @@ function EditQCMPageInner() {
         <span className="text-foreground font-medium shrink-0">{t("edit")}</span>
       </nav>
       <h1 className="text-xl font-bold mb-6">{t("editHeading")}</h1>
-      <QCMEditor
+      <QCMAutosavedEditor
         initialData={qcmData}
         initialMeta={initialMeta}
         materialId={materialId}
+        slot={`edit:${materialId}`}
+        baseVersion={versionLock}
         onSubmit={handleSubmit}
         isSubmitting={isSubmitting}
         onSaveDraft={handleSaveDraft}

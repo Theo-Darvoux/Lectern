@@ -8,3 +8,24 @@ updates:
     labels:
       - dependencies
       - ci
+  - package-ecosystem: uv
+    directory: /api
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5
+    labels:
+      - dependencies
+    groups:
+      minor-and-patch:
+        update-types: [minor, patch]
+  # Reads pnpm-lock.yaml in web and package-lock.json in worker.
+  - package-ecosystem: npm
+    directories: [/web, /worker]
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5
+    labels:
+      - dependencies
+    groups:
+      minor-and-patch:
+        update-types: [minor, patch]

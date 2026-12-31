@@ -58,7 +58,8 @@ services:
           memory: 128M
 
   nginx:
-    ports:
+    # !override: a plain list would be added to the base one and also publish port 80.
+    ports: !override
       - "9080:80"
     volumes:
       - ./infra/nginx/nginx.conf.template:/etc/nginx/templates/nginx.conf.template:ro

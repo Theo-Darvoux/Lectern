@@ -17,6 +17,7 @@ from app.services.pr.resources import get_pr_all_file_keys, get_pr_staging_files
 from app.services.pr.revert import revert_pr
 from app.services.pr.transitions import (
     approve_pr_service,
+    cancel_open_prs_of_author,
     cancel_pr_service,
     reject_pr_service,
     revert_pr_service,
@@ -25,6 +26,7 @@ from app.services.pr.transitions import (
 __all__ = [
     "apply_pr",
     "approve_pr_service",
+    "cancel_open_prs_of_author",
     "cancel_pr_service",
     "count_prs_service",
     "create_pull_request_service",

@@ -373,3 +373,34 @@ async def test_user_contributions_authenticated_succeeds(
     assert response.status_code == 200
     data = response.json()
     assert "items" in data
+
+
+async def test_account_without_consent_can_only_consent_sign_out_or_leave(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    user = await _create_test_user(db_session, onboarded=False)
+    directory = await _create_test_directory(db_session, user)
+    await db_session.commit()
+    headers = _auth_headers(user)
+
+    blocked = await client.post(f"/api/directories/{directory.id}/like", headers=headers)
+    assert blocked.status_code == 403
+    assert (await client.get("/api/users/me", headers=headers)).status_code == 200
+
+    consent = await client.post(
+        "/api/users/me/onboard",
+        json={"display_name": "New", "academic_year": "1A", "gdpr_consent": True},
+        headers=headers,
+    )
+    assert consent.status_code == 200
+    allowed = await client.post(f"/api/directories/{directory.id}/like", headers=headers)
+    assert allowed.status_code == 200
+
+
+async def test_account_without_consent_can_be_deleted_by_its_owner(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    user = await _create_test_user(db_session, onboarded=False)
+    await db_session.commit()
+    resp = await client.delete("/api/users/me", headers=_auth_headers(user))
+    assert resp.status_code == 204

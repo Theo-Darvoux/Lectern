@@ -16,7 +16,7 @@ Collaborative course-materials platform. Students and staff upload, browse, anno
 
 ## Prerequisites
 
-- **Docker Engine ≥ 24** with the **Compose v2 plugin** (`docker compose version` should print `v2.20+`)
+- **Docker Engine ≥ 24** with the **Compose v2 plugin** (`docker compose version` should print `v2.24.4+`)
 - **4 GB RAM** minimum (8 GB recommended for video processing)
 - **Ports 80** (and 443 if you terminate TLS at the host) available on the machine
 - **S3-compatible object storage** — Cloudflare R2, AWS S3, or a self-hosted backend (SeaweedFS is started automatically in dev via Docker Compose)
@@ -25,9 +25,9 @@ Collaborative course-materials platform. Students and staff upload, browse, anno
 ## Quick start
 
 ```bash
-cp .env.example .env      # fill in required values
+cp .env.example .env      # works as is for dev
 
-docker compose up         # dev: compose.yaml + compose.override.yaml are merged automatically
+docker compose up         # dev: compose.yaml alone
 ```
 
 The app is available at `http://localhost` (Nginx on port 80). SeaweedFS (local S3 storage) is started automatically in dev.
@@ -61,8 +61,7 @@ api/                  FastAPI backend, workers, migrations
 web/                  Next.js frontend
 worker/               Cloudflare Worker (HMAC-signed file and branding delivery)
 infra/                Nginx configs, Docker init scripts
-compose.yaml          Base service definitions (all environments)
-compose.override.yaml Dev overlay, auto-merged (SeaweedFS, hot reload, source mounts)
+compose.yaml          Service definitions, ready for dev (SeaweedFS, hot reload, source mounts)
 compose.prod.yaml     Prod overlay, explicit (prebuilt images, gunicorn, resource limits)
 ```
 

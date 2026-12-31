@@ -1,6 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useMemo, useState } from "react";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import Link from "next/link";
 import {
   ArrowUpDown,
@@ -46,6 +47,7 @@ import {
 } from "@/components/ui/dropdown-menu";
 import { Input } from "@/components/ui/input";
 import { Skeleton } from "@/components/ui/skeleton";
+import { QueryError } from "@/components/query-error";
 import { useConfirmDialog } from "@/components/confirm-dialog";
 import {
   createCollection,
@@ -63,6 +65,10 @@ import { cn } from "@/lib/utils";
 import { useTranslations } from "next-intl";
 import { useViewMode } from "@/hooks/use-view-mode";
 
+const SAVED_KEY = ["saved"];
+const COLLECTIONS_KEY = ["collections"];
+const NO_COLLECTIONS: CollectionSummary[] = [];
+
 type NameDialogMode = "create" | "rename" | null;
 type TypeFilter = "all" | "material" | "directory" | "qcm" | "media" | "link";
 type SortOption = "recent" | "oldest" | "name_asc" | "name_desc";
@@ -71,13 +77,22 @@ export default function SavedPage() {
   const t = useTranslations("Saved");
   const { show } = useConfirmDialog();
 
-  // Data state
-  const [library, setLibrary] = useState<SavedLibrary | null>(null);
-  const [collections, setCollections] = useState<CollectionSummary[]>([]);
+  const queryClient = useQueryClient();
   const [selectedId, setSelectedId] = useState<string | null>(null);
-  const [detail, setDetail] = useState<CollectionDetail | null>(null);
-  const [loading, setLoading] = useState(true);
-  const [detailLoading, setDetailLoading] = useState(false);
+
+  const libraryQuery = useQuery({ queryKey: SAVED_KEY, queryFn: fetchSavedLibrary });
+  const collectionsQuery = useQuery({
+    queryKey: COLLECTIONS_KEY,
+    queryFn: () => fetchCollections(),
+  });
+  const detailQuery = useQuery({
+    queryKey: [...COLLECTIONS_KEY, selectedId],
+    queryFn: () => fetchCollection(selectedId!),
+    enabled: selectedId !== null,
+  });
+  const library = libraryQuery.data;
+  const collections = collectionsQuery.data ?? NO_COLLECTIONS;
+  const detail = detailQuery.data;
 
   // View & Filter state
   const { mode: viewMode, setMode: handleSetViewMode } = useViewMode("saved-view-mode");
@@ -95,56 +110,17 @@ export default function SavedPage() {
   const [name, setName] = useState("");
   const [savingName, setSavingName] = useState(false);
 
-  const refreshCollections = useCallback(async () => {
-    const data = await fetchCollections();
-    setCollections(data);
-    return data;
-  }, []);
+  // Collections and their content share a key prefix: one call refreshes both.
+  const refreshCollections = () => queryClient.invalidateQueries({ queryKey: COLLECTIONS_KEY });
+  const refreshAll = () => {
+    void queryClient.invalidateQueries({ queryKey: SAVED_KEY });
+    void refreshCollections();
+  };
 
-  const refreshAll = useCallback(async () => {
-    setLoading(true);
-    try {
-      const [saved, collectionList] = await Promise.all([
-        fetchSavedLibrary(),
-        fetchCollections(),
-      ]);
-      setLibrary(saved);
-      setCollections(collectionList);
-    } catch {
-      toast.error(t("errors.load"));
-    } finally {
-      setLoading(false);
-    }
-  }, [t]);
-
+  // Clear item selection when switching collection
   useEffect(() => {
-    void refreshAll();
-  }, [refreshAll]);
-
-  const loadDetail = useCallback(
-    async (collectionId: string) => {
-      setDetailLoading(true);
-      try {
-        const data = await fetchCollection(collectionId);
-        setDetail(data);
-      } catch {
-        toast.error(t("errors.loadCollection"));
-      } finally {
-        setDetailLoading(false);
-      }
-    },
-    [t],
-  );
-
-  useEffect(() => {
-    if (selectedId) {
-      void loadDetail(selectedId);
-    } else {
-      setDetail(null);
-    }
-    // Clear item selection when switching collection
     setSelectedKeys(new Set());
-  }, [loadDetail, selectedId]);
+  }, [selectedId]);
 
   const selected = useMemo(
     () => collections.find((collection) => collection.id === selectedId) ?? null,
@@ -294,13 +270,8 @@ export default function SavedPage() {
         setSelectedId(created.id);
         toast.success(t("collectionCreated", { name: created.name }));
       } else if (nameDialog === "rename" && selectedId) {
-        const updated = await renameCollection(selectedId, nextName);
-        setCollections((current) =>
-          current.map((collection) =>
-            collection.id === updated.id ? { ...collection, ...updated } : collection,
-          ),
-        );
-        setDetail((current) => (current ? { ...current, name: updated.name } : current));
+        await renameCollection(selectedId, nextName);
+        await refreshCollections();
         toast.success(t("collectionRenamed"));
       }
       setNameDialog(null);
@@ -320,7 +291,6 @@ export default function SavedPage() {
         try {
           await deleteCollection(selected.id);
           setSelectedId(null);
-          setDetail(null);
           await refreshCollections();
           toast.success(t("collectionDeleted"));
         } catch {
@@ -338,55 +308,27 @@ export default function SavedPage() {
       return next;
     });
 
-    if (selectedId) {
-      setDetail((current) =>
-        current
-          ? {
-              ...current,
-              item_count: Math.max(0, current.item_count - 1),
-              items: current.items.filter(
-                (candidate) =>
-                  !(
-                    candidate.target_type === item.target_type &&
-                    candidate.target_id === item.target_id
-                  ),
-              ),
-            }
-          : current,
-      );
-      setCollections((current) =>
-        current.map((collection) =>
-          collection.id === selectedId
-            ? { ...collection, item_count: Math.max(0, collection.item_count - 1) }
-            : collection,
+    // The server has confirmed: hide the item at once, then refresh the counters.
+    const withoutItem = <T extends SavedLibrary>(data: T | undefined): T | undefined =>
+      data && {
+        ...data,
+        items: data.items.filter(
+          (candidate) => `${candidate.target_type}-${candidate.target_id}` !== key,
         ),
-      );
+      };
+    if (selectedId) {
+      queryClient.setQueryData<CollectionDetail>([...COLLECTIONS_KEY, selectedId], withoutItem);
+      void refreshCollections();
     } else {
-      setLibrary((current) =>
-        current
-          ? {
-              items: current.items.filter(
-                (candidate) =>
-                  !(
-                    candidate.target_type === item.target_type &&
-                    candidate.target_id === item.target_id
-                  ),
-              ),
-            }
-          : current,
-      );
+      queryClient.setQueryData<SavedLibrary>(SAVED_KEY, withoutItem);
+      void queryClient.invalidateQueries({ queryKey: SAVED_KEY });
     }
-  };
-
-  const collectionsChanged = () => {
-    void refreshCollections();
-    if (selectedId) void loadDetail(selectedId);
   };
 
   // Stats calculation
   const totalSavedCount = library?.items.length ?? 0;
   const totalCollectionsCount = collections.length;
-  const isCurrentViewLoading = loading || (selectedId !== null && detailLoading);
+  const currentQuery = selectedId ? detailQuery : libraryQuery;
 
   return (
     <div className="mx-auto w-full max-w-7xl px-4 py-6 pb-36 sm:px-6 sm:py-8 lg:px-8">
@@ -546,7 +488,7 @@ export default function SavedPage() {
                         <Button
                           variant="ghost"
                           size="icon"
-                          className="h-6 w-6 rounded-md opacity-0 group-hover:opacity-100 transition-opacity"
+                          className="h-6 w-6 rounded-md opacity-0 group-hover:opacity-100 no-hover:opacity-100 transition-opacity"
                         >
                           <MoreHorizontal className="h-3 w-3" />
                           <span className="sr-only">{t("collectionActions")}</span>
@@ -574,7 +516,6 @@ export default function SavedPage() {
                                   await deleteCollection(collection.id);
                                   if (selectedId === collection.id) {
                                     setSelectedId(null);
-                                    setDetail(null);
                                   }
                                   await refreshCollections();
                                   toast.success(t("collectionDeleted"));
@@ -595,7 +536,14 @@ export default function SavedPage() {
                 </div>
               ))}
 
-              {collections.length === 0 && !loading && (
+              {collectionsQuery.isError && collections.length === 0 && (
+                <QueryError
+                  message={t("errors.loadCollections")}
+                  onRetry={() => void collectionsQuery.refetch()}
+                />
+              )}
+
+              {collectionsQuery.isSuccess && collections.length === 0 && (
                 <button
                   type="button"
                   onClick={openCreate}
@@ -858,7 +806,13 @@ export default function SavedPage() {
           </div>
 
           {/* ── Content Grid / List Display ───────────────────────────── */}
-          {isCurrentViewLoading && rawItems.length === 0 ? (
+          {currentQuery.isError && !currentQuery.data ? (
+            <QueryError
+              className="py-12"
+              message={t(selectedId ? "errors.loadCollection" : "errors.load")}
+              onRetry={() => void currentQuery.refetch()}
+            />
+          ) : currentQuery.isPending ? (
             /* Skeleton Loading State */
             <div
               className={cn(
@@ -963,7 +917,7 @@ export default function SavedPage() {
                   selectMode={selectMode || selectedKeys.size > 0}
                   onToggleSelect={toggleItemSelect}
                   onRemoved={() => removeVisibleItem(item)}
-                  onCollectionsChanged={collectionsChanged}
+                  onCollectionsChanged={() => void refreshCollections()}
                 />
               ))}
             </div>
@@ -979,7 +933,7 @@ export default function SavedPage() {
                   selectMode={selectMode || selectedKeys.size > 0}
                   onToggleSelect={toggleItemSelect}
                   onRemoved={() => removeVisibleItem(item)}
-                  onCollectionsChanged={collectionsChanged}
+                  onCollectionsChanged={() => void refreshCollections()}
                 />
               ))}
             </div>

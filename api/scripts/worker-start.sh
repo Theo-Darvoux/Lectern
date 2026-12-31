@@ -4,8 +4,9 @@ set -e
 
 export PYTHONPATH="${PYTHONPATH:-/app}"
 
-echo "Waiting for database..."
-python scripts/wait_for_db.py
+# The API container applies the migrations.
+echo "Waiting for database and migrations..."
+python scripts/wait_for_db.py --migrated
 
 echo "Starting worker..."
 exec "$@"

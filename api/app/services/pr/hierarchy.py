@@ -3,6 +3,7 @@ shared by PR application and revert."""
 
 import re
 import uuid
+from collections.abc import Iterable
 
 from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -60,43 +61,24 @@ async def validate_directory_parent(
         check_id = row.parent_id
 
 
-def _slug_pattern(base: str) -> re.Pattern[str]:
-    """Compile a pattern matching exactly `base` or `base-<digits>`."""
-    return re.compile(r"^" + re.escape(base) + r"(?:-\d+)?$")
+def _directories_in(parent_id: uuid.UUID | None) -> ColumnElement[bool]:
+    return Directory.parent_id.is_(None) if parent_id is None else Directory.parent_id == parent_id
 
 
-async def unique_material_slug(
-    db: AsyncSession,
-    directory_id: uuid.UUID | None,
-    title: str,
-    exclude_id: uuid.UUID | None = None,
-) -> str:
-    """Generate a slug unique within the directory, appending -2, -3, … on collision.
-
-    Uses SELECT ... FOR UPDATE to prevent race conditions between concurrent
-    PR applications. Post-filters the LIKE results to only count exact matches
-    (`base` or `base-<digits>`), avoiding false collisions with slugs that
-    merely share a prefix (e.g. `linear-algebra` vs `linear-algebra-notes`).
-    """
-    base = slugify(title) or "untitled"
-    pattern = _slug_pattern(base)
-
-    stmt = (
-        select(Material.slug)
-        .where((Material.slug == base) | Material.slug.like(f"{base}-%"))
-        .with_for_update()
-    )
+def _materials_in(directory_id: uuid.UUID | None) -> ColumnElement[bool]:
     if directory_id is None:
-        stmt = stmt.where(Material.directory_id.is_(None))
-    else:
-        stmt = stmt.where(Material.directory_id == directory_id)
+        return Material.directory_id.is_(None)
+    return Material.directory_id == directory_id
 
-    if exclude_id:
-        stmt = stmt.where(Material.id != exclude_id)
 
-    result = await db.execute(stmt)
-    # Only count slugs that are exactly `base` or `base-N` (digits only).
-    existing = {s for s in result.scalars().all() if pattern.match(s)}
+def _first_free_slug(base: str, siblings: Iterable[str]) -> str:
+    """Return `base`, or `base-2`, `base-3`, … when siblings already use it.
+
+    Only exact matches (`base` or `base-<digits>`) count, so a slug that merely shares a
+    prefix is no collision (e.g. `linear-algebra` vs `linear-algebra-notes`).
+    """
+    pattern = re.compile(r"^" + re.escape(base) + r"(?:-\d+)?$")
+    existing = {slug for slug in siblings if pattern.match(slug)}
 
     if base not in existing:
         return base
@@ -107,6 +89,71 @@ async def unique_material_slug(
     return f"{base}-{uuid.uuid4().hex[:8]}"
 
 
+async def unique_material_slug(
+    db: AsyncSession,
+    directory_id: uuid.UUID | None,
+    title: str,
+    exclude_id: uuid.UUID | None = None,
+) -> str:
+    """Generate a slug that no other material or folder of the directory uses.
+
+    A document and a folder with the same slug share one address, and the folder wins.
+
+    Uses SELECT ... FOR UPDATE to prevent race conditions between concurrent
+    PR applications.
+    """
+    base = slugify(title) or "untitled"
+    materials = select(Material.slug).where(
+        _materials_in(directory_id),
+        (Material.slug == base) | Material.slug.like(f"{base}-%"),
+    )
+    if exclude_id:
+        materials = materials.where(Material.id != exclude_id)
+    directories = select(Directory.slug).where(
+        _directories_in(directory_id),
+        (Directory.slug == base) | Directory.slug.like(f"{base}-%"),
+    )
+
+    material_slugs = (await db.scalars(materials.with_for_update())).all()
+    directory_slugs = (await db.scalars(directories)).all()
+    return _first_free_slug(base, [*material_slugs, *directory_slugs])
+
+
+async def free_material_slug(
+    db: AsyncSession, material: Material, directory_id: uuid.UUID | None, slug: str
+) -> str:
+    """Return `slug` if no other live item of the directory has it, else a new one."""
+    material_id = await db.scalar(
+        select(Material.id)
+        .where(_materials_in(directory_id), Material.slug == slug, Material.id != material.id)
+        .limit(1)
+    )
+    folder_id = await db.scalar(
+        select(Directory.id).where(_directories_in(directory_id), Directory.slug == slug).limit(1)
+    )
+    if material_id is None and folder_id is None:
+        return slug
+    return await unique_material_slug(db, directory_id, material.title, exclude_id=material.id)
+
+
+async def relocate_material(
+    db: AsyncSession, material: Material, directory_id: uuid.UUID | None, slug: str
+) -> None:
+    """Put a material and its attachments in a directory: attachments follow their document."""
+    material.slug, material.directory_id = slug, directory_id
+    await db.flush()
+    enqueue_index_once(db, JobKind.INDEX_MATERIAL, material.id)
+
+    attachments = await db.scalars(
+        select(Material).where(Material.parent_material_id == material.id).order_by(Material.id)
+    )
+    for attachment in attachments.all():
+        attachment_slug = await free_material_slug(db, attachment, directory_id, attachment.slug)
+        attachment.slug, attachment.directory_id = attachment_slug, directory_id
+        await db.flush()
+        enqueue_index_once(db, JobKind.INDEX_MATERIAL, attachment.id)
+
+
 async def assert_directory_slug_available(
     db: AsyncSession,
     parent_id: uuid.UUID | None,
@@ -114,23 +161,31 @@ async def assert_directory_slug_available(
     *,
     exclude_id: uuid.UUID | None = None,
 ) -> None:
-    """Reject a live sibling/root slug collision under the namespace lock.
+    """Reject a slug that a live sibling folder or document uses, under the namespace lock.
 
-    PostgreSQL's partial unique indexes remain the final authority.  The shared
+    PostgreSQL's partial unique indexes remain the final authority between folders; only
+    this lock separates folders from documents.  The shared
     transaction-level lock makes application create/move/restore schedules
     deterministic even when there is no existing row available to lock.
     """
     await acquire_directory_tree_lock(db)
 
-    stmt = select(Directory.id).where(Directory.slug == slug, Directory.deleted_at.is_(None))
-    if parent_id is None:
-        stmt = stmt.where(Directory.parent_id.is_(None))
-    else:
-        stmt = stmt.where(Directory.parent_id == parent_id)
+    folders = select(Directory.id).where(
+        _directories_in(parent_id), Directory.slug == slug, Directory.deleted_at.is_(None)
+    )
     if exclude_id is not None:
-        stmt = stmt.where(Directory.id != exclude_id)
+        folders = folders.where(Directory.id != exclude_id)
+    documents = select(Material.id).where(
+        _materials_in(parent_id),
+        Material.slug == slug,
+        Material.parent_material_id.is_(None),
+        Material.deleted_at.is_(None),
+    )
 
-    if await db.scalar(stmt.limit(1)) is not None:
+    if (
+        await db.scalar(folders.limit(1)) is not None
+        or await db.scalar(documents.limit(1)) is not None
+    ):
         raise ConflictError(
             f'Directory path "{slug}" is already in use at this location; reload and retry'
         )
@@ -157,19 +212,31 @@ async def assert_directory_restore_paths_available(
 
     slugs = {slug for _parent_id, slug in restoring_keys}
     parent_ids = {parent_id for parent_id, _slug in restoring_keys if parent_id is not None}
-    parent_scope: ColumnElement[bool] = Directory.parent_id.in_(parent_ids)
+    folder_scope: ColumnElement[bool] = Directory.parent_id.in_(parent_ids)
+    document_scope: ColumnElement[bool] = Material.directory_id.in_(parent_ids)
     if any(parent_id is None for parent_id, _slug in restoring_keys):
-        parent_scope = parent_scope | Directory.parent_id.is_(None)
+        folder_scope = folder_scope | Directory.parent_id.is_(None)
+        document_scope = document_scope | Material.directory_id.is_(None)
 
-    live_rows = await db.execute(
+    live_folders = await db.execute(
         select(Directory.parent_id, Directory.slug).where(
             Directory.deleted_at.is_(None),
             Directory.id.not_in(restoring_ids),
             Directory.slug.in_(slugs),
-            parent_scope,
+            folder_scope,
         )
     )
-    live_keys = {(row.parent_id, row.slug) for row in live_rows}
+    live_documents = await db.execute(
+        select(Material.directory_id, Material.slug).where(
+            Material.deleted_at.is_(None),
+            Material.parent_material_id.is_(None),
+            Material.slug.in_(slugs),
+            document_scope,
+        )
+    )
+    live_keys = {(row.parent_id, row.slug) for row in live_folders} | {
+        (row.directory_id, row.slug) for row in live_documents
+    }
     conflicts = restoring_keys & live_keys
     if conflicts:
         _parent_id, slug = sorted(conflicts, key=lambda item: (str(item[0]), item[1]))[0]
@@ -184,40 +251,29 @@ async def unique_directory_slug(
     name: str,
     exclude_id: uuid.UUID | None = None,
 ) -> str:
-    """Generate a slug unique among sibling directories.
+    """Generate a slug that no other folder or document of the parent directory uses.
 
     The transaction-level directory namespace lock closes the empty-result race
-    that SELECT ... FOR UPDATE alone cannot serialize. Same prefix-collision fix
-    as unique_material_slug.
+    that SELECT ... FOR UPDATE alone cannot serialize.
     """
     await acquire_directory_tree_lock(db)
 
     base = slugify(name) or "untitled"
-    pattern = _slug_pattern(base)
-
-    stmt = (
-        select(Directory.slug)
-        .where((Directory.slug == base) | Directory.slug.like(f"{base}-%"))
-        .with_for_update()
+    directories = select(Directory.slug).where(
+        _directories_in(parent_id),
+        (Directory.slug == base) | Directory.slug.like(f"{base}-%"),
     )
-    if parent_id is None:
-        stmt = stmt.where(Directory.parent_id.is_(None))
-    else:
-        stmt = stmt.where(Directory.parent_id == parent_id)
-
     if exclude_id:
-        stmt = stmt.where(Directory.id != exclude_id)
+        directories = directories.where(Directory.id != exclude_id)
+    documents = select(Material.slug).where(
+        _materials_in(parent_id),
+        Material.parent_material_id.is_(None),
+        (Material.slug == base) | Material.slug.like(f"{base}-%"),
+    )
 
-    result = await db.execute(stmt)
-    existing = {s for s in result.scalars().all() if pattern.match(s)}
-
-    if base not in existing:
-        return base
-    for i in range(2, len(existing) + 100):
-        candidate = f"{base}-{i}"
-        if candidate not in existing:
-            return candidate
-    return f"{base}-{uuid.uuid4().hex[:8]}"
+    directory_slugs = (await db.scalars(directories.with_for_update())).all()
+    document_slugs = (await db.scalars(documents)).all()
+    return _first_free_slug(base, [*directory_slugs, *document_slugs])
 
 
 def enqueue_index_once(db: AsyncSession, kind: JobKind, item_id: uuid.UUID) -> None:
@@ -289,10 +345,14 @@ async def enqueue_deindex_directory_recursive(db: AsyncSession, directory_id: uu
     all_dir_ids = (await db.scalars(select(dir_cte.c.id))).all()
 
     mat_ids = (
-        await db.scalars(select(Material.id).where(Material.directory_id.in_(all_dir_ids)))
+        await db.scalars(
+            select(Material.id).where(
+                Material.directory_id.in_(all_dir_ids), Material.parent_material_id.is_(None)
+            )
+        )
     ).all()
 
-    # Recursive de-indexing also handles attachments in system directories.
+    # Recursive de-indexing also handles attachments.
     for mid in mat_ids:
         await enqueue_deindex_material_recursive(db, mid)
 

@@ -17,11 +17,12 @@ from app.core.common.exceptions import (
     ForbiddenError,
 )
 from app.core.database.database import get_db
+from app.core.database.post_commit import add_post_commit_sse
 from app.core.database.redis import RedisClient, get_redis, redis_client
 from app.core.events.limiter import limiter
-from app.core.events.sse import broadcast_to_topic
 from app.core.storage.facade import stream_object
 from app.dependencies.auth import ReadUser, get_current_user
+from app.dependencies.database import CommittedDb
 from app.dependencies.rate_limit import check_download_budget, rate_limit_downloads
 from app.models.material import Material
 from app.models.user import User
@@ -277,13 +278,13 @@ class ColorUpdateBody(BaseModel):
 async def set_directory_icon(
     id: uuid.UUID,
     body: IconUpdateBody,
-    db: Annotated[AsyncSession, Depends(get_db)],
+    db: CommittedDb,
     current_user: Annotated[User, Depends(get_current_user)],
 ) -> dict[str, Any]:
     if not current_user.is_staff:
         raise ForbiddenError("Only staff can update directory icons")
     await directory_service.update_directory_icon(db, id, body.icon)
-    broadcast_to_topic(str(id), {"type": "directory_icon_updated", "icon": body.icon})
+    add_post_commit_sse(db, str(id), {"type": "directory_icon_updated", "icon": body.icon})
     return {"ok": True}
 
 
@@ -291,13 +292,13 @@ async def set_directory_icon(
 async def set_directory_color(
     id: uuid.UUID,
     body: ColorUpdateBody,
-    db: Annotated[AsyncSession, Depends(get_db)],
+    db: CommittedDb,
     current_user: Annotated[User, Depends(get_current_user)],
 ) -> dict[str, Any]:
     if not current_user.is_staff:
         raise ForbiddenError("Only staff can update directory colors")
     await directory_service.update_directory_color(db, id, body.color)
-    broadcast_to_topic(str(id), {"type": "directory_color_updated", "color": body.color})
+    add_post_commit_sse(db, str(id), {"type": "directory_color_updated", "color": body.color})
     return {"ok": True}
 
 

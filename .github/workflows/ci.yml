@@ -36,6 +36,54 @@ jobs:
       - run: uv run ruff check .
       - run: uv run mypy app/
       - run: uv run pytest -m "not integration"
+      - run: uv run pytest -m integration tests/integration/test_isolated_parser.py
+
+  api-integration:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: api
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: lectern
+          POSTGRES_PASSWORD: ci
+          POSTGRES_DB: lectern
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U lectern -d lectern"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+      redis:
+        image: redis:7-alpine
+        ports: ["6379:6379"]
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      DATABASE_URL: postgresql+asyncpg://lectern:ci@127.0.0.1:5432/lectern
+      REVERT_TEST_DATABASE_URL: postgresql+asyncpg://lectern:ci@127.0.0.1:5432/lectern
+      REDIS_URL: redis://127.0.0.1:6379/0
+      AUTH_ATOMICITY_REDIS_URL: redis://127.0.0.1:6379/15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: astral-sh/setup-uv@c18668ad3cf93ea998bef934396af7bb5c839dc7 # v10.2.0
+        with:
+          enable-cache: true
+          cache-dependency-glob: api/uv.lock
+      - run: uv sync --frozen --extra dev
+      - name: Apply every migration to an empty database
+        run: uv run alembic upgrade head
+      # Includes a backup and restore round trip, also from an older schema.
+      - run: >-
+          uv run pytest -m integration -ra
+          tests/integration/database
+          tests/integration/test_auth_redis_atomicity.py
+          tests/integration/test_storage_redis_atomicity.py
 
   web:
     runs-on: ubuntu-latest
@@ -57,6 +105,9 @@ jobs:
       - run: pnpm tsc --noEmit
       - run: pnpm i18n:check
       - run: pnpm test
+      - run: pnpm build
+        env:
+          NEXT_TELEMETRY_DISABLED: 1
 
   delivery:
     runs-on: ubuntu-latest

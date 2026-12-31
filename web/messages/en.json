@@ -698,7 +698,8 @@
     "writeAnAnnotation": "Write an annotation...",
     "failedToSubmit": "Failed to submit",
     "shiftEnterForNewLine": "Shift+Enter for new line",
-    "replyCount": "{count, plural, =1 {1 reply} other {# replies}}"
+    "replyCount": "{count, plural, =1 {1 reply} other {# replies}}",
+    "deleteFailed": "Could not delete the annotation"
   },
   "GlobalDropZone": {
     "root": "Root",
@@ -840,7 +841,8 @@
     "characterLimit": "Comment exceeds {limit} character limit",
     "failedToPost": "Failed to post comment",
     "failedToEdit": "Failed to edit comment",
-    "failedToDelete": "Failed to delete comment"
+    "failedToDelete": "Failed to delete comment",
+    "anonymous": "Anonymous author"
   },
   "PRs": {
     "contributions": "Contributions",
@@ -973,7 +975,12 @@
     "changes": "Changes",
     "submitted": "submitted {time}",
     "expiresSoon": "Expires {time}",
-    "expiresDefault": "Expires in 7 days if not reviewed",
+    "expiresDefault": "Expires {time} if not reviewed",
+    "detailsFailed": "The details of this item could not be loaded.",
+    "itemMissing": "This item no longer exists.",
+    "folderMissing": "Deleted folder",
+    "unknown": "Unknown",
+    "proposedFileFailed": "The proposed file could not be displayed.",
     "proposedChanges": "Proposed changes",
     "changeCount": "{count, plural, =1 {# change} other {# changes}}",
     "collapseAll": "Collapse all",
@@ -989,8 +996,8 @@
     "cancelContribution": "Cancel contribution",
     "revertTitle": "Revert this contribution",
     "revertDesc": "This will reverse all operations in this contribution. Created items will be deleted, deleted items will be restored, and edits will be rolled back to their state before this PR was applied.",
-    "revertWarning": "Any edits made to affected items after this PR was approved will also be lost. This action cannot be undone.",
-    "revertUnderstood": "I understand that this reversal is permanent and may affect changes made after this contribution",
+    "revertWarning": "If a later contribution changed the same items, the revert is refused: revert that one first. This action cannot be undone.",
+    "revertUnderstood": "I understand that this reversal is permanent",
     "revertConfirmLabel": "Type {text} to confirm",
     "revertConfirmText": "REVERT",
     "revertGrace": "Revertable for {time}",
@@ -1092,11 +1099,8 @@
       "empty": "This notebook has no cells.",
       "imageOutput": "Notebook output"
     },
-    "videoTitle": "Video Player",
     "videoNotSupported": "Your browser does not support the video tag.",
     "audioNotSupported": "Your browser does not support the audio element.",
-    "preparingAudio": "Preparing audio engine",
-    "analyzingFrequencies": "Analyzing frequencies & building waveform...",
     "waveformAnalysis": "Waveform Analysis",
     "csv": {
       "truncated": "File exceeds 10 MiB — only the first {rows} rows are shown. Download to view the complete file.",
@@ -1154,7 +1158,9 @@
     "rotateCcw": "Rotate -90°",
     "rotateCw": "Rotate +90°",
     "epub": {
-      "renderFailed": "This EPUB could not be displayed."
+      "renderFailed": "This EPUB could not be displayed.",
+      "previousChapter": "Previous chapter",
+      "nextChapter": "Next chapter"
     }
   },
   "MissingImage": {
@@ -1309,6 +1315,8 @@
   },
   "FileEdit": {
     "tooLargeToEdit": "This file exceeds 10 MiB and cannot be edited here. Replace the file instead.",
+    "discardTitle": "Discard these changes?",
+    "discardDescription": "What you entered will be permanently lost.",
     "title": "Edit {type}",
     "description": "Editing {name}. Changes can be added to your draft or submitted directly.",
     "editText": "Edit text",
@@ -2259,6 +2267,7 @@
       "export": "Export CSV",
       "confirmReject": "Reject selected accounts? Pending accounts will be deleted.",
       "confirmDelete": "Delete selected accounts? This action is permanent.",
+      "confirmSetRole": "Give the {role} role to {count, plural, one {# account} other {# accounts}}?",
       "confirmTitle": "Confirm bulk action",
       "updated": "{count, plural, one {# account updated} other {# accounts updated}}",
       "skipped": "{count, plural, one {# account skipped} other {# accounts skipped}}",
@@ -2336,8 +2345,8 @@
       "deleteChapter": "Delete chapter",
       "deleteQuestion": "Delete question",
       "deleteAnswer": "Delete answer",
-      "maxAnswers": "Maximum 4 answers per question",
-      "maxQuestions": "Maximum 100 questions",
+      "maxAnswers": "Maximum {max} answers per question",
+      "maxQuestions": "Maximum {max} questions",
       "maxChapters": "Maximum 20 chapters",
       "addImage": "Add image",
       "imageTooLarge": "Image is too large, even after compression. Try a smaller image.",
@@ -2348,7 +2357,8 @@
       "moodleImported": "Moodle import complete",
       "moodleApplied": "Moodle import applied",
       "importFailed": "Import failed",
-      "defaultChapter": "Chapter {number}"
+      "defaultChapter": "Chapter {number}",
+      "moodleSkipped": "Incomplete import: {questions, plural, =0 {no question skipped} one {# question skipped} other {# questions skipped}}, {images, plural, =0 {no image skipped} one {# image skipped} other {# images skipped}}. Only choice questions with at least one answer are imported, up to the QCM limits."
     },
     "viewer": {
       "chapter": "Chapter",
@@ -2383,6 +2393,13 @@
       "delete": "Delete",
       "deleteTitle": "Delete this draft?",
       "deleteDescription": "The draft “{title}” will be permanently removed from your pending changes."
+    },
+    "autosave": {
+      "restored": "Your unsaved changes from {date} were restored.",
+      "outdated": "This quiz has changed since: these changes cannot be approved as they are. Copy them over after going back to the saved version.",
+      "discard": "Go back to the saved version",
+      "discardTitle": "Discard these changes?",
+      "discardDescription": "The restored changes will be permanently lost."
     }
   },
   "Tutorials": {

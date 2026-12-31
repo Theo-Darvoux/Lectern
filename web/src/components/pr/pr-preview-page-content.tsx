@@ -11,6 +11,7 @@ import { apiFetch } from "@/lib/api-client";
 import { getFileBadgeColor, getFileBadgeLabel } from "@/lib/file-utils";
 import { MarkdownRenderer } from "@/components/viewers/markdown-renderer";
 import { NotebookRenderer } from "@/components/viewers/notebook-renderer";
+import { displayedOperations, operationPreviewPath } from "./pr-displayed-operations";
 import { getContributionPreviewViewerType } from "./preview-viewer";
 import { useTranslations } from "next-intl";
 
@@ -165,6 +166,7 @@ interface PreviewFile {
 async function resolvePreviewFile(
     prId: string,
     opIndex: number,
+    applied: boolean,
     op: Record<string, unknown>,
     signal: AbortSignal,
 ): Promise<PreviewFile> {
@@ -187,7 +189,7 @@ async function resolvePreviewFile(
         return { fileName, mimeType: "application/x-external-link", url: targetUrl };
     }
     const preview = await apiFetch<{ url: string; file_name?: string; file_mime_type?: string }>(
-        `/pull-requests/${prId}/preview?opIndex=${opIndex}`,
+        operationPreviewPath(prId, opIndex, applied),
         { signal },
     );
     return {
@@ -210,16 +212,21 @@ export function PRPreviewPageContent() {
     const prQuery = useQuery({
         queryKey: ["pull-requests", prId],
         queryFn: ({ signal }) =>
-            apiFetch<{ title: string; payload: Record<string, unknown>[]; status?: string }>(
-                `/pull-requests/${prId}`,
-                { signal },
-            ),
+            apiFetch<{
+                title: string;
+                payload: Record<string, unknown>[];
+                applied_result?: Record<string, unknown>[] | null;
+                status?: string;
+            }>(`/pull-requests/${prId}`, { signal }),
     });
+    const { operations, applied } = prQuery.data
+        ? displayedOperations(prQuery.data)
+        : { operations: [], applied: false };
     const fileQuery = useQuery({
-        queryKey: ["pull-requests", prId, "preview", opIndex],
+        queryKey: ["pull-requests", prId, "preview", applied, opIndex],
         // An out-of-range index still asks the server, which explains the refusal.
         queryFn: ({ signal }) =>
-            resolvePreviewFile(prId, opIndex, prQuery.data?.payload?.[opIndex] ?? {}, signal),
+            resolvePreviewFile(prId, opIndex, applied, operations[opIndex] ?? {}, signal),
         enabled: prQuery.isSuccess,
     });
     const prTitle = prQuery.data?.title ?? "";
