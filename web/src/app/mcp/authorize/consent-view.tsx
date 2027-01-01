@@ -14,7 +14,7 @@ import { Button } from "@/components/ui/button";
 
 import { sanitizeMcpRedirectUrl } from "./safe-redirect";
 
-/** Response of GET /api/auth/mcp/transaction/{id} (apiFetch prefixes "/api"). */
+/** Response of POST /api/auth/mcp/transaction/introspect (apiFetch prefixes "/api"). */
 interface McpTransactionInfo {
     client_name: string | null;
     client_uri: string | null;
@@ -82,9 +82,10 @@ function StateCard({
  * OAuth consent screen for INTellect MCP clients.
  *
  * The normal session JWT stays in the Authorization header (via apiFetch) and
- * must never appear in a URL or be logged. The random single-use transaction
- * id is intentionally carried in the consent URL query. Redirect URLs returned
- * by the API are validated before navigation and are never logged.
+ * must never appear in a URL or be logged. Transaction ids stay out of API URLs
+ * and require the HttpOnly browser cookie issued by the authorization endpoint.
+ * Redirect URLs returned by the API are validated before navigation and are
+ * never logged.
  */
 export function McpAuthorizeConsent({ transactionId }: { transactionId: string | null }) {
     const t = useTranslations("McpAuthorize");
@@ -139,7 +140,10 @@ export function McpAuthorizeConsent({ transactionId }: { transactionId: string |
         let cancelled = false;
         setTransactionState({ status: "loading" });
         setActionError(null);
-        apiFetch<McpTransactionInfo>(`/auth/mcp/transaction/${encodeURIComponent(transactionId)}`)
+        apiFetch<McpTransactionInfo>("/auth/mcp/transaction/introspect", {
+            method: "POST",
+            body: JSON.stringify({ transaction_id: transactionId }),
+        })
             .then((info) => {
                 if (!cancelled) setTransactionState({ status: "ready", info });
             })
@@ -160,8 +164,11 @@ export function McpAuthorizeConsent({ transactionId }: { transactionId: string |
             setActionError(null);
             try {
                 const data = await apiFetch<{ redirect_url: string }>(
-                    `/auth/mcp/transaction/${encodeURIComponent(transactionId)}`,
-                    { method: "POST", body: JSON.stringify({ approve }) },
+                    "/auth/mcp/transaction/decision",
+                    {
+                        method: "POST",
+                        body: JSON.stringify({ transaction_id: transactionId, approve }),
+                    },
                 );
                 // Validate before navigating: HTTPS only, or HTTP solely on
                 // loopback hosts. The URL is never logged.

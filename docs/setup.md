@@ -322,9 +322,10 @@ The transport is stateless Streamable HTTP with JSON responses, so it works with
 the multiple production Gunicorn workers without sticky sessions. In production,
 use HTTPS and set `MCP_ALLOWED_HOSTS` to the public API host. Browser clients also
 need `MCP_ALLOWED_ORIGINS` and the MCP headers in `CORS_ALLOWED_HEADERS`. OAuth
-additionally requires `MCP_PUBLIC_ORIGIN` as the canonical HTTPS API origin; the
-checked-in Nginx templates route its root `/.well-known/oauth-*` metadata to the
-API.
+additionally requires `MCP_PUBLIC_ORIGIN` as the canonical HTTPS API origin on
+the same HTTPS hostname as `FRONTEND_URL` (ports may differ), preserving the
+Strict same-site consent and refresh cookies. The checked-in Nginx templates
+route its root `/.well-known/oauth-*` metadata to the API.
 
 Client setup is documented in [the MCP user guide](mcp.md). Authentication,
 read and PR tools, file staging, and security limits are documented in the

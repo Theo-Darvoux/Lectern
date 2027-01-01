@@ -30,10 +30,12 @@ class RequestBodyLimitMiddleware:
         pattern_limits: Sequence[BodyPatternLimit] = (),
         default_limit: int | None = None,
         default_methods: Sequence[str] = ("POST", "PUT", "PATCH"),
+        excluded_prefixes: Sequence[str] = (),
     ) -> None:
         self.app = app
         self.path_limits = dict(path_limits)
         self.pattern_limits = tuple(pattern_limits)
+        self.excluded_prefixes = tuple(prefix.rstrip("/") for prefix in excluded_prefixes)
         self.default_limit = default_limit
         self.default_methods = frozenset(method.upper() for method in default_methods)
 
@@ -55,6 +57,11 @@ class RequestBodyLimitMiddleware:
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+
+        path = scope.get("path", "")
+        if any(path == prefix or path.startswith(f"{prefix}/") for prefix in self.excluded_prefixes):
             await self.app(scope, receive, send)
             return
 

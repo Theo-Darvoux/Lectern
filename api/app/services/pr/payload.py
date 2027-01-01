@@ -18,21 +18,167 @@ def is_temp_id(value: str | None) -> bool:
     return isinstance(value, str) and value.startswith("$")
 
 
-def pr_directory_topics(payload: list[dict[str, typing.Any]]) -> set[str]:
-    """Return the set of SSE topic strings for all real directories targeted by a PR payload.
+async def pr_directory_topics(
+    db: AsyncSession, payload: list[dict[str, typing.Any]]
+) -> set[str]:
+    """Resolve the real directory topics affected by current or applied operations.
 
-    create_material ops use ``directory_id``; create_directory ops use ``parent_id``.
-    Null → "root".  $temp-id strings are skipped (directory not yet resolved).
+    Future temp-directory IDs have no publishable topic until application. They are
+    skipped rather than mislabeled as root; applied results resolve them to real UUIDs.
     """
+    definitions = {
+        str(op["temp_id"]): op for op in payload if op.get("temp_id")
+    }
+    applied_ids: dict[str, uuid.UUID] = {}
+    for temp_id, op in definitions.items():
+        try:
+            applied_ids[temp_id] = uuid.UUID(str(op["result_id"]))
+        except (KeyError, ValueError, TypeError, AttributeError):
+            continue
+
+    def operation_type(op: dict[str, typing.Any]) -> str:
+        return str(op.get("op") or op.get("pr_type") or "")
+
+    def real_uuid(value: typing.Any) -> uuid.UUID | None:
+        try:
+            return uuid.UUID(str(value))
+        except (ValueError, TypeError, AttributeError):
+            return None
+
+    material_ids = set(applied_ids.values())
+    directory_ids = set(applied_ids.values())
+    for op in payload:
+        for field in ("material_id", "parent_material_id"):
+            resolved = real_uuid(op.get(field))
+            if resolved is not None:
+                material_ids.add(resolved)
+        target_id = real_uuid(op.get("target_id"))
+        if target_id is not None:
+            material_ids.add(target_id)
+            directory_ids.add(target_id)
+
+    async def load_parents(
+        model: typing.Any,
+        parent_column: typing.Any,
+        ids: set[uuid.UUID],
+    ) -> dict[uuid.UUID, uuid.UUID | None]:
+        parents: dict[uuid.UUID, uuid.UUID | None] = {}
+        ordered_ids = sorted(ids, key=str)
+        for offset in range(0, len(ordered_ids), 500):
+            chunk = ordered_ids[offset : offset + 500]
+            rows = await db.execute(
+                select(model.id, parent_column).where(model.id.in_(chunk))
+            )
+            for row in rows:
+                parents[row.id] = row[1]
+        return parents
+
+    material_parents = await load_parents(Material, Material.directory_id, material_ids)
+    directory_parents = await load_parents(Directory, Directory.parent_id, directory_ids)
+
+    def directory_reference(value: typing.Any, *, none_topic: str | None) -> str | None:
+        if not value:
+            return none_topic
+        raw = str(value)
+        if is_temp_id(raw):
+            definition = definitions.get(raw)
+            if definition is None or operation_type(definition) != "create_directory":
+                return None
+            resolved = applied_ids.get(raw)
+            return str(resolved) if resolved is not None else None
+        resolved = real_uuid(raw)
+        return str(resolved) if resolved is not None else None
+
+    def create_material_directory(
+        op: dict[str, typing.Any], seen: frozenset[str]
+    ) -> str | None:
+        parent_material = op.get("parent_material_id")
+        if parent_material:
+            return material_directory(parent_material, seen)
+        return directory_reference(op.get("directory_id"), none_topic="root")
+
+    def material_directory(
+        value: typing.Any, seen: frozenset[str] = frozenset()
+    ) -> str | None:
+        raw = str(value)
+        if raw in seen:
+            return None
+        nested_seen = seen | {raw}
+        definition = definitions.get(raw) if is_temp_id(raw) else None
+        if definition is not None and operation_type(definition) != "create_material":
+            return None
+        material_id = applied_ids.get(raw) if is_temp_id(raw) else real_uuid(raw)
+        if material_id is None:
+            if definition is not None:
+                return create_material_directory(definition, nested_seen)
+            return None
+        if material_id not in material_parents:
+            return None
+        parent_id = material_parents[material_id]
+        return str(parent_id) if parent_id is not None else "root"
+
+    def move_source(op: dict[str, typing.Any]) -> str | None:
+        target_type = op.get("target_type")
+        pre_state = op.get("pre_state")
+        if isinstance(pre_state, dict):
+            if target_type == "directory" and "prev_parent_id" in pre_state:
+                return directory_reference(pre_state.get("prev_parent_id"), none_topic="root")
+            if target_type == "material" and "prev_directory_id" in pre_state:
+                return directory_reference(pre_state.get("prev_directory_id"), none_topic="root")
+
+        raw_target = str(op.get("target_id") or "")
+        target_id = applied_ids.get(raw_target) if is_temp_id(raw_target) else real_uuid(raw_target)
+        if target_id is None:
+            definition = definitions.get(raw_target)
+            if definition is None:
+                return None
+            if target_type == "directory" and operation_type(definition) == "create_directory":
+                return directory_reference(definition.get("parent_id"), none_topic="root")
+            if target_type == "material" and operation_type(definition) == "create_material":
+                return create_material_directory(definition, frozenset({raw_target}))
+            return None
+
+        if target_type == "directory":
+            parents = directory_parents
+        elif target_type == "material":
+            parents = material_parents
+        else:
+            return None
+        if target_id not in parents:
+            return None
+        parent_id = parents[target_id]
+        return str(parent_id) if parent_id is not None else "root"
+
     topics: set[str] = set()
     for op in payload:
-        raw = op.get("directory_id") or op.get("parent_id")
-        if raw is None:
-            topics.add("root")
-        elif isinstance(raw, str) and not raw.startswith("$"):
-            topics.add(raw)
-        elif not isinstance(raw, str):
-            topics.add(str(raw))
+        op_type = operation_type(op)
+        candidates: list[str | None] = []
+        if op_type == "create_material":
+            candidates.append(create_material_directory(op, frozenset()))
+        elif op_type == "create_directory":
+            candidates.append(directory_reference(op.get("parent_id"), none_topic="root"))
+        elif op_type == "move_item":
+            candidates.extend(
+                [
+                    move_source(op),
+                    directory_reference(op.get("new_parent_id"), none_topic="root"),
+                ]
+            )
+        elif op_type in {"edit_material", "delete_material", "undelete_material"}:
+            candidates.append(material_directory(op.get("material_id")))
+        elif op_type in {"edit_directory", "delete_directory", "undelete_directory"}:
+            candidates.append(directory_reference(op.get("directory_id"), none_topic=None))
+        else:
+            # Legacy rows may not have a discriminator. Explicit IDs remain safe;
+            # absent fields no longer imply a root broadcast.
+            for field in ("new_parent_id", "directory_id", "parent_id"):
+                if field in op and op.get(field) is not None:
+                    candidates.append(directory_reference(op.get(field), none_topic=None))
+                    break
+            else:
+                if op.get("material_id") is not None:
+                    candidates.append(material_directory(op.get("material_id")))
+        topics.update(topic for topic in candidates if topic is not None)
     return topics
 
 

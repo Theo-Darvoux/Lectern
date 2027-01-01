@@ -1,9 +1,17 @@
 import re
 import uuid
 from datetime import datetime
-from typing import Annotated, Literal
+from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, BeforeValidator, Discriminator, Field, Tag, field_validator
+from pydantic import (
+    BaseModel,
+    BeforeValidator,
+    Discriminator,
+    Field,
+    Tag,
+    WithJsonSchema,
+    field_validator,
+)
 
 from app.core.sanitization import NameStr, SanitizedStr, strip_null_chars
 from app.models.directory import DirectoryType
@@ -36,6 +44,46 @@ MAX_FILE_NAME_LENGTH = 255
 # of truth: it is enforced here and surfaced to the frontend via the public
 # config endpoint (GET /auth/methods) so the UI can mirror and pre-truncate it.
 MAX_PR_DESCRIPTION_LENGTH = 10000
+
+
+_UUID_PATTERN = (
+    r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-"
+    r"[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+)
+_TEMP_ID_PATTERN = r"^\$[A-Za-z0-9_-]{1,49}$"
+OperationTempId = Annotated[str, Field(pattern=_TEMP_ID_PATTERN, max_length=50)]
+
+
+def _validate_operation_id(value: Any) -> Any:
+    if value is None or isinstance(value, uuid.UUID):
+        return value
+    if not isinstance(value, str) or value.startswith("$"):
+        return value
+    try:
+        parsed = uuid.UUID(value)
+    except ValueError:
+        raise ValueError("Expected a UUID or a $temp-id reference") from None
+    if str(parsed) != value.lower():
+        raise ValueError("Expected a canonical UUID or a $temp-id reference")
+    return parsed
+
+
+OperationId = Annotated[
+    uuid.UUID | OperationTempId,
+    BeforeValidator(_validate_operation_id),
+    WithJsonSchema(
+        {
+            "anyOf": [
+                {"type": "string", "format": "uuid", "pattern": _UUID_PATTERN},
+                {
+                    "type": "string",
+                    "pattern": _TEMP_ID_PATTERN,
+                    "maxLength": 50,
+                },
+            ]
+        }
+    ),
+]
 
 
 def _validate_tags(tags: list[str] | None) -> list[str] | None:
@@ -150,13 +198,11 @@ class AttachmentOp(BaseModel):
 
 class CreateMaterialOp(BaseModel):
     op: Literal["create_material"] = "create_material"
-    temp_id: str | None = Field(
+    temp_id: OperationTempId | None = Field(
         None,
-        pattern=r"^\$",
-        max_length=50,
         description="Client-assigned temp ID starting with $ for inter-op references",
     )
-    directory_id: uuid.UUID | str | None = Field(
+    directory_id: OperationId | None = Field(
         None,
         description="Real UUID or $temp-id of a directory created in this batch (None for root)",
     )
@@ -170,7 +216,7 @@ class CreateMaterialOp(BaseModel):
     file_mime_type: str | None = Field(None, max_length=200)
     content_sha256: str | None = Field(None, max_length=64)
     metadata: dict[str, object] = Field(default_factory=dict)
-    parent_material_id: uuid.UUID | str | None = None
+    parent_material_id: OperationId | None = None
     attachments: list[AttachmentOp] = Field(default_factory=list)
 
     @field_validator("type")
@@ -203,7 +249,7 @@ class CreateMaterialOp(BaseModel):
 
 class EditMaterialOp(BaseModel):
     op: Literal["edit_material"] = "edit_material"
-    material_id: uuid.UUID | str
+    material_id: OperationId
     title: NameStr | None = Field(None, min_length=1, max_length=128, pattern=r"^\s*\S.*$")
     type: str | None = None
     description: SanitizedStr | None = Field(None, max_length=1000)
@@ -247,18 +293,16 @@ class EditMaterialOp(BaseModel):
 
 class DeleteMaterialOp(BaseModel):
     op: Literal["delete_material"] = "delete_material"
-    material_id: uuid.UUID | str
+    material_id: OperationId
 
 
 class CreateDirectoryOp(BaseModel):
     op: Literal["create_directory"] = "create_directory"
-    temp_id: str | None = Field(
+    temp_id: OperationTempId | None = Field(
         None,
-        pattern=r"^\$",
-        max_length=50,
         description="Client-assigned temp ID starting with $ for inter-op references",
     )
-    parent_id: uuid.UUID | str | None = None
+    parent_id: OperationId | None = None
     name: NameStr = Field(..., min_length=1, max_length=128, pattern=r"^\s*\S.*$")
     type: str = "folder"
     description: SanitizedStr | None = Field(None, max_length=1000)
@@ -290,7 +334,7 @@ class CreateDirectoryOp(BaseModel):
 
 class EditDirectoryOp(BaseModel):
     op: Literal["edit_directory"] = "edit_directory"
-    directory_id: uuid.UUID | str
+    directory_id: OperationId
     name: NameStr | None = Field(None, min_length=1, max_length=128, pattern=r"^\s*\S.*$")
     type: str | None = None
     description: SanitizedStr | None = Field(None, max_length=1000)
@@ -322,14 +366,14 @@ class EditDirectoryOp(BaseModel):
 
 class DeleteDirectoryOp(BaseModel):
     op: Literal["delete_directory"] = "delete_directory"
-    directory_id: uuid.UUID | str
+    directory_id: OperationId
 
 
 class MoveItemOp(BaseModel):
     op: Literal["move_item"] = "move_item"
     target_type: Literal["directory", "material"]
-    target_id: uuid.UUID | str
-    new_parent_id: uuid.UUID | str | None
+    target_id: OperationId
+    new_parent_id: OperationId | None
     # Enrichment for ghost rendering in PR previews
     target_name: str | None = Field(None, max_length=128)
     target_title: str | None = Field(None, max_length=128)

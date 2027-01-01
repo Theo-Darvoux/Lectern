@@ -93,7 +93,14 @@ on the same browser clears it.
   (IndexedDB, per account, 30 days) and restores them on the next visit. Two tabs
   editing the same quiz share one copy: the last edit wins.
 - A contribution that refers to a temporary id (`$…`) nothing in it creates is
-  rejected when submitted.
+  rejected when submitted. Other entity references must be canonical UUIDs;
+  temporary IDs use the published alphanumeric/`_`/`-` pattern. Arbitrary
+  strings are not accepted as identifiers or SSE topics. Duplicate references
+  count once toward the file-key limit.
+- Every role can attach at most 50 files to one material and reference at most
+  200 distinct staged file keys in one contribution. Storage existence checks
+  have a shared limit of 10 per event loop and a distributed Redis limit of 10
+  across production workers. All checks settle before an error is propagated.
 
 ---
 
@@ -224,7 +231,7 @@ decision by another moderator shows up without a reload.
 
 ## Real-time updates (SSE)
 
-`GET /api/events/sse` is the only Server-Sent Events endpoint. The frontend elects one leader tab per browser, which holds one stream carrying the notification, PR, upload, material, and directory channels of all that browser's tabs. Each user may have one stream per browser (up to 8 per API process, so a laptop and a phone both receive live updates), and a reconnect from the same browser replaces its older stream. PR events go to the author's `pull_requests` channel and to the `directory` topics the PR touches; entity interests are supplied as repeated `topic` query parameters, and topics that no longer exist are ignored. See [ADR 006](adr/006-single-sse-stream-per-browser.md).
+`GET /api/events/sse` is the only Server-Sent Events endpoint. The frontend elects one leader tab per browser, which holds one stream carrying the notification, PR, upload, material, and directory channels of all that browser's tabs. Each user may have one stream per browser (up to 8 per API process, so a laptop and a phone both receive live updates), and a reconnect from the same browser replaces its older stream. PR events go to the author's `pull_requests` channel and to the `directory` topics the PR touches. Topic extraction is operation-aware: attachments inherit their document's real directory, moves include source and destination, and non-create operations resolve their actual target instead of defaulting to root. Root is emitted only for an actual null parent. Unresolved future temp-directory IDs are skipped; applied results resolve them to canonical UUIDs. Parent rows are prefetched in batches of at most 500 IDs rather than queried once per operation. Legacy payloads retain only explicit canonical UUID topics. Entity interests are supplied as repeated `topic` query parameters, and topics that no longer exist are ignored. See [ADR 006](adr/006-single-sse-stream-per-browser.md).
 
 | Event | Trigger |
 |---|---|

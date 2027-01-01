@@ -9,12 +9,21 @@ from unittest.mock import AsyncMock, patch
 import pytest
 from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
+from mcp_types._v2026_07_28 import CallToolResult as ModernCallToolResult
+from redis.exceptions import ConnectionError as RedisConnectionError
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import settings
+from app.core.database import redis as redis_core
 from app.core.security.security import create_access_token
-from app.mcp.server import MCP_MOUNT_PATH, build_mcp_app, create_mcp_server
+from app.mcp.server import (
+    MCP_MAX_REQUEST_BODY_BYTES,
+    MCP_MOUNT_PATH,
+    build_mcp_app,
+    create_mcp_server,
+)
+from app.mcp.validation import StrictToolArgumentsMiddleware
 from app.models.directory import Directory
 from app.models.material import MaterialVersion
 from app.models.pull_request import PRStatus, PullRequest
@@ -34,6 +43,43 @@ _OPERATION_NAMES = {
     "delete_directory",
     "move_item",
 }
+
+
+class _RateLimitRedis:
+    def __init__(self) -> None:
+        self.counts: dict[str, int] = {}
+        self.commands: list[tuple[str, str]] = []
+
+    async def get(self, _key: str) -> None:
+        return None
+
+    def pipeline(self, **_kwargs: object) -> "_RateLimitRedis":
+        return self
+
+    async def __aenter__(self) -> "_RateLimitRedis":
+        self.commands = []
+        return self
+
+    async def __aexit__(self, *_args: object) -> None:
+        return None
+
+    async def incr(self, key: str) -> "_RateLimitRedis":
+        self.commands.append(("incr", key))
+        return self
+
+    async def expire(self, key: str, _ttl: int, nx: bool = False) -> "_RateLimitRedis":
+        self.commands.append(("expire", key))
+        return self
+
+    async def execute(self) -> list[object]:
+        results: list[object] = []
+        for command, key in self.commands:
+            if command == "incr":
+                self.counts[key] = self.counts.get(key, 0) + 1
+                results.append(self.counts[key])
+            else:
+                results.append(True)
+        return results
 
 
 def _token(user: User, *, session_id: str | None = None) -> str:
@@ -190,6 +236,22 @@ async def test_catalog_contains_all_operations_and_no_review_transitions(
         "get_pull_request_diff",
         "get_pull_request_preview",
         "cancel_pull_request",
+        "init_multipart_upload",
+        "resume_multipart_upload",
+        "complete_multipart_upload",
+        "abort_multipart_upload",
+        "get_upload_status",
+        "stage_qcm",
+        "import_moodle_xml",
+        "export_moodle_xml",
+        "get_qcm_limits",
+        "get_material_download_url",
+        "get_material_version_download_url",
+        "get_directory_download_urls",
+        "list_material_versions",
+        "get_material_version",
+        "get_material_version_text",
+        "list_material_attachments",
     }
     assert not names & {"approve_pull_request", "reject_pull_request", "revert_pull_request"}
     create = next(tool for tool in tools if tool["name"] == "create_pull_request")
@@ -671,6 +733,7 @@ async def test_unknown_arguments_are_rejected_but_metadata_stays_open(
         for result in (unknown_top_level, unknown_operation, unknown_read):
             assert result["isError"] is True, result
             assert "Invalid arguments" in result["content"][0]["text"]
+            assert "resultType" not in result
         assert await db_session.scalar(select(func.count()).select_from(PullRequest)) == 0
 
         valid = await _call_tool(
@@ -725,7 +788,7 @@ async def test_modern_protocol_supports_stateless_tool_calls(
             },
         )
         assert listed.status_code == 200, listed.text
-        assert len(listed.json()["result"]["tools"]) == 10
+        assert len(listed.json()["result"]["tools"]) == 26
 
         called = await client.post(
             "/api/mcp/",
@@ -755,3 +818,287 @@ async def test_modern_protocol_supports_stateless_tool_calls(
     assert result["isError"] is False, result
     assert result["structuredContent"]["status"] == "open"
     assert await db_session.scalar(select(func.count()).select_from(PullRequest)) == 1
+
+
+async def test_mcp_rejects_forged_operation_topics(db_session: AsyncSession) -> None:
+    user = await _create_user(db_session)
+    await db_session.commit()
+    async with _mcp_client() as client:
+        token, session = await _initialize(client, user)
+        result = await _call_tool(
+            client,
+            token,
+            session,
+            "create_pull_request",
+            {
+                "title": "Forged SSE topic",
+                "operations": [
+                    {
+                        "op": "create_directory",
+                        "name": "Invalid parent",
+                        "parent_id": f"pr_updates:{uuid.uuid4()}",
+                    }
+                ],
+            },
+        )
+    assert result["isError"] is True
+    assert await db_session.scalar(select(func.count()).select_from(PullRequest)) == 0
+
+
+async def test_mcp_metadata_is_sanitized_and_budgeted_after_sdk_conversion(
+    db_session: AsyncSession,
+) -> None:
+    user = await _create_user(db_session)
+    await db_session.commit()
+    nested = {"bad\u200bkey": "value\u200b", **{f"k{index}": index for index in range(200)}}
+    async with _mcp_client() as client:
+        token, session = await _initialize(client, user)
+        oversized = await _call_tool(
+            client,
+            token,
+            session,
+            "create_pull_request",
+            {
+                "title": "Oversized metadata",
+                "operations": [
+                    {
+                        "op": "create_directory",
+                        "name": "Metadata",
+                        "metadata": {"outer": nested},
+                    }
+                ],
+            },
+        )
+        assert oversized["isError"] is True
+        assert await db_session.scalar(select(func.count()).select_from(PullRequest)) == 0
+
+        cleaned = await _call_tool(
+            client,
+            token,
+            session,
+            "create_pull_request",
+            {
+                "title": "Cleaned metadata",
+                "operations": [
+                    {
+                        "op": "create_directory",
+                        "name": "Metadata",
+                        "metadata": {"outer": {"bad\u200bkey": "value\u200b"}},
+                    }
+                ],
+            },
+            request_id=3,
+        )
+    assert cleaned["isError"] is False, cleaned
+    assert cleaned["structuredContent"]["payload"][0]["metadata"] == {"outer": {"badkey": "value"}}
+
+
+async def test_modern_invalid_arguments_include_result_type(
+    db_session: AsyncSession,
+) -> None:
+    user = await _create_user(db_session)
+    await db_session.commit()
+    version = "2026-07-28"
+    meta = {
+        "io.modelcontextprotocol/protocolVersion": version,
+        "io.modelcontextprotocol/clientCapabilities": {},
+        "io.modelcontextprotocol/clientInfo": {"name": "pytest-modern", "version": "1"},
+    }
+    async with _mcp_client() as client:
+        response = await client.post(
+            "/api/mcp/",
+            headers={
+                "Authorization": f"Bearer {_token(user)}",
+                "Content-Type": "application/json",
+                "Accept": "application/json",
+                "MCP-Protocol-Version": version,
+                "MCP-Method": "tools/call",
+                "MCP-Name": "get_material",
+            },
+            json={
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": "get_material",
+                    "arguments": {"material_id": str(uuid.uuid4()), "unknown": True},
+                    "_meta": meta,
+                },
+            },
+        )
+    assert response.status_code == 200, response.text
+    result = response.json()["result"]
+    assert result["isError"] is True
+    assert result["resultType"] == "complete"
+    ModernCallToolResult.model_validate(result)
+
+
+async def test_modern_subscriptions_listen_is_not_registered(
+    db_session: AsyncSession,
+) -> None:
+    user = await _create_user(db_session)
+    await db_session.commit()
+    server = create_mcp_server()
+    assert "subscriptions/listen" not in server._lowlevel_server._request_handlers
+    version = "2026-07-28"
+    meta = {
+        "io.modelcontextprotocol/protocolVersion": version,
+        "io.modelcontextprotocol/clientCapabilities": {},
+        "io.modelcontextprotocol/clientInfo": {"name": "pytest-modern", "version": "1"},
+    }
+    async with _mcp_client() as client:
+        response = await client.post(
+            "/api/mcp/",
+            headers={
+                "Authorization": f"Bearer {_token(user)}",
+                "Content-Type": "application/json",
+                "Accept": "application/json, text/event-stream",
+                "MCP-Protocol-Version": version,
+                "MCP-Method": "subscriptions/listen",
+            },
+            json={
+                "jsonrpc": "2.0",
+                "id": 99,
+                "method": "subscriptions/listen",
+                "params": {
+                    "notifications": {"toolsListChanged": True},
+                    "_meta": meta,
+                },
+            },
+        )
+    assert response.status_code == 404, response.text
+    assert response.json()["error"]["code"] == -32601
+
+
+async def test_mcp_transport_rate_limit_is_enforced(
+    db_session: AsyncSession,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(settings, "environment", "test")
+    redis = _RateLimitRedis()
+    monkeypatch.setattr(redis_core, "redis_client", redis)
+    user = await _create_user(db_session)
+    await db_session.commit()
+    version = "2026-07-28"
+    meta = {
+        "io.modelcontextprotocol/protocolVersion": version,
+        "io.modelcontextprotocol/clientCapabilities": {},
+        "io.modelcontextprotocol/clientInfo": {"name": "pytest-modern", "version": "1"},
+    }
+    headers = {
+        "Authorization": f"Bearer {_token(user)}",
+        "Content-Type": "application/json",
+        "Accept": "application/json",
+        "MCP-Protocol-Version": version,
+        "MCP-Method": "tools/list",
+    }
+    async with _mcp_client() as client:
+        responses = [
+            await client.post(
+                "/api/mcp/",
+                headers=headers,
+                json={
+                    "jsonrpc": "2.0",
+                    "id": request_id,
+                    "method": "tools/list",
+                    "params": {"_meta": meta},
+                },
+            )
+            for request_id in range(1, 122)
+        ]
+    assert [response.status_code for response in responses[:120]] == [200] * 120
+    assert responses[120].status_code == 429
+    assert responses[120].headers["retry-after"] == "60"
+    user_counts = [
+        count for key, count in redis.counts.items() if key.startswith("ratelimit:mcp:user:")
+    ]
+    assert user_counts == [121]
+
+
+async def test_full_stack_oversized_body_consumes_budget_before_413(
+    client: AsyncClient,
+    db_session: AsyncSession,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    redis = _RateLimitRedis()
+    monkeypatch.setattr(redis_core, "redis_client", redis)
+    user = await _create_user(db_session)
+    await db_session.commit()
+
+    response = await client.post(
+        "/api/mcp/",
+        headers={
+            "Authorization": f"Bearer {_token(user)}",
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+            "Content-Length": str(MCP_MAX_REQUEST_BODY_BYTES + 1),
+        },
+        content=b"",
+    )
+
+    assert response.status_code == 413, response.text
+    user_counts = [
+        count for key, count in redis.counts.items() if key.startswith("ratelimit:mcp:user:")
+    ]
+    assert user_counts == [1]
+
+
+async def test_mcp_transport_rate_limit_fails_closed_when_redis_fails(
+    db_session: AsyncSession,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class BrokenRedis(_RateLimitRedis):
+        async def execute(self) -> list[object]:
+            raise RedisConnectionError("Redis unavailable")
+
+    monkeypatch.setattr(settings, "environment", "test")
+    monkeypatch.setattr(redis_core, "redis_client", BrokenRedis())
+    user = await _create_user(db_session)
+    await db_session.commit()
+    async with _mcp_client() as mcp:
+        response = await _rpc(mcp, "tools/list", token=_token(user), params={})
+
+    assert response.status_code == 503, response.text
+    assert response.headers["retry-after"] == "5"
+
+
+async def test_operation_id_json_schema_rejects_every_id_field() -> None:
+    server = create_mcp_server()
+    strict = StrictToolArgumentsMiddleware()
+    strict.bind(server)
+    validator = await strict._validator("create_pull_request")
+    assert validator is not None
+    invalid_operations = [
+        {
+            "op": "create_material",
+            "title": "Material",
+            "type": "document",
+            "directory_id": "not-a-uuid",
+        },
+        {"op": "create_directory", "name": "Folder", "parent_id": "pr_updates:forged"},
+        {"op": "create_directory", "temp_id": "$bad dot", "name": "Folder"},
+        {"op": "edit_material", "material_id": "bad"},
+        {"op": "delete_material", "material_id": "bad"},
+        {"op": "edit_directory", "directory_id": "bad"},
+        {"op": "delete_directory", "directory_id": "bad"},
+        {
+            "op": "move_item",
+            "target_type": "material",
+            "target_id": "bad",
+            "new_parent_id": None,
+        },
+        {
+            "op": "move_item",
+            "target_type": "material",
+            "target_id": str(uuid.uuid4()),
+            "new_parent_id": "bad",
+        },
+    ]
+
+    for operation in invalid_operations:
+        errors = list(
+            validator.iter_errors(
+                {"title": "Invalid identifiers", "operations": [operation]}
+            )
+        )
+        assert errors, operation

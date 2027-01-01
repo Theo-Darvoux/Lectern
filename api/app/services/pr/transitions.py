@@ -46,7 +46,7 @@ async def approve_pr_service(db: AsyncSession, pr_id: uuid.UUID, reviewer: User)
 
     broadcasts = db.info.setdefault(PostCommitKey.SSE, [])
     event = {"type": "pr_closed", "id": str(pr.id)}
-    for topic in pr_directory_topics(list(pr.payload)):
+    for topic in await pr_directory_topics(db, list(pr.applied_result or pr.payload)):
         broadcasts.append((topic, event))
     if pr.author_id is not None:
         broadcasts.append((f"pr_updates:{pr.author_id}", event))
@@ -76,7 +76,7 @@ async def reject_pr_service(
 
     broadcasts = db.info.setdefault(PostCommitKey.SSE, [])
     event = {"type": "pr_closed", "id": str(pr.id)}
-    for topic in pr_directory_topics(list(pr.payload)):
+    for topic in await pr_directory_topics(db, list(pr.applied_result or pr.payload)):
         broadcasts.append((topic, event))
     if pr.author_id is not None:
         broadcasts.append((f"pr_updates:{pr.author_id}", event))
@@ -122,7 +122,7 @@ async def _cancel_locked_pr(db: AsyncSession, pr: PullRequest) -> None:
 
     broadcasts = db.info.setdefault(PostCommitKey.SSE, [])
     event = {"type": "pr_closed", "id": str(pr.id)}
-    for topic in pr_directory_topics(list(pr.payload)):
+    for topic in await pr_directory_topics(db, list(pr.applied_result or pr.payload)):
         broadcasts.append((topic, event))
     if pr.author_id is not None:
         broadcasts.append((f"pr_updates:{pr.author_id}", event))

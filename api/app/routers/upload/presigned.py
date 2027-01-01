@@ -220,8 +220,11 @@ async def presigned_multipart_init(
             code=UploadErrorCode.TYPE_NOT_ALLOWED,
         )
 
-    if data.size < 5 * 1024 * 1024:
-        raise BadRequestError("File too small for multipart (min 5 MiB)")
+    # A single part is also the final part, so S3 permits it to be smaller than
+    # the 5 MiB minimum applied to non-final parts. This covers small MCP uploads
+    # without inlining their bytes in a JSON-RPC request.
+    if data.size < 1:
+        raise BadRequestError("File is empty")
     _check_per_type_size(resolved_mime, data.size)
 
     upload_id = str(uuid4())

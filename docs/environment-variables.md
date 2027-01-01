@@ -52,7 +52,7 @@ it tells you which variables to touch and links back here for the details.
 | `CAS_HKDF_SALT` | `lectern-cas-salt-v1` | HKDF salt seeding CAS key derivation (over `SECRET_KEY`). Determines the `cas/` S3 object keys. **Keep constant for the life of a deployment** — changing it re-derives all digests, so new uploads stop de-duplicating against existing ones and storage accounting drifts (existing files stay accessible). |
 | `CAS_HKDF_INFO` | `lectern-cas-v1` | HKDF `info` paired with `CAS_HKDF_SALT`. |
 | `BOOTSTRAP_TOKEN` | *(unset)* | **Secret.** Required in production to create the first administrator in the browser. Exactly 64 hexadecimal characters (`openssl rand -hex 32`), or the API refuses to start. Can be removed once the account exists. |
-| `FRONTEND_URL` | `http://localhost:3000` | Public base URL of the frontend. Used for CORS and for links inside emails. Set this to your real origin in production (e.g. `https://app.example.com`). |
+| `FRONTEND_URL` | `http://localhost:3000` | Public base URL of the frontend. Used for CORS and for links inside emails. Set this to your real origin in production. When MCP OAuth is enabled outside development, it must use the same HTTPS hostname as `MCP_PUBLIC_ORIGIN` (ports may differ). |
 | `RUN_MIGRATIONS` | `true` | When `true`, the `api` container runs `alembic upgrade head` on startup. Set to `false` to skip migrations (e.g. to apply them out-of-band during a maintenance window). If a migration fails, the API prints a banner and refuses to start rather than running against a broken schema. |
 
 ---
@@ -324,7 +324,8 @@ export them when you run the API by hand.
 |---|---|---|
 | `PR_MAX_OPS_STUDENT` | `50` | Max operations per PR for students. |
 | `PR_MAX_OPS_STAFF` | `500` | Max operations per PR for staff. |
-| `PR_MAX_ATTACHMENTS_PER_MATERIAL` | `50` | Max attachments per material in a PR. |
+| `PR_MAX_ATTACHMENTS_PER_MATERIAL` | `50` | Max attachments per material in a PR, for every role. |
+| `PR_MAX_FILE_KEYS_PER_PR` | `200` | Max distinct staged file keys referenced by one PR; duplicate references count once. |
 | `PR_MAX_OPEN_PER_USER` | `5` | Max simultaneously open PRs per user. |
 | `PR_EXPIRY_DAYS` | `7` | Days before an inactive PR expires. |
 | `PR_REVERT_GRACE_DAYS` | `7` | Window during which a merged PR can be reverted. |
@@ -427,7 +428,7 @@ legal, login toggles, JWT expiry days, `METRICS_TOKEN`, `BACKUP_DIR`).
 | `MCP_ALLOWED_HOSTS` | frontend host + loopback in development/test | Comma-separated `Host` allowlist for DNS-rebinding protection. Explicit values replace the derived list. Set the public API host in production; unmatched hosts receive `421`. |
 | `MCP_ALLOWED_ORIGINS` | `FRONTEND_URL` + loopback in development/test | Comma-separated `Origin` allowlist. Explicit values replace the derived list. Native clients may omit `Origin`; browser clients need their exact origin or receive `403`. |
 | `MCP_OAUTH_ENABLED` | `false` | Enable OAuth 2.0 authorization-code + PKCE discovery, dynamic public-client registration, consent, token, refresh and revocation routes. |
-| `MCP_PUBLIC_ORIGIN` | derived from `FRONTEND_URL` in development | Canonical API origin used in OAuth metadata, such as `https://intellect.example.org`. Required as an explicit HTTPS origin without a path when OAuth is enabled outside development. |
+| `MCP_PUBLIC_ORIGIN` | derived from `FRONTEND_URL` in development | Canonical API origin used in OAuth metadata, such as `https://intellect.example.org`. Required as an explicit HTTPS origin without a path when OAuth is enabled outside development, and must use the same HTTPS hostname as `FRONTEND_URL` for Strict same-site consent/refresh cookies. |
 | `MCP_OAUTH_ACCESS_TOKEN_EXPIRE_SECONDS` | `3600` | OAuth access-token lifetime in seconds (300–86400), always capped by the grant expiry. |
 | `MCP_OAUTH_REFRESH_TOKEN_EXPIRE_SECONDS` | `2592000` | Maximum OAuth refresh-token lifetime in seconds (3600–7776000), also capped by the first-party refresh session. |
 

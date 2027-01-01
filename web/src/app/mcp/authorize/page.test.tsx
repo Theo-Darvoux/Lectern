@@ -159,7 +159,10 @@ describe("McpAuthorizeConsent", () => {
         await renderConsent("tx-123");
         await flush();
 
-        expect(mockApiFetch).toHaveBeenCalledWith("/auth/mcp/transaction/tx-123");
+        expect(mockApiFetch).toHaveBeenCalledWith("/auth/mcp/transaction/introspect", {
+            method: "POST",
+            body: JSON.stringify({ transaction_id: "tx-123" }),
+        });
         expect(container.textContent).toContain("Test MCP Client");
         expect(container.textContent).toContain("https://client.example.com");
         expect(container.textContent).toContain("mcp");
@@ -190,9 +193,9 @@ describe("McpAuthorizeConsent", () => {
         await flush();
 
         expect(mockApiFetch).toHaveBeenCalledTimes(2);
-        expect(mockApiFetch).toHaveBeenNthCalledWith(2, "/auth/mcp/transaction/tx-123", {
+        expect(mockApiFetch).toHaveBeenNthCalledWith(2, "/auth/mcp/transaction/decision", {
             method: "POST",
-            body: JSON.stringify({ approve: true }),
+            body: JSON.stringify({ transaction_id: "tx-123", approve: true }),
         });
         expect(mockLocationReplace).toHaveBeenCalledWith(
             "https://client.example.com/callback?code=xyz",
@@ -208,9 +211,9 @@ describe("McpAuthorizeConsent", () => {
         await click(findButton("deny"));
         await flush();
 
-        expect(mockApiFetch).toHaveBeenNthCalledWith(2, "/auth/mcp/transaction/tx-123", {
+        expect(mockApiFetch).toHaveBeenNthCalledWith(2, "/auth/mcp/transaction/decision", {
             method: "POST",
-            body: JSON.stringify({ approve: false }),
+            body: JSON.stringify({ transaction_id: "tx-123", approve: false }),
         });
         expect(mockLocationReplace).toHaveBeenCalledWith("https://client.example.com/denied");
     });
@@ -461,7 +464,10 @@ describe("McpAuthorizePage (async searchParams + Suspense)", () => {
         await flush();
         await flush();
 
-        expect(mockApiFetch).toHaveBeenCalledWith("/auth/mcp/transaction/tx-123");
+        expect(mockApiFetch).toHaveBeenCalledWith("/auth/mcp/transaction/introspect", {
+            method: "POST",
+            body: JSON.stringify({ transaction_id: "tx-123" }),
+        });
         expect(container.textContent).toContain("Test MCP Client");
     });
 

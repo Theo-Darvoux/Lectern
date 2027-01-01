@@ -143,6 +143,7 @@ class Settings(BaseSettings):
     pr_max_ops_student: int = 50
     pr_max_ops_staff: int = 500
     pr_max_attachments_per_material: int = 50
+    pr_max_file_keys_per_pr: int = 200
     pr_max_open_per_user: int = 5
     pr_expiry_days: int = 7
     pr_revert_grace_days: int = 7
@@ -360,8 +361,33 @@ class Settings(BaseSettings):
     # grant is also bound to the document-server JWT and the material version.
     eurooffice_file_token_ttl: int = 600
 
+    def _check_mcp_oauth_deployment(self) -> None:
+        if self.is_dev or not self.mcp_oauth_enabled:
+            return
+        origin = urlparse(self.mcp_public_origin)
+        if (
+            not self.mcp_public_origin
+            or origin.scheme != "https"
+            or not origin.netloc
+            or origin.path not in {"", "/"}
+            or origin.query
+            or origin.fragment
+        ):
+            raise ValueError(
+                "MCP_PUBLIC_ORIGIN must be an explicit HTTPS origin without a path, "
+                "query or fragment when MCP_OAUTH_ENABLED is enabled."
+            )
+        frontend = urlparse(self.frontend_url)
+        if frontend.scheme != "https" or frontend.hostname != origin.hostname:
+            raise ValueError(
+                "FRONTEND_URL and MCP_PUBLIC_ORIGIN must use the same HTTPS hostname "
+                "when MCP_OAUTH_ENABLED is enabled; SameSite=Strict consent and refresh "
+                "cookies require a same-site deployment."
+            )
+
     @model_validator(mode="after")
     def _check_secrets(self) -> "Settings":
+        self._check_mcp_oauth_deployment()
         if self.database_url.startswith("postgresql") and self.database_pool_mode != "session":
             raise ValueError(
                 "DATABASE_POOL_MODE=transaction is not supported; "
@@ -377,21 +403,6 @@ class Settings(BaseSettings):
 
         if self.is_dev:
             return self
-
-        if self.mcp_oauth_enabled:
-            origin = urlparse(self.mcp_public_origin)
-            if (
-                not self.mcp_public_origin
-                or origin.scheme != "https"
-                or not origin.netloc
-                or origin.path not in {"", "/"}
-                or origin.query
-                or origin.fragment
-            ):
-                raise ValueError(
-                    "MCP_PUBLIC_ORIGIN must be an explicit HTTPS origin without a path, "
-                    "query or fragment when MCP_OAUTH_ENABLED is enabled."
-                )
 
         if self.environment == "production" and self.dev_login_code_enabled:
             raise ValueError("DEV_LOGIN_CODE_ENABLED is forbidden in production.")

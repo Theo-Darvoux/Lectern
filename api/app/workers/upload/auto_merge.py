@@ -159,7 +159,7 @@ async def _merge_pr(
 
         sse_broadcasts = db.info.pop(PostCommitKey.SSE, [])
         event = {"type": "pr_closed", "id": str(pr.id)}
-        for topic in pr_directory_topics(list(pr.payload)):
+        for topic in await pr_directory_topics(db, list(pr.applied_result or pr.payload)):
             sse_broadcasts.append((topic, event))
         if pr.author_id:
             sse_broadcasts.append((f"pr_updates:{pr.author_id}", event))

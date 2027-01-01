@@ -195,3 +195,37 @@ async def test_explicit_pattern_overrides_default_body_limit() -> None:
     await middleware(scope, receive, send)
 
     assert app_called
+
+
+@pytest.mark.asyncio
+async def test_body_limit_exclusion_matches_only_the_mounted_prefix() -> None:
+    app_called = False
+    sent: list[Message] = []
+
+    async def app(_scope: Scope, _receive, _send) -> None:
+        nonlocal app_called
+        app_called = True
+
+    async def receive() -> Message:
+        return {"type": "http.request", "body": b"", "more_body": False}
+
+    async def send(message: Message) -> None:
+        sent.append(message)
+
+    middleware = RequestBodyLimitMiddleware(
+        app,
+        path_limits={},
+        default_limit=4,
+        excluded_prefixes=("/api/mcp",),
+    )
+    scope = _scope([(b"content-length", b"5")])
+    scope["path"] = "/api/mcp/"
+    await middleware(scope, receive, send)
+    assert app_called
+    assert not sent
+
+    app_called = False
+    scope["path"] = "/api/mcp-other"
+    await middleware(scope, receive, send)
+    assert not app_called
+    assert sent[0]["status"] == 413

@@ -6,6 +6,8 @@ from starlette.types import ASGIApp
 
 from app.config import settings
 from app.mcp.auth import require_authentication
+from app.mcp.document_tools import register_document_tools
+from app.mcp.rate_limit import MCPRateLimitMiddleware
 from app.mcp.tools import register_tools
 from app.mcp.validation import StrictToolArgumentsMiddleware
 
@@ -20,17 +22,23 @@ def create_mcp_server() -> MCPServer:
     server = MCPServer(
         name="INTellect",
         title="INTellect",
-        description="Search INTellect and submit modification proposals through its PR workflow.",
+        description="Search INTellect, manage document workflows, and submit modification proposals.",
         instructions=(
             "All changes are proposals, never direct mutations. Create and track pull requests; "
-            "approval and rejection remain moderator operations outside MCP. Stage files through "
-            "the existing INTellect upload API and reference their returned file_key in operations. "
+            "approval and rejection remain moderator operations outside MCP. For file upload, call "
+            "init_multipart_upload, PUT each part to its pre-signed URL, call "
+            "complete_multipart_upload, then poll get_upload_status and use the clean result.file_key "
+            "in operations. Use stage_qcm or import_moodle_xml for QCM staging. Download tools return "
+            "expiring URLs or bounded content for the client to save locally; directory downloads "
+            "return one signed URL per relative file path. "
             "Staff auto-approval is disabled for MCP submissions."
         ),
-        version="0.2.0",
+        version="0.3.0",
+        subscriptions=False,
         middleware=[strict_arguments],
     )
     register_tools(server)
+    register_document_tools(server)
     strict_arguments.bind(server)
     return server
 
@@ -55,7 +63,7 @@ def build_mcp_app(server: MCPServer | None = None) -> ASGIApp:
         max_request_body_size=MCP_MAX_REQUEST_BODY_BYTES,
         transport_security=transport_security,
     )
-    return require_authentication(app)
+    return require_authentication(MCPRateLimitMiddleware(app))
 
 
 mcp_asgi_app = build_mcp_app()

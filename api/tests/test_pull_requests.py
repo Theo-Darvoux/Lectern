@@ -1,18 +1,22 @@
 """Tests for the batch pull request system."""
 
+import asyncio
 import uuid
+from contextlib import asynccontextmanager
 from unittest.mock import AsyncMock, patch
 
 import pytest
 from httpx import AsyncClient
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.config import settings
+from app.core.storage import concurrency as storage_concurrency
 from app.models.directory import Directory
 from app.models.material import Material
 from app.models.upload import Upload
 from app.models.user import User, UserRole
-from app.services.pr import topo_sort_operations
+from app.services.pr import pr_directory_topics, topo_sort_operations
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -813,3 +817,532 @@ async def test_pull_request_counts_by_status_and_author(
 
     assert response.status_code == 200
     assert response.json() == {"open": 2, "approved": 1, "rejected": 1, "cancelled": 0, "mine": 2}
+
+
+@pytest.mark.asyncio
+async def test_pr_directory_topics_ignore_invalid_legacy_identifiers(
+    db_session: AsyncSession,
+) -> None:
+    valid_id = uuid.uuid4()
+    payload = [
+        {"parent_id": f"pr_updates:{uuid.uuid4()}"},
+        {"directory_id": f"notifications:{uuid.uuid4()}"},
+        {"parent_id": "$temporary"},
+        {"directory_id": str(valid_id)},
+    ]
+    assert await pr_directory_topics(db_session, payload) == {str(valid_id)}
+
+
+@pytest.mark.asyncio
+async def test_pr_directory_topics_resolve_real_operation_parents(
+    db_session: AsyncSession,
+) -> None:
+    user = await _create_user(db_session)
+    source = await _create_directory(db_session, "Source", user_id=user.id)
+    destination = await _create_directory(db_session, "Destination", user_id=user.id)
+    parent = await _create_material(db_session, destination.id, "Parent", user.id)
+    moving = await _create_material(db_session, source.id, "Moving", user.id)
+    payload = [
+        {
+            "op": "create_material",
+            "directory_id": str(source.id),
+            "parent_material_id": str(parent.id),
+        },
+        {
+            "op": "move_item",
+            "target_type": "material",
+            "target_id": str(moving.id),
+            "new_parent_id": str(destination.id),
+        },
+        {"op": "edit_material", "material_id": str(uuid.uuid4())},
+        {"op": "delete_material", "material_id": str(uuid.uuid4())},
+        {"op": "edit_directory", "directory_id": str(source.id)},
+        {"op": "create_material", "directory_id": "$unresolved"},
+    ]
+
+    assert await pr_directory_topics(db_session, payload) == {
+        str(source.id),
+        str(destination.id),
+    }
+
+    moving.directory_id = destination.id
+    await db_session.flush()
+    applied_move = {
+        **payload[1],
+        "pre_state": {"prev_directory_id": str(source.id)},
+    }
+    assert await pr_directory_topics(db_session, [applied_move]) == {
+        str(source.id),
+        str(destination.id),
+    }
+
+
+@pytest.mark.asyncio
+async def test_pr_directory_topics_resolve_temp_parents_only_when_known(
+    db_session: AsyncSession,
+) -> None:
+    user = await _create_user(db_session)
+    source = await _create_directory(db_session, "Source", user_id=user.id)
+    destination = await _create_directory(db_session, "Destination", user_id=user.id)
+    indirect = [
+        {
+            "op": "create_material",
+            "temp_id": "$parent",
+            "directory_id": str(source.id),
+        },
+        {
+            "op": "create_material",
+            "directory_id": str(destination.id),
+            "parent_material_id": "$parent",
+        },
+    ]
+    assert await pr_directory_topics(db_session, indirect) == {str(source.id)}
+
+    future_directory_id = uuid.uuid4()
+    applied = [
+        {
+            "op": "create_directory",
+            "temp_id": "$dir",
+            "parent_id": str(source.id),
+            "result_id": str(future_directory_id),
+        },
+        {
+            "op": "create_material",
+            "directory_id": "$dir",
+            "result_id": str(uuid.uuid4()),
+        },
+    ]
+    assert await pr_directory_topics(db_session, applied) == {
+        str(source.id),
+        str(future_directory_id),
+    }
+
+
+@pytest.mark.asyncio
+async def test_pr_directory_topics_batches_parent_lookup_queries(
+    db_session: AsyncSession,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    user = await _create_user(db_session)
+    directory = await _create_directory(db_session, "Batch", user_id=user.id)
+    materials = [
+        Material(
+            id=uuid.uuid4(),
+            directory_id=directory.id,
+            title=f"Material {index}",
+            slug=f"material-{index}",
+            type="document",
+            author_id=user.id,
+            tags=[],
+        )
+        for index in range(501)
+    ]
+    db_session.add_all(materials)
+    await db_session.commit()
+    payload = [
+        {"op": "edit_material", "material_id": str(material.id)}
+        for material in materials
+    ]
+    original_execute = db_session.execute
+    query_count = 0
+
+    async def counted_execute(*args: object, **kwargs: object):
+        nonlocal query_count
+        query_count += 1
+        return await original_execute(*args, **kwargs)
+
+    monkeypatch.setattr(db_session, "execute", counted_execute)
+    topics = await pr_directory_topics(db_session, payload)
+
+    assert topics == {str(directory.id)}
+    assert query_count == 2
+
+
+@pytest.mark.asyncio
+async def test_forged_sse_parent_id_is_rejected(
+    client: AsyncClient,
+    db_session: AsyncSession,
+) -> None:
+    from app.models.pull_request import PullRequest
+
+    user = await _create_user(db_session)
+    await db_session.commit()
+    response = await client.post(
+        "/api/pull-requests",
+        headers=_auth_headers(user),
+        json={
+            "title": "Forged SSE topic",
+            "operations": [
+                {
+                    "op": "create_directory",
+                    "name": "Invalid parent",
+                    "parent_id": f"pr_updates:{uuid.uuid4()}",
+                }
+            ],
+        },
+    )
+    assert response.status_code == 422
+    assert await db_session.scalar(select(func.count()).select_from(PullRequest)) == 0
+
+
+@pytest.mark.asyncio
+async def test_staff_attachment_and_total_file_limits(
+    client: AsyncClient,
+    db_session: AsyncSession,
+    mock_pr_deps: tuple[AsyncMock, AsyncMock],
+) -> None:
+    staff = await _create_user(db_session, UserRole.BUREAU)
+    staff.auto_approve = False
+    await db_session.commit()
+    object_exists, _redis = mock_pr_deps
+
+    def attachments(count: int) -> list[dict[str, str]]:
+        return [
+            {
+                "title": f"Attachment {index}",
+                "type": "document",
+                "file_key": f"uploads/{staff.id}/{uuid.uuid4().hex}/file.pdf",
+            }
+            for index in range(count)
+        ]
+
+    def material(title: str, files: list[dict[str, str]]) -> dict[str, object]:
+        return {
+            "op": "create_material",
+            "title": title,
+            "type": "document",
+            "attachments": files,
+        }
+
+    too_many_attachments = await client.post(
+        "/api/pull-requests",
+        headers=_auth_headers(staff),
+        json={
+            "title": "Staff attachment cap",
+            "operations": [material("Material", attachments(51))],
+        },
+    )
+    assert too_many_attachments.status_code == 400
+    assert "at most 50 attachments" in too_many_attachments.text
+
+    operations = [material(f"Material {index}", attachments(50)) for index in range(4)]
+    operations.append(material("Material 4", attachments(1)))
+    too_many_files = await client.post(
+        "/api/pull-requests",
+        headers=_auth_headers(staff),
+        json={"title": "Total file cap", "operations": operations},
+    )
+    assert too_many_files.status_code == 400
+    assert "at most 200 files" in too_many_files.text
+    assert object_exists.await_count == 0
+
+
+@pytest.mark.asyncio
+async def test_storage_checks_have_bounded_concurrency(
+    client: AsyncClient,
+    db_session: AsyncSession,
+    mock_pr_deps: tuple[AsyncMock, AsyncMock],
+) -> None:
+    user = await _create_user(db_session)
+    await db_session.commit()
+    object_exists, _redis = mock_pr_deps
+    active = 0
+    max_active = 0
+
+    async def slow_exists(_key: str) -> bool:
+        nonlocal active, max_active
+        active += 1
+        max_active = max(max_active, active)
+        try:
+            await asyncio.sleep(0.01)
+            return True
+        finally:
+            active -= 1
+
+    object_exists.side_effect = slow_exists
+    files = [
+        {
+            "title": f"Attachment {index}",
+            "type": "document",
+            "file_key": f"uploads/{user.id}/{uuid.uuid4().hex}/file.pdf",
+        }
+        for index in range(20)
+    ]
+    for attachment in files:
+        file_key = attachment["file_key"]
+        db_session.add(
+            Upload(
+                upload_id=file_key.split("/")[2],
+                user_id=user.id,
+                final_key=file_key,
+                status="clean",
+                filename="file.pdf",
+            )
+        )
+    await db_session.commit()
+
+    response = await client.post(
+        "/api/pull-requests",
+        headers=_auth_headers(user),
+        json={
+            "title": "Bounded storage checks",
+            "operations": [
+                {
+                    "op": "create_material",
+                    "title": "Material",
+                    "type": "document",
+                    "attachments": files,
+                }
+            ],
+        },
+    )
+    assert response.status_code == 201, response.text
+    assert object_exists.await_count == 20
+    assert 2 <= max_active <= 10
+
+
+@pytest.mark.asyncio
+async def test_storage_guard_is_shared_by_concurrent_callers(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(settings, "environment", "test")
+    active = 0
+    max_active = 0
+
+    async def caller() -> None:
+        nonlocal active, max_active
+        async with storage_concurrency.storage_object_exists_guard():
+            active += 1
+            max_active = max(max_active, active)
+            try:
+                await asyncio.sleep(0.01)
+            finally:
+                active -= 1
+
+    await asyncio.gather(*(caller() for _ in range(25)))
+    assert max_active == storage_concurrency.STORAGE_OBJECT_EXISTS_CONCURRENCY
+
+
+@pytest.mark.asyncio
+async def test_storage_guard_uses_distributed_limit_in_production(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(settings, "environment", "production")
+    calls: list[tuple[tuple[object, ...], dict[str, object]]] = []
+    active = 0
+    max_active = 0
+
+    @asynccontextmanager
+    async def fake_semaphore(*args: object, **kwargs: object):
+        nonlocal active, max_active
+        calls.append((args, kwargs))
+        active += 1
+        max_active = max(max_active, active)
+        try:
+            await asyncio.sleep(0.01)
+            yield
+        finally:
+            active -= 1
+
+    monkeypatch.setattr(storage_concurrency, "redis_semaphore", fake_semaphore)
+
+    async def caller() -> None:
+        async with storage_concurrency.storage_object_exists_guard():
+            await asyncio.sleep(0)
+
+    await asyncio.gather(*(caller() for _ in range(25)))
+    assert len(calls) == 25
+    assert max_active == storage_concurrency.STORAGE_OBJECT_EXISTS_CONCURRENCY
+    assert all(call[1]["limit"] == 10 for call in calls)
+
+
+@pytest.mark.asyncio
+async def test_storage_check_failure_waits_for_every_call(
+    client: AsyncClient,
+    db_session: AsyncSession,
+    mock_pr_deps: tuple[AsyncMock, AsyncMock],
+) -> None:
+    user = await _create_user(db_session)
+    object_exists, _redis = mock_pr_deps
+    files = [
+        {
+            "title": f"Attachment {index}",
+            "type": "document",
+            "file_key": f"uploads/{user.id}/{index:03d}/file.pdf",
+        }
+        for index in range(20)
+    ]
+    for attachment in files:
+        file_key = attachment["file_key"]
+        db_session.add(
+            Upload(
+                upload_id=file_key.split("/")[2],
+                user_id=user.id,
+                final_key=file_key,
+                status="clean",
+                filename="file.pdf",
+            )
+        )
+    await db_session.commit()
+    keys = {attachment["file_key"] for attachment in files}
+    failing_key = sorted(keys)[0]
+    started: set[str] = set()
+    finished: set[str] = set()
+
+    async def fail_one(key: str) -> bool:
+        started.add(key)
+        try:
+            if key == failing_key:
+                await asyncio.sleep(0)
+                raise RuntimeError("S3 unavailable")
+            await asyncio.sleep(0.02)
+            return True
+        finally:
+            finished.add(key)
+
+    object_exists.side_effect = fail_one
+    with pytest.raises(RuntimeError, match="S3 unavailable"):
+        await client.post(
+            "/api/pull-requests",
+            headers=_auth_headers(user),
+            json={
+                "title": "S3 failure settlement",
+                "operations": [
+                    {
+                        "op": "create_material",
+                        "title": "Material",
+                        "type": "document",
+                        "attachments": files,
+                    }
+                ],
+            },
+        )
+
+    assert started == keys
+    assert finished == keys
+    assert object_exists.await_count == 20
+
+
+async def _allow_clean_files(
+    db: AsyncSession, user: User, files: list[dict[str, str]]
+) -> None:
+    for attachment in files:
+        file_key = attachment["file_key"]
+        db.add(
+            Upload(
+                upload_id=file_key.split("/")[2],
+                user_id=user.id,
+                final_key=file_key,
+                status="clean",
+                filename="file.pdf",
+            )
+        )
+    await db.commit()
+
+
+def _attachments(user: User, count: int, *, offset: int = 0) -> list[dict[str, str]]:
+    return [
+        {
+            "title": f"Attachment {index}",
+            "type": "document",
+            "file_key": f"uploads/{user.id}/{index:03d}/file.pdf",
+        }
+        for index in range(offset, offset + count)
+    ]
+
+
+def _material(title: str, files: list[dict[str, str]]) -> dict[str, object]:
+    return {
+        "op": "create_material",
+        "title": title,
+        "type": "document",
+        "attachments": files,
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("role", [UserRole.STUDENT, UserRole.MODERATOR, UserRole.BUREAU])
+@pytest.mark.parametrize(("count", "expected"), [(50, 201), (51, 400)])
+async def test_attachment_limit_boundaries_for_every_role(
+    client: AsyncClient,
+    db_session: AsyncSession,
+    mock_pr_deps: tuple[AsyncMock, AsyncMock],
+    role: UserRole,
+    count: int,
+    expected: int,
+) -> None:
+    user = await _create_user(db_session, role)
+    user.auto_approve = False
+    files = _attachments(user, count)
+    await _allow_clean_files(db_session, user, files)
+    object_exists, _redis = mock_pr_deps
+
+    response = await client.post(
+        "/api/pull-requests",
+        headers=_auth_headers(user),
+        json={
+            "title": f"Attachment boundary {count}",
+            "operations": [_material("Material", files)],
+        },
+    )
+
+    assert response.status_code == expected, response.text
+    assert object_exists.await_count == (count if expected == 201 else 0)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("role", [UserRole.STUDENT, UserRole.MODERATOR, UserRole.BUREAU])
+@pytest.mark.parametrize(("count", "expected"), [(200, 201), (201, 400)])
+async def test_total_file_limit_boundaries_for_every_role(
+    client: AsyncClient,
+    db_session: AsyncSession,
+    mock_pr_deps: tuple[AsyncMock, AsyncMock],
+    role: UserRole,
+    count: int,
+    expected: int,
+) -> None:
+    user = await _create_user(db_session, role)
+    user.auto_approve = False
+    files = _attachments(user, count)
+    await _allow_clean_files(db_session, user, files)
+    operations = [
+        _material(f"Material {index}", files[offset : offset + 50])
+        for index, offset in enumerate(range(0, count, 50))
+    ]
+    object_exists, _redis = mock_pr_deps
+
+    response = await client.post(
+        "/api/pull-requests",
+        headers=_auth_headers(user),
+        json={"title": f"File boundary {count}", "operations": operations},
+    )
+
+    assert response.status_code == expected, response.text
+    assert object_exists.await_count == (count if expected == 201 else 0)
+
+
+@pytest.mark.asyncio
+async def test_total_file_limit_counts_distinct_keys_not_duplicate_references(
+    client: AsyncClient,
+    db_session: AsyncSession,
+    mock_pr_deps: tuple[AsyncMock, AsyncMock],
+) -> None:
+    user = await _create_user(db_session)
+    user.auto_approve = False
+    files = _attachments(user, 200)
+    await _allow_clean_files(db_session, user, files)
+    operations = [
+        _material(f"Material {index}", files[offset : offset + 50])
+        for index, offset in enumerate(range(0, 200, 50))
+    ]
+    operations.append(_material("Duplicate reference", [files[0]]))
+    object_exists, _redis = mock_pr_deps
+
+    response = await client.post(
+        "/api/pull-requests",
+        headers=_auth_headers(user),
+        json={"title": "201 references to 200 files", "operations": operations},
+    )
+
+    assert response.status_code == 201, response.text
+    assert object_exists.await_count == 200

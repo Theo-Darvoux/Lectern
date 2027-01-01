@@ -6,7 +6,7 @@ import re
 import secrets
 import time
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
 from uuid import uuid4
 
 import jwt
@@ -23,7 +23,7 @@ from mcp.server.auth.provider import (
     construct_redirect_uri,
 )
 from mcp.shared.auth import OAuthClientInformationFull, OAuthToken
-from pydantic import BaseModel, ValidationError
+from pydantic import BaseModel, ValidationError, model_validator
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import settings
@@ -46,8 +46,11 @@ OAUTH_ACCESS_TOKEN_TYPE = "mcp_oauth_access"
 OAUTH_REFRESH_TOKEN_TYPE = "mcp_oauth_refresh"
 
 _AUTHORIZATION_CODE_TTL_SECONDS = 300
-_TRANSACTION_TTL_SECONDS = 600
-_CLIENT_TTL_SECONDS = 365 * 24 * 3600
+TRANSACTION_TTL_SECONDS = 600
+_MAX_CLIENT_RECORD_BYTES = 4096
+_MAX_TRANSACTION_RECORD_BYTES = 4096
+_ROTATION_RESULT_TTL_SECONDS = 30
+_REFRESH_LOCK_TIMEOUT_SECONDS = 30
 _LOOPBACK_HOSTS = {"localhost", "127.0.0.1", "::1"}
 _S256_CHALLENGE = re.compile(r"[A-Za-z0-9_-]{43}")
 
@@ -80,9 +83,23 @@ class IntellectAuthorizationCode(AuthorizationCode):
 class PendingAuthorization(BaseModel):
     """Browser transaction created by the SDK authorization endpoint."""
 
-    client: OAuthClientInformationFull
+    client_id: str
     params: AuthorizationParams
     expires_at: float
+
+    @model_validator(mode="before")
+    @classmethod
+    def _accept_client_shaped_record(cls, value: Any) -> Any:
+        if not isinstance(value, dict) or "client" not in value:
+            return value
+        data = dict(value)
+        legacy_client = data.pop("client")
+        if "client_id" not in data:
+            if isinstance(legacy_client, dict):
+                data["client_id"] = legacy_client.get("client_id")
+            else:
+                data["client_id"] = getattr(legacy_client, "client_id", None)
+        return data
 
 
 def _client_key(client_id: str) -> str:
@@ -97,11 +114,32 @@ def _code_key(code: str) -> str:
     return f"mcp:oauth:code:{code}"
 
 
+def _rotation_key(jti: str) -> str:
+    return f"mcp:oauth:rotation:{jti}"
+
+
+def _refresh_lock_key(grant_id: str) -> str:
+    return f"mcp:oauth:refresh-lock:{grant_id}"
+
+
 def _grant_session_id(grant_id: str) -> str:
     return f"mcp_oauth:{grant_id}"
 
 
-def _resource_matches(resource: Any) -> bool:
+def _client_ttl_seconds() -> int:
+    """Keep active client metadata at least as long as any credential it can mint."""
+    credential_lifetime = max(
+        settings.mcp_oauth_refresh_token_expire_seconds,
+        settings.jwt_refresh_token_expire_days * 24 * 3600,
+    )
+    return credential_lifetime + TRANSACTION_TTL_SECONDS + _AUTHORIZATION_CODE_TTL_SECONDS
+
+
+def _requested_resource(resource: Any) -> Any:
+    return settings.mcp_resource_url if resource is None else resource
+
+
+def resource_matches(resource: Any) -> bool:
     return isinstance(resource, str) and resource.rstrip("/") == settings.mcp_resource_url.rstrip("/")
 
 
@@ -109,12 +147,27 @@ def _redirect_uri_allowed(uri: Any) -> bool:
     parsed = urlparse(str(uri))
     if parsed.fragment or parsed.username or parsed.password or not parsed.hostname:
         return False
+    # The server alone controls this authorization-response parameter.
+    if any(key == "iss" for key, _value in parse_qsl(parsed.query, keep_blank_values=True)):
+        return False
     if parsed.scheme == "https":
         return True
     if parsed.scheme != "http":
         return False
     hostname = parsed.hostname
     return hostname in _LOOPBACK_HOSTS
+
+
+def _authorization_redirect(redirect_uri: str, **params: Any) -> str:
+    """Return a callback URL with exactly one server-controlled ``iss`` value."""
+    parsed = urlparse(redirect_uri)
+    query = [
+        (key, value)
+        for key, value in parse_qsl(parsed.query, keep_blank_values=True)
+        if key != "iss"
+    ]
+    clean_uri = urlunparse(parsed._replace(query=urlencode(query)))
+    return construct_redirect_uri(clean_uri, **params)
 
 
 def _timestamp(value: Any) -> int | None:
@@ -126,7 +179,7 @@ def _timestamp(value: Any) -> int | None:
 def _oauth_payload_valid(payload: dict[str, Any], *, client_id: str | None = None) -> bool:
     if payload.get("iss") != settings.mcp_oauth_issuer_url:
         return False
-    if not _resource_matches(payload.get("aud")):
+    if not resource_matches(payload.get("aud")):
         return False
     if client_id is not None and payload.get("client_id") != client_id:
         return False
@@ -323,6 +376,13 @@ class IntellectOAuthProvider(
         except ValidationError:
             return None
 
+    async def _renew_client(self, client: OAuthClientInformationFull) -> None:
+        await self.redis.setex(
+            _client_key(client.client_id),
+            _client_ttl_seconds(),
+            client.model_dump_json(),
+        )
+
     async def register_client(self, client_info: OAuthClientInformationFull) -> None:
         if client_info.token_endpoint_auth_method != "none" or client_info.client_secret:
             raise RegistrationError(
@@ -351,11 +411,15 @@ class IntellectOAuthProvider(
                 error_description=f"Only the {MCP_SCOPE!r} scope is supported",
             )
         client_info.scope = MCP_SCOPE
-        await self.redis.setex(
-            _client_key(client_info.client_id),
-            _CLIENT_TTL_SECONDS,
-            client_info.model_dump_json(),
-        )
+        serialized = client_info.model_dump_json()
+        if len(serialized.encode("utf-8")) > _MAX_CLIENT_RECORD_BYTES:
+            raise RegistrationError(
+                error="invalid_client_metadata",
+                error_description=(
+                    f"Client metadata must not exceed {_MAX_CLIENT_RECORD_BYTES} bytes"
+                ),
+            )
+        await self._renew_client(client_info)
 
     async def authorize(
         self,
@@ -373,8 +437,8 @@ class IntellectOAuthProvider(
                 error="invalid_scope",
                 error_description=f"Only the {MCP_SCOPE!r} scope is supported",
             )
-        resource = params.resource or settings.mcp_resource_url
-        if not _resource_matches(resource):
+        resource = _requested_resource(params.resource)
+        if not resource_matches(resource):
             raise AuthorizeError(
                 error="invalid_target",
                 error_description="The requested resource is not this MCP server",
@@ -382,16 +446,24 @@ class IntellectOAuthProvider(
 
         transaction_id = secrets.token_urlsafe(32)
         pending = PendingAuthorization(
-            client=client,
+            client_id=client.client_id,
             params=params.model_copy(
                 update={"scopes": scopes, "resource": resource},
             ),
-            expires_at=time.time() + _TRANSACTION_TTL_SECONDS,
+            expires_at=time.time() + TRANSACTION_TTL_SECONDS,
         )
+        serialized = pending.model_dump_json()
+        if len(serialized.encode("utf-8")) > _MAX_TRANSACTION_RECORD_BYTES:
+            raise AuthorizeError(
+                error="invalid_request",
+                error_description=(
+                    f"Authorization request must not exceed {_MAX_TRANSACTION_RECORD_BYTES} bytes"
+                ),
+            )
         await self.redis.setex(
             _transaction_key(transaction_id),
-            _TRANSACTION_TTL_SECONDS,
-            pending.model_dump_json(),
+            TRANSACTION_TTL_SECONDS,
+            serialized,
         )
         return construct_redirect_uri(
             settings.mcp_oauth_consent_url,
@@ -423,7 +495,7 @@ class IntellectOAuthProvider(
         approve: bool,
         db: AsyncSession,
     ) -> str:
-        raw = await self.redis.getdel(_transaction_key(transaction_id))
+        raw = await self.redis.get(_transaction_key(transaction_id))
         if not raw:
             raise BadRequestError("Authorization transaction is invalid or expired")
         try:
@@ -433,14 +505,26 @@ class IntellectOAuthProvider(
         if pending.expires_at <= time.time():
             raise BadRequestError("Authorization transaction has expired")
 
+        client = await self.get_client(pending.client_id)
+        if client is None:
+            raise BadRequestError("Authorization client is invalid or expired")
         redirect_uri = str(pending.params.redirect_uri)
-        if not approve:
-            return construct_redirect_uri(
-                redirect_uri,
-                error="access_denied",
-                error_description="The user denied the authorization request",
-                state=pending.params.state,
-            )
+        if not _redirect_uri_allowed(redirect_uri) or redirect_uri not in {
+            str(uri) for uri in client.redirect_uris or []
+        }:
+            raise BadRequestError("Authorization redirect URI is no longer valid")
+        scopes = pending.params.scopes or [MCP_SCOPE]
+        if (
+            set(scopes) != {MCP_SCOPE}
+            or set((client.scope or "").split()) != {MCP_SCOPE}
+            or "authorization_code" not in client.grant_types
+        ):
+            raise BadRequestError("Authorization scopes are no longer valid")
+        resource = _requested_resource(pending.params.resource)
+        if not resource_matches(resource):
+            raise BadRequestError("Authorization resource is no longer valid")
+        if not _S256_CHALLENGE.fullmatch(pending.params.code_challenge):
+            raise BadRequestError("Authorization PKCE challenge is invalid")
 
         access_user = await _validate_token_payload(
             access_payload,
@@ -471,15 +555,28 @@ class IntellectOAuthProvider(
         if grant_expires_at <= time.time():
             raise UnauthorizedError("INTellect session has expired")
 
-        scopes = pending.params.scopes or [MCP_SCOPE]
-        resource = pending.params.resource or settings.mcp_resource_url
+        if approve:
+            # Active grants renew their public-client metadata; idle records still expire.
+            await self._renew_client(client)
+        consumed = await self.redis.getdel(_transaction_key(transaction_id))
+        if consumed != raw:
+            raise BadRequestError("Authorization transaction is invalid or expired")
+        if not approve:
+            return _authorization_redirect(
+                redirect_uri,
+                error="access_denied",
+                error_description="The user denied the authorization request",
+                state=pending.params.state,
+                iss=settings.mcp_oauth_issuer_url,
+            )
+
         grant_id = secrets.token_urlsafe(24)
         code = secrets.token_urlsafe(32)
         authorization_code = IntellectAuthorizationCode(
             code=code,
             scopes=scopes,
             expires_at=time.time() + _AUTHORIZATION_CODE_TTL_SECONDS,
-            client_id=pending.client.client_id,
+            client_id=pending.client_id,
             code_challenge=pending.params.code_challenge,
             redirect_uri=pending.params.redirect_uri,
             redirect_uri_provided_explicitly=pending.params.redirect_uri_provided_explicitly,
@@ -495,7 +592,7 @@ class IntellectOAuthProvider(
             _AUTHORIZATION_CODE_TTL_SECONDS,
             authorization_code.model_dump_json(),
         )
-        return construct_redirect_uri(
+        return _authorization_redirect(
             redirect_uri,
             code=code,
             state=pending.params.state,
@@ -523,21 +620,35 @@ class IntellectOAuthProvider(
         client: OAuthClientInformationFull,
         authorization_code: IntellectAuthorizationCode,
     ) -> OAuthToken:
-        # GETDEL makes a successful exchange single-use even across API workers.
-        raw = await self.redis.getdel(_code_key(authorization_code.code))
+        raw = await self.redis.get(_code_key(authorization_code.code))
         if not raw:
-            raise TokenError(error="invalid_grant", error_description="Authorization code was already used")
+            raise TokenError(
+                error="invalid_grant", error_description="Authorization code was already used"
+            )
         try:
             code = IntellectAuthorizationCode.model_validate_json(raw)
         except ValidationError as exc:
-            raise TokenError(error="invalid_grant", error_description="Invalid authorization code") from exc
-        if code.client_id != client.client_id or code.expires_at <= time.time():
+            raise TokenError(
+                error="invalid_grant", error_description="Invalid authorization code"
+            ) from exc
+        if (
+            code != authorization_code
+            or code.client_id != client.client_id
+            or code.expires_at <= time.time()
+        ):
             raise TokenError(error="invalid_grant", error_description="Invalid authorization code")
         if not code.subject or await is_session_revoked(
             self.redis,
             _grant_session_id(code.grant_id),
         ):
-            raise TokenError(error="invalid_grant", error_description="Authorization grant was revoked")
+            raise TokenError(
+                error="invalid_grant", error_description="Authorization grant was revoked"
+            )
+        resource = _requested_resource(code.resource)
+        if not resource_matches(resource):
+            raise TokenError(
+                error="invalid_target", error_description="Invalid authorization resource"
+            )
 
         tokens, access_payload = _issue_token_pair(
             user_id=code.subject,
@@ -545,7 +656,7 @@ class IntellectOAuthProvider(
             auth_generation=code.auth_generation,
             client_id=client.client_id,
             scopes=code.scopes,
-            resource=code.resource or settings.mcp_resource_url,
+            resource=resource,
             grant_id=code.grant_id,
             grant_expires_at=code.grant_expires_at,
             include_refresh="refresh_token" in client.grant_types,
@@ -563,6 +674,18 @@ class IntellectOAuthProvider(
                 error="invalid_grant",
                 error_description="The INTellect session is no longer valid",
             ) from exc
+
+        # Validate first, then consume atomically so a bad session cannot burn a code.
+        if await is_session_revoked(self.redis, _grant_session_id(code.grant_id)):
+            raise TokenError(
+                error="invalid_grant", error_description="Authorization grant was revoked"
+            )
+        consumed = await self.redis.getdel(_code_key(code.code))
+        if consumed != raw:
+            raise TokenError(
+                error="invalid_grant", error_description="Authorization code was already used"
+            )
+        await self._renew_client(client)
         return tokens
 
     async def load_refresh_token(
@@ -605,23 +728,21 @@ class IntellectOAuthProvider(
             grant_expires_at=float(payload["grant_exp"]),
         )
 
-    async def exchange_refresh_token(
+    async def _refresh_remaining(
         self,
-        client: OAuthClientInformationFull,
-        refresh_token: IntellectRefreshToken,
-        scopes: list[str],
-    ) -> OAuthToken:
-        try:
-            payload = _decode_mcp_token(refresh_token.token, expected_type=OAUTH_REFRESH_TOKEN_TYPE)
-        except InvalidTokenError as exc:
-            raise TokenError(error="invalid_grant", error_description="Invalid refresh token") from exc
-        if not _oauth_payload_valid(payload, client_id=client.client_id):
+        payload: dict[str, Any],
+        *,
+        client_id: str,
+        grant_id: str,
+        grant_expires_at: float,
+    ) -> tuple[int, int]:
+        """Revalidate mutable session state after the refresh lock is acquired."""
+        if not _oauth_payload_valid(payload, client_id=client_id):
             raise TokenError(error="invalid_grant", error_description="Invalid refresh token")
-
-        grant_id = str(payload["grant"])
-        grant_expires_at = float(payload["grant_exp"])
         if await is_session_revoked(self.redis, _grant_session_id(grant_id)):
-            raise TokenError(error="invalid_grant", error_description="Authorization grant was revoked")
+            raise TokenError(
+                error="invalid_grant", error_description="Authorization grant was revoked"
+            )
         try:
             async with database_core.async_session_factory() as db:
                 await _validate_token_payload(
@@ -637,32 +758,83 @@ class IntellectOAuthProvider(
                 error_description="The INTellect session is no longer valid",
             ) from exc
 
-        remaining = int(float(payload["exp"]) - time.time())
+        now = time.time()
+        remaining = int(float(payload["exp"]) - now)
+        grant_remaining = int(grant_expires_at - now)
         if remaining <= 0:
             raise TokenError(error="invalid_grant", error_description="Refresh token has expired")
-        if not await consume_token_once(self.redis, str(payload["jti"]), remaining):
-            await revoke_session(
-                self.redis,
-                _grant_session_id(grant_id),
-                max(1, int(grant_expires_at - time.time())),
-            )
-            raise TokenError(error="invalid_grant", error_description="Refresh token replay detected")
+        if grant_remaining <= 0:
+            raise TokenError(error="invalid_grant", error_description="Authorization grant has expired")
+        return remaining, grant_remaining
 
-        granted_scopes = scopes or refresh_token.scopes
-        if any(scope not in refresh_token.scopes for scope in granted_scopes):
+    async def exchange_refresh_token(
+        self,
+        client: OAuthClientInformationFull,
+        refresh_token: IntellectRefreshToken,
+        scopes: list[str],
+    ) -> OAuthToken:
+        try:
+            payload = _decode_mcp_token(refresh_token.token, expected_type=OAUTH_REFRESH_TOKEN_TYPE)
+        except InvalidTokenError as exc:
+            raise TokenError(error="invalid_grant", error_description="Invalid refresh token") from exc
+        if not _oauth_payload_valid(payload, client_id=client.client_id):
+            raise TokenError(error="invalid_grant", error_description="Invalid refresh token")
+
+        grant_id = str(payload["grant"])
+        grant_expires_at = float(payload["grant_exp"])
+        token_scopes = str(payload.get("scope", "")).split()
+        granted_scopes = scopes or token_scopes
+        if any(scope not in token_scopes for scope in granted_scopes):
             raise TokenError(error="invalid_scope", error_description="Cannot expand the granted scopes")
-        tokens, _ = _issue_token_pair(
-            user_id=str(payload["sub"]),
-            session_id=str(payload["sid"]),
-            auth_generation=int(payload.get("gen", 0)),
-            client_id=client.client_id,
-            scopes=granted_scopes,
-            resource=str(payload["aud"]),
-            grant_id=grant_id,
-            grant_expires_at=grant_expires_at,
-            include_refresh="refresh_token" in client.grant_types,
-        )
-        return tokens
+
+        jti = str(payload["jti"])
+        async with self.redis.lock(
+            _refresh_lock_key(grant_id),
+            timeout=_REFRESH_LOCK_TIMEOUT_SECONDS,
+            blocking_timeout=_REFRESH_LOCK_TIMEOUT_SECONDS,
+        ):
+            remaining, grant_remaining = await self._refresh_remaining(
+                payload,
+                client_id=client.client_id,
+                grant_id=grant_id,
+                grant_expires_at=grant_expires_at,
+            )
+            cached = await self.redis.get(_rotation_key(jti))
+            if cached:
+                try:
+                    cached_tokens = OAuthToken.model_validate_json(cached)
+                except ValidationError:
+                    await self.redis.delete(_rotation_key(jti))
+                else:
+                    if set(str(cached_tokens.scope or "").split()) == set(granted_scopes):
+                        await self._renew_client(client)
+                        return cached_tokens
+            if not await consume_token_once(self.redis, jti, remaining):
+                await revoke_session(
+                    self.redis,
+                    _grant_session_id(grant_id),
+                    max(1, grant_remaining),
+                )
+                raise TokenError(
+                    error="invalid_grant", error_description="Refresh token replay detected"
+                )
+
+            tokens, _ = _issue_token_pair(
+                user_id=str(payload["sub"]),
+                session_id=str(payload["sid"]),
+                auth_generation=int(payload.get("gen", 0)),
+                client_id=client.client_id,
+                scopes=granted_scopes,
+                resource=str(payload["aud"]),
+                grant_id=grant_id,
+                grant_expires_at=grant_expires_at,
+                include_refresh="refresh_token" in client.grant_types,
+            )
+            await self._renew_client(client)
+            rotation_ttl = min(_ROTATION_RESULT_TTL_SECONDS, remaining, grant_remaining)
+            if rotation_ttl > 0:
+                await self.redis.setex(_rotation_key(jti), rotation_ttl, tokens.model_dump_json())
+            return tokens
 
     async def load_access_token(self, token: str) -> IntellectAccessToken | None:
         try:

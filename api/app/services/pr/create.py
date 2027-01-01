@@ -13,6 +13,7 @@ from app.config import settings
 from app.core.common.exceptions import BadRequestError, ConflictError
 from app.core.database.post_commit import PostCommitKey
 from app.core.database.redis import RedisClient
+from app.core.storage.concurrency import storage_object_exists_guard
 from app.core.storage.facade import object_exists
 from app.models.cas_staging_claim import CasStagingClaim
 from app.models.material import Material, MaterialVersion
@@ -53,18 +54,18 @@ async def create_pull_request_service(
             raise BadRequestError(
                 f"You can include at most {settings.pr_max_ops_student} changes per contribution"
             )
-        for op in data.operations:
-            if (
-                getattr(op, "op", None) == "create_material"
-                and len(getattr(op, "attachments", [])) > settings.pr_max_attachments_per_material
-            ):
-                raise BadRequestError(
-                    f"You can add at most {settings.pr_max_attachments_per_material} attachments per document"
-                )
-    else:
-        if len(data.operations) > settings.pr_max_ops_staff:
+    elif len(data.operations) > settings.pr_max_ops_staff:
+        raise BadRequestError(
+            f"You can include at most {settings.pr_max_ops_staff} changes per contribution"
+        )
+
+    for op in data.operations:
+        if (
+            getattr(op, "op", None) == "create_material"
+            and len(getattr(op, "attachments", [])) > settings.pr_max_attachments_per_material
+        ):
             raise BadRequestError(
-                f"You can include at most {settings.pr_max_ops_staff} changes per contribution"
+                f"You can add at most {settings.pr_max_attachments_per_material} attachments per document"
             )
 
     # Serialize count+insert for one non-staff author. A cardinality limit cannot
@@ -166,6 +167,11 @@ async def create_pull_request_service(
                     parent_mat = await db.scalar(select(Material).where(Material.id == actual_pmid))
                     if parent_mat and parent_mat.parent_material_id is not None:
                         raise BadRequestError("Cannot attach a material to another attachment")
+
+    if len(keys_to_check) > settings.pr_max_file_keys_per_pr:
+        raise BadRequestError(
+            f"You can reference at most {settings.pr_max_file_keys_per_pr} files per contribution"
+        )
 
     if keys_to_check:
         # Every key must be backed by either this user's clean Upload row or an
@@ -290,9 +296,19 @@ async def create_pull_request_service(
             ):
                 raise BadRequestError("A CAS file hash does not match its verified upload claim")
 
-        existence_results = await asyncio.gather(*(object_exists(k) for k in keys_to_check))
-        for key, exists in zip(keys_to_check, existence_results, strict=False):
-            if not exists:
+        async def checked_object_exists(key: str) -> bool:
+            async with storage_object_exists_guard():
+                return await object_exists(key)
+
+        ordered_keys = sorted(keys_to_check)
+        existence_results = await asyncio.gather(
+            *(checked_object_exists(key) for key in ordered_keys),
+            return_exceptions=True,
+        )
+        for key, result in zip(ordered_keys, existence_results, strict=True):
+            if isinstance(result, BaseException):
+                raise result
+            if not result:
                 raise BadRequestError(
                     f"{upload_label(key)} could not be found. Remove it from this contribution "
                     "and upload it again."
@@ -368,7 +384,7 @@ async def create_pull_request_service(
 
             broadcasts = db.info.setdefault(PostCommitKey.SSE, [])
             closed_event = {"type": "pr_closed", "id": str(pr.id)}
-            for topic in pr_directory_topics(list(pr.payload)):
+            for topic in await pr_directory_topics(db, list(pr.applied_result or pr.payload)):
                 broadcasts.append((topic, closed_event))
             if pr.author_id is not None:
                 broadcasts.append((f"pr_updates:{pr.author_id}", closed_event))
@@ -381,7 +397,7 @@ async def create_pull_request_service(
     if pr.status == PRStatus.OPEN:
         broadcasts = db.info.setdefault(PostCommitKey.SSE, [])
         event = {"type": "pr_opened", "id": str(pr.id)}
-        for topic in pr_directory_topics(list(pr.payload)):
+        for topic in await pr_directory_topics(db, list(pr.applied_result or pr.payload)):
             broadcasts.append((topic, event))
         if pr.author_id is not None:
             broadcasts.append((f"pr_updates:{pr.author_id}", event))

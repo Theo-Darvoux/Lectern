@@ -252,6 +252,9 @@ app.add_middleware(
     # Ordinary JSON mutations should never inherit the proxy's large file-upload
     # allowance. Explicit large-body routes override this small default.
     default_limit=1 * 1024 * 1024,
+    # MCP authenticates and consumes its budgets before the SDK enforces its own
+    # identical body ceiling; a generic pre-auth 413 would bypass those budgets.
+    excluded_prefixes=(MCP_MOUNT_PATH,),
     path_limits={
         "/api/qcm/stage": 20 * 1024 * 1024,
         "/api/qcm/parse-moodle": 11 * 1024 * 1024,

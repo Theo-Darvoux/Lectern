@@ -1,8 +1,8 @@
 # Connect INTellect to an MCP client
 
-This guide is for end users who want to use INTellect from Claude, Vibe, or
-another MCP-compatible client. You do not need to install or configure the
-INTellect server yourself.
+This guide is for end users who want to use INTellect and its document
+workflows from Claude, Vibe, or another MCP-compatible client. You do not need
+to install or configure the INTellect server yourself.
 
 Administrators and contributors can find the OAuth implementation, tool schemas,
 file-staging rules, and deployment settings in the
@@ -159,6 +159,122 @@ The client should use INTellect tools such as `browse` or `search`, and the
 result should reflect your INTellect permissions. Modification requests create
 pull-request proposals for review; MCP does not directly approve or apply them.
 
+## Use document features through MCP
+
+The catalog includes document workflows as well as search and browse. Every
+change is still a pull-request proposal: uploading or staging a file does not
+publish it, and MCP never approves or applies a proposal directly.
+
+| Capability | MCP tools | Result for the client |
+|---|---|---|
+| Upload a file | `init_multipart_upload`, `resume_multipart_upload`, `complete_multipart_upload`, `abort_multipart_upload`, `get_upload_status` | Pre-signed URLs for direct binary `PUT`s, then a clean CAS `file_key` for a proposal |
+| Create or edit a QCM | `stage_qcm`, `get_qcm_limits`, `create_pull_request` | A staged QCM reference to use in `create_material` or `edit_material` |
+| Import Moodle XML | `import_moodle_xml` | A staged QCM plus skipped-question and skipped-image counts |
+| Export Moodle XML | `export_moodle_xml` | XML text, filename, MIME type and size to save locally |
+| Download a file or version | `get_material_download_url`, `get_material_version_download_url` | An expiring URL to `GET` and save locally |
+| Download a directory | `get_directory_download_urls` | One expiring URL per relative file path; the client can assemble a local ZIP |
+| Read version history | `list_material_versions`, `get_material_version`, `get_material_version_text` | Paginated metadata, a current-version marker and bounded text |
+| Read and manage attachments | `list_material_attachments`, `create_pull_request` | Direct attachment metadata; additions, edits and deletions are submitted as proposals |
+
+A remote MCP server cannot write to your computer. The client performs the
+binary `PUT`/`GET` requests and chooses the local destination. Binary files are
+not base64-encoded into JSON-RPC messages.
+
+### Upload files
+
+1. Call `init_multipart_upload` with `filename`, `size` and `mime_type`. It
+   returns an `upload_id`, a quarantine key, an expiry and one entry per part.
+2. For each entry, send the requested bytes with an HTTP `PUT` directly to its
+   pre-signed `url`. Keep the returned `ETag` and `part_number`. Parts are
+   normally 8 MiB; a small file can use one final part.
+3. If the connection interrupts, call `resume_multipart_upload` with the
+   `upload_id` to get fresh URLs and the ETags already received by storage.
+4. Call `complete_multipart_upload` with the `upload_id` and every part as
+   `{"PartNumber": 1, "ETag": "..."}`. Use `abort_multipart_upload` instead
+   if you want to cancel an owned upload.
+5. Poll `get_upload_status` with the quarantine key until the status is
+   `clean`. Read the final CAS key from `result.file_key`; never submit the
+   quarantine key as a document file.
+6. Pass that clean key and its returned metadata to `create_pull_request` in a
+   `create_material` or `edit_material` operation. The normal malware, ownership,
+   quota and review checks still run.
+
+The pre-signed URLs expire, so resume rather than reusing an old URL. File size
+and MIME limits are the same as for the corresponding INTellect upload type.
+Binary bytes stay on the storage data plane; only the control messages use MCP.
+The deployment must enable presigned multipart, and browser-based clients need
+storage CORS permission for their `PUT`/`GET` requests with `ETag` exposed. If
+initialization reports that multipart is disabled, ask the INTellect
+administrator to enable it or use the web upload workflow.
+
+### QCM and Moodle XML
+
+#### Create or edit a QCM
+
+1. Call `get_qcm_limits` for the current question, answer and image limits.
+2. Call `stage_qcm` with exactly one of `data` (a QCM JSON object) or `file_key`
+   (an owned, clean upload). Inline QCM JSON is limited to 700 KiB; the
+   file-based path accepts the normal QCM limit of 20 MiB.
+3. Use the returned `file_key`, `file_size` and SHA-256 in a
+   `create_pull_request` operation. For a new QCM, use type `qcm`, a `.qcm`
+   filename and MIME type `application/vnd.lectern.qcm+json`. For an edit,
+   include the current `version_lock` when replacing the file.
+
+#### Import and export Moodle XML
+
+- `import_moodle_xml` accepts exactly one of inline `xml` or an owned clean
+  `.xml` `file_key`. Inline XML is limited to 600 KiB; the file-based import
+  limit is 10 MiB. It parses and stages the QCM, returning the staged file
+  metadata plus `skipped_questions` and `skipped_images`. Review those counts
+  before submitting the resulting key through `create_pull_request`.
+- `export_moodle_xml` takes a `material_id` whose current version is a QCM and
+  returns `filename`, `mime_type`, `content` and `size`. Save `content` using
+  the returned filename. The MCP response is capped at 4 MiB; larger exports
+  are rejected rather than truncated.
+
+### Download to your computer
+
+- Call `get_material_download_url` with a `material_id` for the current file,
+  or `get_material_version_download_url` with `material_id` and
+  `version_number` for an older version. `GET` the returned expiring `url` and
+  save the response as the returned `filename`. The normal download budget and
+  audit behavior applies.
+- Call `get_directory_download_urls` with a `directory_id` to download a
+  directory tree. It returns `directory`, `total` and `files`; each file has a
+  relative `path`, a `filename` and an expiring `url`. Download each URL and
+  preserve the relative paths if you want to recreate a ZIP locally. The
+  existing directory safety limits are 500 files and 500 MiB.
+- `get_material_text` and `get_material_version_text` are bounded text reads,
+  not substitutes for the original binary file; their `truncated` flag tells
+  you when content was cut.
+
+### Document versions and attachments
+
+#### Versions
+
+- `list_material_versions` accepts `material_id`, `page` and `limit` (1–100).
+  It returns `items`, `total`, `page` and `limit`, newest first; each item has
+  an `is_current` marker. `get_material_version` reads one explicit version.
+- `get_material_version_text` returns bounded UTF-8 text (up to 10 MiB
+  decompressed) and `truncated`. `get_material_version_download_url` returns
+  the original file URL for that version.
+- To restore an older version, download it, upload the bytes again through the
+  multipart flow, and submit an `edit_material` proposal with the new clean
+  `file_key`, its metadata and the current `version_lock`. Approval creates a
+  new version; MCP does not overwrite the current version directly.
+
+#### Attachments
+
+- `list_material_attachments` accepts `material_id`, `page` and `limit` and
+  returns the direct child documents with their current-version metadata.
+- After uploading an attachment, submit a `create_material` operation with the
+  parent document's UUID in `parent_material_id` and the attachment's clean
+  file metadata. New parents can also include an `attachments` array in the
+  same `create_pull_request` batch.
+- Use `edit_material` or `delete_material` with the attachment's own UUID to
+  propose an edit or removal. Attachment changes follow the same review and
+  permission rules as other document changes.
+
 ## Troubleshooting
 
 | Symptom | What to do |
@@ -175,9 +291,16 @@ pull-request proposals for review; MCP does not directly approve or apply them.
 ## What the connection allows
 
 - Search, browse, and read materials and directories allowed by your account.
+- Upload, resume, complete, cancel and poll files through the multipart control
+  plane, then reference the clean file in a proposal.
+- Stage QCM JSON, import and export Moodle XML, and download current files,
+  older versions or directory contents through expiring URLs or bounded content.
+- Read version history and attachments, and submit attachment or version
+  changes through the pull-request workflow.
 - Submit and track modification proposals according to your INTellect role.
 - Use only the permissions of your own INTellect identity; connecting a client
   does not bypass server-side checks.
 
-MCP does not expose account administration, pull-request approval or rejection,
-or direct application of proposed changes.
+The client is responsible for saving downloads and uploading binary parts on
+your computer. MCP does not expose account administration, pull-request
+approval or rejection, or direct application of proposed changes.

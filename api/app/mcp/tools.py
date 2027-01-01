@@ -5,6 +5,7 @@ from collections.abc import Callable
 from functools import wraps
 from typing import Annotated, Any, Literal, cast
 
+from fastapi import HTTPException
 from fastapi import Request as FastAPIRequest
 from fastapi.encoders import jsonable_encoder
 from mcp.server import MCPServer
@@ -87,6 +88,8 @@ def _tool_errors(fn: Callable[..., Any]) -> Callable[..., Any]:
             return await fn(*args, **kwargs)
         except (ToolError, ResourceError):
             raise
+        except HTTPException as exc:
+            raise ToolError(str(exc.detail)) from exc
         except ValidationError as exc:
             raise ToolError(f"Invalid arguments: {_validation_detail(exc)}") from exc
         except AppError as exc:
@@ -235,11 +238,13 @@ async def create_pull_request(
     is_anonymous: bool = False,
 ) -> dict[str, Any]:
     """Submit any supported PR operation batch without applying or auto-approving it."""
-    data = PullRequestCreate(
-        title=title,
-        description=description,
-        operations=operations,
-        is_anonymous=is_anonymous,
+    data = PullRequestCreate.model_validate(
+        {
+            "title": title,
+            "description": description,
+            "operations": [operation.model_dump(mode="json") for operation in operations],
+            "is_anonymous": is_anonymous,
+        }
     )
     async with authenticated_db(write=True, pull_request=True) as (db, user):
         pr = await create_pull_request_service(

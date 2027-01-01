@@ -5,6 +5,7 @@ from typing import Any
 from jsonschema import Draft202012Validator
 from mcp.server import MCPServer
 from mcp.server.context import CallNext, HandlerResult, ServerRequestContext
+from mcp_types.version import is_version_at_least
 
 
 def strict_schema(value: Any) -> Any:
@@ -59,7 +60,7 @@ class StrictToolArgumentsMiddleware:
             key=lambda error: [str(part) for part in error.absolute_path],
         )
         if errors:
-            return _argument_error(name, errors[0])
+            return _argument_error(name, errors[0], ctx.protocol_version)
         return await call_next(ctx)
 
     async def _validator(self, name: str) -> Draft202012Validator | None:
@@ -77,7 +78,7 @@ class StrictToolArgumentsMiddleware:
         return validator
 
 
-def _argument_error(name: str, error: Any) -> dict[str, Any]:
+def _argument_error(name: str, error: Any, protocol_version: str) -> dict[str, Any]:
     location = "/".join(str(part) for part in error.absolute_path)
     if error.validator in {"additionalProperties", "required"}:
         # These messages name fields only; they do not echo argument values.
@@ -85,7 +86,7 @@ def _argument_error(name: str, error: Any) -> dict[str, Any]:
     else:
         detail = f"schema rule {error.validator!r} failed"
     suffix = f" at {location}" if location else ""
-    return {
+    result = {
         "content": [
             {
                 "type": "text",
@@ -94,3 +95,6 @@ def _argument_error(name: str, error: Any) -> dict[str, Any]:
         ],
         "isError": True,
     }
+    if is_version_at_least(protocol_version, "2026-07-28"):
+        result["resultType"] = "complete"
+    return result
