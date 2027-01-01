@@ -707,14 +707,18 @@ services:
           memory: 64M
 
 networks:
+  # Keep dynamic allocations away from nginx's static .10 addresses. When
+  # overriding a subnet, also set its dynamic range inside that subnet.
   frontend:
     ipam:
       config:
         - subnet: ${LECTERN_FRONTEND_SUBNET:-10.233.255.0/24}
+          ip_range: ${LECTERN_FRONTEND_DYNAMIC_RANGE:-10.233.255.128/25}
   backend:
     ipam:
       config:
         - subnet: ${LECTERN_BACKEND_SUBNET:-10.233.254.0/24}
+          ip_range: ${LECTERN_BACKEND_DYNAMIC_RANGE:-10.233.254.128/25}
 
 configs:
   seaweedfs-dev-s3:

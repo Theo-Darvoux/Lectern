@@ -123,6 +123,7 @@ What production mode changes relative to the dev defaults:
 - `worker-fast` and `worker-slow` scale horizontally via `WORKER_FAST_REPLICAS` / `WORKER_SLOW_REPLICAS`
 - Nginx exposes port `9080` only, not port 80 (defined in `compose.prod.yaml`; put a reverse proxy or load balancer in front)
 - Compose assigns nginx the exact addresses `10.233.254.10` (backend) and `10.233.255.10` (frontend), and trusts only those addresses plus loopback by default. Behind an additional reverse proxy, append its exact address to `TRUSTED_PROXY_HOSTS`; do not trust a whole private subnet. If you override `LECTERN_NGINX_*_IP` or the two `LECTERN_*_SUBNET` values because of an address conflict, update `TRUSTED_PROXY_HOSTS` with the new exact nginx addresses. Do not forget the upstream proxy: all visitors would otherwise share its limits
+- Dynamic container addresses use `10.233.254.128/25` and `10.233.255.128/25`, keeping nginx's static `.10` addresses outside the allocation pool during parallel startup. If you override a subnet, also set `LECTERN_*_DYNAMIC_RANGE` inside that subnet and outside the nginx addresses
 - The `postgres` service publishes no port; use `docker compose exec postgres psql` to reach it
 - No local storage container; `STORAGE_BACKEND` points at Cloudflare R2 or a self-hosted S3 backend
 
