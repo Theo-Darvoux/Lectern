@@ -15,6 +15,14 @@
 #   Add self-hosted delivery worker to either prod variant:
 #     COMPOSE_PROFILES=seaweedfs-prod,selfhost-worker
 #
+#   Local application build, including with the production overlay
+#   (keep the COMPOSE_PROFILES of the target environment, including postgres):
+#     IMAGE_TAG=local docker compose \
+#       -f compose.yaml -f compose.prod.yaml -f compose.local.yaml up -d --build
+#   Keep compose.local.yaml last: it restores local build targets and disables
+#   registry pulls for application images. Third-party base images may still be
+#   pulled when they are absent from the local Docker cache.
+#
 # Key behavioral env vars (see .env.example for full docs and prod values):
 #   WEB_CPU_LIMIT       — CPU limit for web container (default: 4 cores for dev)
 #   WEB_MEMORY_LIMIT    — memory limit for web container (default: 4G for dev)

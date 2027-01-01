@@ -2,6 +2,12 @@
 # Images are built and pushed to GHCR by .github/workflows/release.yml.
 # IMAGE_TAG is required: copy the immutable sha-<commit> tag from the release
 # workflow summary (or the GitHub Release notes for alpha-* tags). No latest default.
+#
+# For a local application build, append compose.local.yaml after this file
+# and keep the COMPOSE_PROFILES of the target environment:
+#   IMAGE_TAG=local docker compose \
+#     -f compose.yaml -f compose.prod.yaml -f compose.local.yaml up -d --build
+# The default configuration below remains immutable and GHCR-only.
 services:
   # Only the other containers reach the database.
   postgres:

@@ -1,0 +1,56 @@
+# Local-only override, applied AFTER compose.prod.yaml.
+# Usage from the repository root, keeping the target environment's profiles:
+#   IMAGE_TAG=local docker compose \
+#     -f compose.yaml -f compose.prod.yaml -f compose.local.yaml up -d --build
+#
+# This restores the local build targets reset by compose.prod.yaml and prevents
+# registry pulls for application images. Third-party base images may still be
+# pulled when absent from the local Docker cache. Do not use this override for
+# immutable GHCR deployments.
+services:
+  api:
+    build:
+      context: ./api
+      dockerfile: Dockerfile
+      target: api
+    image: lectern/api:local
+    pull_policy: never
+
+  worker:
+    build:
+      context: ./api
+      dockerfile: Dockerfile
+      target: worker
+    image: lectern/worker:local
+    pull_policy: never
+
+  worker-fast:
+    build:
+      context: ./api
+      dockerfile: Dockerfile
+      target: worker
+    image: lectern/worker:local
+    pull_policy: never
+
+  worker-slow:
+    build:
+      context: ./api
+      dockerfile: Dockerfile
+      target: worker
+    image: lectern/worker:local
+    pull_policy: never
+
+  web:
+    build:
+      context: ./web
+      dockerfile: Dockerfile
+      target: runner
+    image: lectern/web:local
+    pull_policy: never
+
+  selfhost-worker:
+    build:
+      context: ./worker
+      dockerfile: Dockerfile
+    image: lectern/selfhost-worker:local
+    pull_policy: never
