@@ -12,7 +12,7 @@ from app.core.security.isolated_parser import inspect_upload
 from app.core.storage.facade import download_file_with_hash, get_object_info
 from app.schemas.material import UploadStatus
 from app.workers.upload.constants import ensure_disk_space
-from app.workers.upload.exceptions import MalwareError, UploadError
+from app.workers.upload.exceptions import UploadError, refused_file_error
 
 logger = logging.getLogger(__name__)
 
@@ -79,7 +79,7 @@ async def run_download_and_validate(
             inspect_archive=is_zip_family,
         )
     except ValueError as exc:
-        raise MalwareError(str(exc)) from exc
+        raise refused_file_error(exc) from exc
 
     if inspection.uncompressed_size is not None:
         if inspection.uncompressed_size > expansion_hard_limit:
@@ -87,7 +87,9 @@ async def run_download_and_validate(
                 "Decompression bomb detected: total uncompressed size "
                 f"{inspection.uncompressed_size} bytes exceeds limit."
             )
-            raise MalwareError(msg)
+            raise UploadError(
+                UploadStatus.FAILED, msg, error_code=UploadErrorCode.CONTENT_NOT_ALLOWED
+            )
         required_extraction_free = int(inspection.uncompressed_size * 1.2)
         ensure_disk_space(tmp_path, required_extraction_free)
 

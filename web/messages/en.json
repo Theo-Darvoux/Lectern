@@ -814,6 +814,8 @@
       "ERR_DAILY_LIMIT": "You have reached the daily upload limit. Retry tomorrow.",
       "ERR_STORAGE_FULL": "Storage is full. Contact an administrator.",
       "ERR_PROCESSING_FAILED": "Processing failed. Retry, and contact support if it continues.",
+      "ERR_CONTENT_NOT_ALLOWED": "This file contains something the site does not accept. Remove it and retry.",
+      "ERR_TOO_MANY_PAGES": "This document has more than 2,000 pages. Split it and retry.",
       "ERR_FILE_UNREADABLE": "This file is damaged and could not be read.",
       "ERR_PROCESSING_TIMEOUT": "Processing is taking too long. Check your upload history for its status."
     },

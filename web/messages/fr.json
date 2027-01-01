@@ -814,6 +814,8 @@
       "ERR_DAILY_LIMIT": "Vous avez atteint la limite quotidienne de téléversements. Réessayez demain.",
       "ERR_STORAGE_FULL": "L'espace de stockage est plein. Contactez un administrateur.",
       "ERR_PROCESSING_FAILED": "Le traitement a échoué. Réessayez, et contactez le support si le problème persiste.",
+      "ERR_CONTENT_NOT_ALLOWED": "Ce fichier contient un élément que le site n'accepte pas. Retirez-le et réessayez.",
+      "ERR_TOO_MANY_PAGES": "Ce document dépasse 2 000 pages. Découpez-le et réessayez.",
       "ERR_FILE_UNREADABLE": "Ce fichier est endommagé et n'a pas pu être lu.",
       "ERR_PROCESSING_TIMEOUT": "Le traitement prend trop de temps. Consultez l'historique des envois pour connaître son état."
     },

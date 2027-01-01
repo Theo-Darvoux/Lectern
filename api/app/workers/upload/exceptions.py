@@ -1,5 +1,7 @@
 from typing import Any
 
+from app.core.common.upload_errors import UploadErrorCode
+from app.core.security.file_security.errors import TooManyPagesError, UnreadableFileError
 from app.schemas.material import UploadStatus
 
 
@@ -29,7 +31,23 @@ class UploadCancelledError(UploadError):
 
 
 class MalwareError(UploadError):
-    """Exception raised when an upload is flagged as malicious."""
+    """Raised only when YARA or MalwareBazaar recognizes the file."""
 
     def __init__(self, detail: str) -> None:
         super().__init__(UploadStatus.MALICIOUS, detail)
+
+
+def refused_file_error(exc: ValueError) -> UploadError:
+    """Translate a refusal by a parser or sanitizer. It is not a malware verdict."""
+    if isinstance(exc, UnreadableFileError):
+        return UploadError(
+            UploadStatus.FAILED,
+            "This file is damaged and could not be read.",
+            error_code=UploadErrorCode.FILE_UNREADABLE,
+        )
+    code = (
+        UploadErrorCode.TOO_MANY_PAGES
+        if isinstance(exc, TooManyPagesError)
+        else UploadErrorCode.CONTENT_NOT_ALLOWED
+    )
+    return UploadError(UploadStatus.FAILED, str(exc), error_code=code)

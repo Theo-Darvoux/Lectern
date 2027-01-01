@@ -19,9 +19,11 @@ export function withMalwareErrorPrefix(message: string): string {
 }
 
 const TRANSLATED_ERROR_CODES = new Set([
+    "ERR_CONTENT_NOT_ALLOWED",
     "ERR_FILE_TOO_LARGE",
     "ERR_FILE_UNREADABLE",
     "ERR_FILENAME_TOO_LONG",
+    "ERR_TOO_MANY_PAGES",
     "ERR_TYPE_NOT_ALLOWED",
     "ERR_MIME_MISMATCH",
     "ERR_SVG_UNSAFE",
@@ -38,7 +40,11 @@ export function localizeUploadError(err: unknown, t: (key: string) => string): s
     if (err instanceof ApiError) {
         if (isMalwareUploadErrorMessage(err.message)) return err.message;
         if (err.error_code && TRANSLATED_ERROR_CODES.has(err.error_code)) {
-            return t(`errors.${err.error_code}`);
+            const message = t(`errors.${err.error_code}`);
+            // Only the server knows which element to remove from the file.
+            return err.error_code === "ERR_CONTENT_NOT_ALLOWED"
+                ? `${message} (${err.message})`
+                : message;
         }
         if (err.status === 429) return t("errors.rateLimited");
         if (err.status === 401 || err.status === 403) return t("errors.notAllowed");

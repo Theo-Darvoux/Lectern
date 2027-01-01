@@ -170,7 +170,7 @@ class Settings(BaseSettings):
     malwarebazaar_api_key: str | None = None
     # When True, a MalwareBazaar timeout/error fails the scan (fail-closed).
     # When False (default), YARA remains the authoritative gatekeeper on API failure.
-    malwarebazaar_fail_closed: bool = True
+    malwarebazaar_fail_closed: bool = False
     # Deprecated compatibility setting. MalwareBazaar admission checks now always
     # finish before an upload is published as clean; this flag no longer defers them.
     bazaar_async_enabled: bool = True

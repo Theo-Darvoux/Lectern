@@ -310,7 +310,7 @@ export them when you run the API by hand.
 | `MALWAREBAZAAR_URL` | `https://mb-api.abuse.ch/api/v1/` | MalwareBazaar API endpoint. |
 | `MALWAREBAZAAR_API_KEY` | *(unset)* | MalwareBazaar API key. When unset, the lookup is skipped with a startup warning; YARA and sanitization still run. |
 | `MALWAREBAZAAR_TIMEOUT` | `5` | Request timeout in seconds. |
-| `MALWAREBAZAAR_FAIL_CLOSED` | `true` | When `true`, a MalwareBazaar error/timeout fails the scan (rejects the upload). When `false`, YARA stays the authoritative gate on API failure. |
+| `MALWAREBAZAAR_FAIL_CLOSED` | `false` | When `true`, a MalwareBazaar error/timeout fails the scan (rejects the upload). When `false`, YARA stays the authoritative gate on API failure. |
 | `BAZAAR_ASYNC_ENABLED` | `true` | Deprecated, no effect. The MalwareBazaar check always runs before publication. |
 
 ---

@@ -151,8 +151,10 @@ _CSS_ESCAPE_RE = re.compile(r"\\([0-9a-fA-F]{1,6})(?:\s)?|\\(.)", re.DOTALL)
 _SVG_CSS_INJECTION_RE = re.compile(r"@import|expression\s*\(", re.IGNORECASE)
 _SVG_URL_VALUE_RE = re.compile(r"url\s*\((.*?)\)", re.IGNORECASE | re.DOTALL)
 _SVG_URL_FUNCTION_RE = re.compile(r"url\s*\(", re.IGNORECASE)
-_SVG_LOCAL_URL_RE = re.compile(r"^url\s*\(\s*#[A-Za-z_][\w:.-]*\s*\)$", re.IGNORECASE)
-_SVG_LOCAL_HREF_RE = re.compile(r"^#[A-Za-z_][\w:.-]*$")
+_SVG_LOCAL_URL_RE = re.compile(r"^url\s*\(\s*([\"']?)#[A-Za-z_][\w:.%-]*\1\s*\)$", re.IGNORECASE)
+_SVG_LOCAL_HREF_RE = re.compile(r"^#[A-Za-z_][\w:.%-]*$")
+# Pixels that a drawing tool embeds in <image>. They cannot run code or load anything.
+_SVG_RASTER_DATA_RE = re.compile(r"data:image/(?:png|jpe?g);base64,[A-Za-z0-9+/=\s]+")
 
 
 def _decode_css_escapes(value: str) -> str:
@@ -277,11 +279,20 @@ def check_svg_safety_stream(file_obj: IO[bytes], filename: str = "") -> None:
                         )
 
                     if bare_attr_lower in ("href", "xlink:href", "src", "action"):
-                        # References may only target an element in this document.
+                        # References may only target an element in this document, or
+                        # hold the pixels of an <image>.
                         # Relative and absolute paths are external resources too;
                         # checking URL schemes alone would allow `../asset` and
                         # `/asset` to escape this policy.
-                        if security_value and not _SVG_LOCAL_HREF_RE.fullmatch(security_value):
+                        is_embedded_raster = (
+                            local.lower() == "image"
+                            and _SVG_RASTER_DATA_RE.fullmatch(normalized_value) is not None
+                        )
+                        if (
+                            security_value
+                            and not is_embedded_raster
+                            and not _SVG_LOCAL_HREF_RE.fullmatch(security_value)
+                        ):
                             logger.warning("SVG external URL in attr %s of %s", bare_attr, filename)
                             raise SvgSecurityError(
                                 "SVG files containing external URLs are not allowed."

@@ -16,6 +16,10 @@ class UploadErrorCode(StrEnum):
     SVG_MALFORMED = "ERR_SVG_MALFORMED"
     SVG_UNSAFE = "ERR_SVG_UNSAFE"
 
+    # Content the sanitizer refuses. Says nothing about malware.
+    CONTENT_NOT_ALLOWED = "ERR_CONTENT_NOT_ALLOWED"
+    TOO_MANY_PAGES = "ERR_TOO_MANY_PAGES"
+
     # Damaged content
     FILE_UNREADABLE = "ERR_FILE_UNREADABLE"
 
