@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import uuid
-import zlib
 from types import SimpleNamespace
 from typing import Annotated, Any
 
@@ -18,7 +17,6 @@ from app.core.database.redis import RedisClient, get_redis, redis_client
 from app.core.storage.facade import (
     generate_presigned_get,
     generate_presigned_get_cached,
-    stream_object,
 )
 from app.dependencies.auth import CurrentUser, ReadUser, require_moderator
 from app.dependencies.database import CommittedDb
@@ -50,19 +48,11 @@ from app.services.material import (
     toggle_like,
 )
 from app.services.material_text import (
-    GZIP_MAGIC,
     TEXT_EDIT_MAX_BYTES,
-    is_text_mime,
+    TEXT_VIEW_MAX_BYTES,
+    read_text_content,
     save_text_content,
 )
-
-# MIME types that can be read as UTF-8 text but must NOT be edited via the text endpoint
-# (they have their own security-checked upload paths).
-_TEXT_READABLE_EXACT = frozenset({"image/svg+xml"})
-# Viewers read at most this much text; larger files are cut and flagged with
-# the ``X-Content-Truncated`` header so the client can offer the original.
-_TEXT_VIEW_MAX_BYTES = 10 * 1024 * 1024
-_TEXT_READ_CHUNK_BYTES = 64 * 1024
 
 router = APIRouter(prefix="/api/materials", tags=["materials"])
 
@@ -475,7 +465,7 @@ async def get_material_text_content(
     """Return the UTF-8 text of the material's current version.
 
     Works for both plain-text files and gzip-compressed text files (.gz).
-    Only available for text-based MIME types. At most ``_TEXT_VIEW_MAX_BYTES``
+    Only available for text-based MIME types. At most ``TEXT_VIEW_MAX_BYTES``
     of (decompressed) text is returned; a longer file is cut and the response
     carries ``X-Content-Truncated: 1``. The ETag is the version's file key, so
     reopening an unchanged file is a 304.
@@ -488,86 +478,19 @@ async def get_material_text_content(
         user_id=user.id,
     )
 
-    mime = (version.file_mime_type or "").lower()
-    filename = (version.file_name or "").lower()
-
-    # Allow gzip-wrapped text files (e.g. original.md.gz)
-    is_gzip_wrapped = mime == "application/gzip" or filename.endswith(".gz")
-
-    if not is_gzip_wrapped and not is_text_mime(mime) and mime not in _TEXT_READABLE_EXACT:
-        raise BadRequestError("This file is not a text-based document and cannot be edited as text")
-
-    etag = f'"{version.file_key}:{_TEXT_VIEW_MAX_BYTES}"'
+    etag = f'"{version.file_key}:{TEXT_VIEW_MAX_BYTES}"'
     cache_headers = {"ETag": etag, "Cache-Control": "private, no-cache"}
     if request.headers.get("if-none-match") == etag:
         return Response(status_code=304, headers=cache_headers)
 
-    raw_bytes, truncated = await _read_text_prefix(
-        version.file_key, gzip_hint=is_gzip_wrapped, limit=_TEXT_VIEW_MAX_BYTES
+    text, truncated = await read_text_content(
+        version,
+        limit=TEXT_VIEW_MAX_BYTES,
     )
-
-    # Detect and strip UTF-8 BOM if present
-    if raw_bytes.startswith(b"\xef\xbb\xbf"):
-        raw_bytes = raw_bytes[3:]
-
-    text = _decode_text(raw_bytes, truncated=truncated)
     headers = dict(cache_headers)
     if truncated:
         headers["X-Content-Truncated"] = "1"
     return PlainTextResponse(content=text, media_type="text/plain; charset=utf-8", headers=headers)
-
-
-async def _read_text_prefix(file_key: str, *, gzip_hint: bool, limit: int) -> tuple[bytes, bool]:
-    """Read at most ``limit`` bytes of text, decompressing gzip on the fly.
-
-    Returns the bytes and whether the file was longer. Only the needed prefix
-    is pulled from storage, and gzip output is bounded per input chunk, so a
-    huge file or a gzip bomb never lands in memory. Magic bytes are
-    authoritative: a disguised gzip stream is decoded, never served raw.
-    """
-    out = bytearray()
-    decoder: Any = None
-    async with stream_object(file_key) as body:
-        first = True
-        while True:
-            chunk: bytes = await body.read(_TEXT_READ_CHUNK_BYTES)
-            if first:
-                first = False
-                if gzip_hint or chunk.startswith(GZIP_MAGIC):
-                    decoder = zlib.decompressobj(16 + zlib.MAX_WBITS)
-            if not chunk:
-                return bytes(out), False
-            if decoder is None:
-                out += chunk
-                if len(out) > limit:
-                    return bytes(out[:limit]), True
-                continue
-            data = chunk
-            try:
-                while data:
-                    piece = decoder.decompress(data, limit + 1 - len(out))
-                    out += piece
-                    if len(out) > limit:
-                        return bytes(out[:limit]), True
-                    tail = decoder.unconsumed_tail
-                    if not piece and tail == data:
-                        break
-                    data = tail
-            except zlib.error as exc:
-                raise BadRequestError("Failed to decompress gzip-wrapped text") from exc
-
-
-def _decode_text(raw_bytes: bytes, *, truncated: bool) -> str:
-    """Decode UTF-8, tolerating a multi-byte character split by truncation."""
-    try:
-        return raw_bytes.decode("utf-8")
-    except UnicodeDecodeError as exc:
-        if truncated and exc.start >= len(raw_bytes) - 3:
-            try:
-                return raw_bytes[: exc.start].decode("utf-8")
-            except UnicodeDecodeError:
-                pass
-        return raw_bytes.decode("latin-1")
 
 
 @router.post("/{material_id}/text-content")

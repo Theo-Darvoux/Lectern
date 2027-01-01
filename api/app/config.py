@@ -1,5 +1,6 @@
 import re
 from typing import Literal
+from urllib.parse import urlparse
 
 from pydantic import AliasChoices, Field, SecretStr, model_validator
 from pydantic_settings import BaseSettings
@@ -243,9 +244,15 @@ class Settings(BaseSettings):
 
     frontend_url: str = "http://localhost:3000"
 
+    # Hosted Model Context Protocol endpoint. Host/Origin allowlists fail closed
+    # when their public values are not configured; native clients may omit Origin.
+    mcp_enabled: bool = True
+    mcp_allowed_hosts: str = ""
+    mcp_allowed_origins: str = ""
+
     # Stored as a comma-separated string so pydantic-settings never attempts JSON
     # parsing on it. Use the `cors_headers_list` property in application code.
-    cors_allowed_headers: str = "Content-Type,Authorization,X-Client-ID,X-Upload-ID,X-Upload-Group-ID,Accept,X-Requested-With,Upload-Checksum,Tus-Checksum-Algorithm"
+    cors_allowed_headers: str = "Content-Type,Authorization,X-Client-ID,X-Upload-ID,X-Upload-Group-ID,Accept,X-Requested-With,Upload-Checksum,Tus-Checksum-Algorithm,Mcp-Session-Id,MCP-Protocol-Version,MCP-Method,MCP-Name,Last-Event-ID"
     # Only these reverse proxies may supply X-Forwarded-For/Proto. The API's
     # direct listener must never accept a client-spoofed source address.
     trusted_proxy_hosts: str = "127.0.0.1,::1"
@@ -264,6 +271,53 @@ class Settings(BaseSettings):
     @property
     def trusted_proxy_hosts_list(self) -> list[str]:
         return [host.strip() for host in self.trusted_proxy_hosts.split(",") if host.strip()]
+
+    @property
+    def mcp_allowed_hosts_list(self) -> list[str]:
+        configured = [host.strip() for host in self.mcp_allowed_hosts.split(",") if host.strip()]
+        if configured:
+            return configured
+        hosts: list[str] = []
+        frontend_host = urlparse(self.frontend_url).netloc
+        if frontend_host:
+            hosts.append(frontend_host)
+        if self.is_dev or self.environment == "test":
+            hosts.extend(
+                [
+                    "localhost",
+                    "localhost:*",
+                    "127.0.0.1",
+                    "127.0.0.1:*",
+                    "[::1]",
+                    "[::1]:*",
+                ]
+            )
+        if self.environment == "test":
+            hosts.extend(["test", "testserver"])
+        return list(dict.fromkeys(hosts))
+
+    @property
+    def mcp_allowed_origins_list(self) -> list[str]:
+        configured = [
+            origin.strip() for origin in self.mcp_allowed_origins.split(",") if origin.strip()
+        ]
+        if configured:
+            return configured
+        origins = [self.frontend_url.rstrip("/")] if self.frontend_url else []
+        if self.is_dev or self.environment == "test":
+            origins.extend(
+                [
+                    "http://localhost",
+                    "http://localhost:*",
+                    "http://127.0.0.1",
+                    "http://127.0.0.1:*",
+                    "http://[::1]",
+                    "http://[::1]:*",
+                ]
+            )
+        if self.environment == "test":
+            origins.extend(["http://test", "http://testserver"])
+        return list(dict.fromkeys(origins))
 
     # EuroOffice Document Server
     eurooffice_internal_api_base_url: str = "http://api:8000"

@@ -107,6 +107,21 @@ on the same browser clears it.
 | Reject PR | `moderator` |
 | Revert PR | `bureau` or `vieux` (admin) |
 
+### Hosted MCP proposals
+
+The hosted MCP endpoint `/api/mcp/` can submit and track proposals with the
+current user's access JWT. It supports all seven operation types above, including
+staged binary files and attachments, plus PR listing, detail, diff, preview, and
+author-only cancellation. It does not expose approval, rejection, revert, or
+direct application. Staff auto-approval is explicitly disabled for MCP
+submissions, so they remain open for review.
+
+Files are uploaded and scanned through the existing HTTP upload/TUS/text/QCM
+pipelines before their final `file_key` is referenced by an MCP operation. The
+MCP does not accept base64 file bodies or bypass ownership, malware-scan, quota,
+file-claim, or `version_lock` checks. See [the MCP guide](mcp.md) for the complete
+staging and client workflow.
+
 ### Reverting
 
 Reverting creates a new PR containing the inverse operations and auto-approves it

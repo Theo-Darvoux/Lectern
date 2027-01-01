@@ -33,6 +33,24 @@ _ALLOWED_BEFORE_ONBOARDING = frozenset(
 )
 
 
+def ensure_guest_write_allowed(user: User) -> None:
+    """Reject a state change from a guest, regardless of the HTTP transport."""
+    if user.role == UserRole.GUEST:
+        raise ForbiddenError("Guests have read-only access", code="GUEST_READ_ONLY")
+
+
+def ensure_user_onboarded(user: User) -> None:
+    """Reject a state change until the account has given its consent."""
+    if not user.onboarded:
+        raise ForbiddenError("Onboarding required", code="ONBOARDING_REQUIRED")
+
+
+def ensure_pr_access(user: User, message: str = "Guests cannot access this resource") -> None:
+    """Apply the PR area's guest restriction outside FastAPI dependencies too."""
+    if user.role == UserRole.GUEST:
+        raise ForbiddenError(message, code="GUEST_FORBIDDEN")
+
+
 async def _validate_token_payload(
     payload: dict,  # type: ignore[type-arg]
     db: AsyncSession,
@@ -94,7 +112,7 @@ async def get_current_user(
         and request.method not in _SAFE_METHODS
         and not request.url.path.rstrip("/").endswith("/auth/logout")
     ):
-        raise ForbiddenError("Guests have read-only access", code="GUEST_READ_ONLY")
+        ensure_guest_write_allowed(user)
 
     # Same idea for consent: nothing is stored for an account that has not given it.
     if (
@@ -102,7 +120,7 @@ async def get_current_user(
         and request.method not in _SAFE_METHODS
         and (request.method, request.url.path.rstrip("/")) not in _ALLOWED_BEFORE_ONBOARDING
     ):
-        raise ForbiddenError("Onboarding required", code="ONBOARDING_REQUIRED")
+        ensure_user_onboarded(user)
 
     return user
 
@@ -127,8 +145,7 @@ def require_not_guest(message: str = "Guests cannot access this resource"):  # t
     """Reject guests entirely — used for areas guests may not even read (e.g. PRs)."""
 
     async def check_not_guest(user: CurrentUser) -> User:
-        if user.role == UserRole.GUEST:
-            raise ForbiddenError(message, code="GUEST_FORBIDDEN")
+        ensure_pr_access(user, message)
         return user
 
     return check_not_guest

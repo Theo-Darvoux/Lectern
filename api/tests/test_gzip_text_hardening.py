@@ -60,7 +60,7 @@ async def test_text_endpoint_bounds_gzip_bomb_output() -> None:
             "app.routers.materials.get_material_file_info",
             new=AsyncMock(return_value=version),
         ),
-        patch("app.routers.materials.stream_object", new=fake_stream_object(compressed)),
+        patch("app.services.material_text.stream_object", new=fake_stream_object(compressed)),
     ):
         response = await get_material_text_content(
             "00000000-0000-0000-0000-000000000001",
@@ -84,7 +84,7 @@ async def test_text_endpoint_rejects_invalid_gzip_stream() -> None:
             "app.routers.materials.get_material_file_info",
             new=AsyncMock(return_value=version),
         ),
-        patch("app.routers.materials.stream_object", new=fake_stream_object(malformed)),
+        patch("app.services.material_text.stream_object", new=fake_stream_object(malformed)),
         pytest.raises(BadRequestError, match="Failed to decompress"),
     ):
         await get_material_text_content(

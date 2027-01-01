@@ -183,5 +183,16 @@ pnpm test
 pnpm i18n:check
 ```
 
+The hosted MCP adapter lives in `api/app/mcp/`; there is no separate service or
+build. When you change it, update `api/tests/test_mcp.py` and [mcp.md](mcp.md) in
+the same change, then run these targeted checks from `api/` in addition to the
+full checks above:
+
+```bash
+uv run ruff check app/mcp tests/test_mcp.py
+uv run mypy app/mcp
+uv run pytest tests/test_mcp.py
+```
+
 A new column needs an Alembic migration. A change of behaviour, setting or command
 updates the matching document in `docs/` in the same change.

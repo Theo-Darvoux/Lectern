@@ -1,14 +1,17 @@
 import re
 import uuid
-from typing import Any
+from typing import Any, Literal
 
 from sqlalchemy import literal, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased
 
+from app.core.common.exceptions import BadRequestError
 from app.core.search import SEARCH_MAX_TOTAL_HITS, SearchQuery, get_search_index
+from app.models.content_status import ContentStatus
 from app.models.directory import Directory, DirectoryLike
 from app.models.material import Material, MaterialLike
+from app.schemas.pull_request import ALLOWED_DIRECTORY_TYPES, ALLOWED_MATERIAL_TYPES
 
 # Allowlist for the ?type= filter — only alphanumeric, dash, underscore.
 _SAFE_TYPE_RE = re.compile(r"^[a-zA-Z0-9_-]{1,50}$")
@@ -231,6 +234,53 @@ async def _authoritative_search_hits(
         scan_offset += _SEARCH_SCAN_BATCH
 
     return live_materials, live_directories
+
+
+_ALLOWED_TYPE_VALUES = ALLOWED_MATERIAL_TYPES | ALLOWED_DIRECTORY_TYPES | {"directory"}
+_ALLOWED_STATUS_VALUES = {status.value for status in ContentStatus}
+SEARCH_MAX_PAGE = SEARCH_MAX_TOTAL_HITS * 2
+
+
+def validate_search_filters(
+    *,
+    type_filter: str | None,
+    kind_filter: Literal["material", "directory"] | None,
+    material_type_filter: str | None,
+    directory_type_filter: str | None,
+    status_filter: str | None,
+) -> None:
+    """Enforce the same filter allowlists and combinations for HTTP and MCP."""
+    if type_filter is not None and type_filter not in _ALLOWED_TYPE_VALUES:
+        raise BadRequestError(
+            f"Invalid type filter. Allowed: {', '.join(sorted(_ALLOWED_TYPE_VALUES))}"
+        )
+    if material_type_filter is not None and material_type_filter not in ALLOWED_MATERIAL_TYPES:
+        raise BadRequestError(
+            f"Invalid material type filter. Allowed: {', '.join(sorted(ALLOWED_MATERIAL_TYPES))}"
+        )
+    if directory_type_filter is not None and directory_type_filter not in ALLOWED_DIRECTORY_TYPES:
+        raise BadRequestError(
+            f"Invalid directory type filter. Allowed: {', '.join(sorted(ALLOWED_DIRECTORY_TYPES))}"
+        )
+    if status_filter is not None and status_filter not in _ALLOWED_STATUS_VALUES:
+        raise BadRequestError(
+            f"Invalid status filter. Allowed: {', '.join(sorted(_ALLOWED_STATUS_VALUES))}"
+        )
+    if type_filter is not None and (
+        material_type_filter is not None or directory_type_filter is not None
+    ):
+        raise BadRequestError("type cannot be combined with material_type or directory_type")
+    legacy_kind = (
+        "directory"
+        if type_filter == "directory" or type_filter in ALLOWED_DIRECTORY_TYPES
+        else "material"
+    )
+    if type_filter is not None and kind_filter is not None and kind_filter != legacy_kind:
+        raise BadRequestError(f"type={type_filter} cannot be combined with kind={kind_filter}")
+    if kind_filter == "directory" and material_type_filter is not None:
+        raise BadRequestError("material_type cannot be combined with kind=directory")
+    if kind_filter == "material" and directory_type_filter is not None:
+        raise BadRequestError("directory_type cannot be combined with kind=material")
 
 
 async def perform_search(

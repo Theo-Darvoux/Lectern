@@ -40,8 +40,10 @@ async def create_pull_request_service(
     data: PullRequestCreate,
     current_user: User,
     redis: RedisClient | None = None,
+    *,
+    allow_auto_approve: bool = True,
 ) -> PullRequest:
-    """Validate and create a new batch pull request."""
+    """Validate and create a batch PR, optionally forbidding staff auto-approval."""
     is_privileged = current_user.is_moderator
 
     assert_temp_refs_defined([op.model_dump(mode="json") for op in data.operations])
@@ -344,7 +346,7 @@ async def create_pull_request_service(
     # If any uploaded file is still being post-processed (processing_status not settled),
     # defer the merge: create the PR as OPEN with auto_merge_pending=True.
     # process_upload_post_scan will trigger the merge once all files settle.
-    if current_user.is_moderator and current_user.auto_approve:
+    if allow_auto_approve and current_user.is_moderator and current_user.auto_approve:
         # Use the exact eligibility check the deferred auto-merge applies. Counting
         # every Upload row sharing a CAS key let stale duplicates (cancelled uploads,
         # other users' copies) defer the merge forever: their post-scan never settles,

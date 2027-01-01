@@ -7,6 +7,7 @@ Collaborative course-materials platform. Students and staff upload, browse, anno
 | Layer | Technology |
 |---|---|
 | API | FastAPI · SQLAlchemy async · PostgreSQL · Redis/ARQ · Alembic |
+| MCP | Official Python SDK · stateless Streamable HTTP · hosted in FastAPI |
 | Frontend | Next.js 16 · React 19 · TypeScript · Tailwind v4 · shadcn/ui |
 | Storage | Cloudflare R2 (S3-compatible) with CAS deduplication |
 | Search | MeiliSearch |
@@ -47,6 +48,7 @@ For a full local dev setup (running components individually, seeding the databas
 | Doc | What it covers |
 |---|---|
 | [docs/setup.md](docs/setup.md) | Installation & deployment — dev, production, and bare-metal |
+| [docs/mcp.md](docs/mcp.md) | Hosted MCP endpoint — client configuration, PR proposals, files, and security |
 | [docs/configuration.md](docs/configuration.md) | How to configure the app: auth, storage, branding, limits, scaling |
 | [docs/environment-variables.md](docs/environment-variables.md) | Complete `.env` reference with defaults |
 | [docs/upload-pipeline.md](docs/upload-pipeline.md) | File upload flow: tus → CAS → scanner → ARQ |
@@ -57,7 +59,7 @@ For a full local dev setup (running components individually, seeding the databas
 ## Project layout
 
 ```
-api/                  FastAPI backend, workers, migrations
+api/                  FastAPI backend, workers, migrations, hosted MCP (app/mcp)
 web/                  Next.js frontend
 worker/               Cloudflare Worker (HMAC-signed file and branding delivery)
 infra/                Nginx configs, Docker init scripts

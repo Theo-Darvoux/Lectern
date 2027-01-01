@@ -7,6 +7,8 @@ import logging
 import mimetypes as _mimetypes
 import uuid
 import zlib
+from collections.abc import Callable
+from contextlib import AbstractAsyncContextManager
 from io import BytesIO
 from typing import Any
 
@@ -14,7 +16,7 @@ import httpx
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import settings
-from app.core.common.exceptions import BadRequestError, ServiceUnavailableError
+from app.core.common.exceptions import BadRequestError, NotFoundError, ServiceUnavailableError
 from app.core.common.upload_errors import UploadErrorCode
 from app.core.common.upload_keys import UPLOAD_QUOTA_PREFIX
 from app.core.common.upload_limits import enforce_upload_size_limit
@@ -23,7 +25,7 @@ from app.core.database.redis import RedisClient
 from app.core.security.contracts.malware_scanner import MalwareScannerContract
 from app.core.security.processing_paths import make_processing_temp_path
 from app.core.storage.capacity import release_storage_reservation, reserve_storage_limit
-from app.core.storage.facade import delete_object, read_full_object, upload_file
+from app.core.storage.facade import delete_object, read_full_object, stream_object, upload_file
 from app.models.upload import Upload
 from app.models.user import MODERATOR_ROLES, UserRole
 from app.services.upload import check_pending_cap
@@ -54,6 +56,11 @@ _TEXT_STAGING_RESERVATION_TTL = max(
     (settings.pr_expiry_days + 1) * 24 * 3600,
 )
 GZIP_MAGIC = b"\x1f\x8b"
+TEXT_VIEW_MAX_BYTES = 10 * 1024 * 1024
+_TEXT_READ_CHUNK_BYTES = 64 * 1024
+_TEXT_READABLE_EXACT = frozenset({"image/svg+xml"})
+
+type TextStreamFactory = Callable[[str], AbstractAsyncContextManager[Any]]
 
 
 def is_text_mime(mime: str) -> bool:
@@ -62,6 +69,88 @@ def is_text_mime(mime: str) -> bool:
     if any(m.startswith(p) for p in _TEXT_MIME_PREFIXES):
         return True
     return m in _TEXT_MIME_EXACT
+
+
+async def _read_text_prefix(
+    file_key: str,
+    *,
+    gzip_hint: bool,
+    limit: int,
+    stream_factory: TextStreamFactory | None = None,
+) -> tuple[bytes, bool]:
+    """Read a bounded text prefix, decompressing gzip without unbounded output."""
+    out = bytearray()
+    decoder: Any = None
+    factory = stream_factory or stream_object
+    async with factory(file_key) as body:
+        first = True
+        while True:
+            chunk: bytes = await body.read(_TEXT_READ_CHUNK_BYTES)
+            if first:
+                first = False
+                if gzip_hint or chunk.startswith(GZIP_MAGIC):
+                    decoder = zlib.decompressobj(16 + zlib.MAX_WBITS)
+            if not chunk:
+                return bytes(out), False
+            if decoder is None:
+                out += chunk
+                if len(out) > limit:
+                    return bytes(out[:limit]), True
+                continue
+            data = chunk
+            try:
+                while data:
+                    piece = decoder.decompress(data, limit + 1 - len(out))
+                    out += piece
+                    if len(out) > limit:
+                        return bytes(out[:limit]), True
+                    tail = decoder.unconsumed_tail
+                    if not piece and tail == data:
+                        break
+                    data = tail
+            except zlib.error as exc:
+                raise BadRequestError("Failed to decompress gzip-wrapped text") from exc
+
+
+def _decode_text(raw_bytes: bytes, *, truncated: bool) -> str:
+    """Decode UTF-8, tolerating a multi-byte character split by truncation."""
+    try:
+        return raw_bytes.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        if truncated and exc.start >= len(raw_bytes) - 3:
+            try:
+                return raw_bytes[: exc.start].decode("utf-8")
+            except UnicodeDecodeError:
+                pass
+        return raw_bytes.decode("latin-1")
+
+
+async def read_text_content(
+    version: Any,
+    *,
+    limit: int = TEXT_VIEW_MAX_BYTES,
+    stream_factory: TextStreamFactory | None = None,
+) -> tuple[str, bool]:
+    """Return a material version's bounded UTF-8 text and truncation state."""
+    file_key = version.file_key
+    if not file_key:
+        raise NotFoundError("No file available")
+
+    mime = (version.file_mime_type or "").lower()
+    filename = (version.file_name or "").lower()
+    is_gzip_wrapped = mime == "application/gzip" or filename.endswith(".gz")
+    if not is_gzip_wrapped and not is_text_mime(mime) and mime not in _TEXT_READABLE_EXACT:
+        raise BadRequestError("This file is not a text-based document and cannot be edited as text")
+
+    raw_bytes, truncated = await _read_text_prefix(
+        file_key,
+        gzip_hint=is_gzip_wrapped,
+        limit=limit,
+        stream_factory=stream_factory,
+    )
+    if raw_bytes.startswith(b"\xef\xbb\xbf"):
+        raw_bytes = raw_bytes[3:]
+    return _decode_text(raw_bytes, truncated=truncated), truncated
 
 
 def decompress_gzip_text(

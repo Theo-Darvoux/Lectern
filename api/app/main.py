@@ -21,6 +21,7 @@ from app.core.http.body_limit import RequestBodyLimitMiddleware
 from app.core.observability.telemetry import instrument_fastapi, setup_telemetry
 from app.core.search import get_search_index
 from app.dependencies.auth import ReadUser
+from app.mcp.server import MCP_MOUNT_PATH, mcp_asgi_app, mcp_server
 from app.routers.admin import router as admin_router
 from app.routers.admin_backup import router as admin_backup_router
 from app.routers.admin_operations import router as admin_operations_router
@@ -110,7 +111,13 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     scanner.initialize()
     app.state.scanner = scanner
 
-    yield
+    # A mounted sub-application's lifespan never runs: the host must own the
+    # MCP session manager for exactly as long as it serves requests.
+    if settings.mcp_enabled:
+        async with mcp_server.session_manager.run():
+            yield
+    else:
+        yield
     logger.info("API shutting down")
     from app.core.events.sse import stop_sse_pubsub
 
@@ -398,6 +405,9 @@ app.include_router(home_router)
 app.include_router(leaderboard_router)
 app.include_router(qcm_router)
 app.include_router(users_router)
+
+if settings.mcp_enabled:
+    app.mount(MCP_MOUNT_PATH, mcp_asgi_app)
 
 if settings.is_dev:
     try:

@@ -69,7 +69,7 @@ async def test_get_material_text_content_implicit_gzip(
     original_text = "# Chapitre 6: Droit\n\nContenu du cours..."
     gzipped_bytes = gzip.compress(original_text.encode("utf-8"))
 
-    with patch("app.routers.materials.stream_object", new=fake_stream_object(gzipped_bytes)):
+    with patch("app.services.material_text.stream_object", new=fake_stream_object(gzipped_bytes)):
         response = await client.get(
             f"/api/materials/{material.id}/text-content", headers=_auth_headers(user)
         )
@@ -112,7 +112,7 @@ async def test_get_material_text_content_plain_text(
     original_text = "Just some plain text."
 
     with patch(
-        "app.routers.materials.stream_object",
+        "app.services.material_text.stream_object",
         new=fake_stream_object(original_text.encode("utf-8")),
     ):
         response = await client.get(
@@ -152,8 +152,8 @@ async def test_get_material_text_content_truncates_and_revalidates(
 
     payload = "é" * (6 * 1024 * 1024)  # 12 MiB of 2-byte characters
     with (
-        patch("app.routers.materials._TEXT_VIEW_MAX_BYTES", 1001),
-        patch("app.routers.materials.stream_object", new=fake_stream_object(payload.encode())),
+        patch("app.routers.materials.TEXT_VIEW_MAX_BYTES", 1001),
+        patch("app.services.material_text.stream_object", new=fake_stream_object(payload.encode())),
     ):
         response = await client.get(
             f"/api/materials/{material.id}/text-content", headers=_auth_headers(user)

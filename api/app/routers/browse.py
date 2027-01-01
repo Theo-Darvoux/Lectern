@@ -17,8 +17,10 @@ from app.schemas.directory import (
     DirectoryChildren,
     DirectoryOut,
     TreeChildren,
+    project_browse_listing,
+    project_browse_material_detail,
 )
-from app.schemas.material import MaterialDetail, MaterialDetailResponse, PublicMaterialDetail
+from app.schemas.material import MaterialDetailResponse
 from app.services.directory import (
     get_directory_by_id,
     get_directory_children,
@@ -34,8 +36,7 @@ router = APIRouter(prefix="/api", tags=["browse"])
 def _serialize_browse_material(material: object, user: User) -> MaterialDetailResponse:
     # Guest identities are public read surfaces. Keep storage,
     # moderation, scan, and optimistic-lock metadata on authenticated member views only.
-    schema = MaterialDetail if user.role != UserRole.GUEST else PublicMaterialDetail
-    return schema.model_validate(material)
+    return project_browse_material_detail(material, public=user.role == UserRole.GUEST)
 
 
 def _listing(
@@ -44,11 +45,11 @@ def _listing(
     user: User,
     breadcrumbs: list[dict[str, Any]],
 ) -> BrowseListing:
-    return BrowseListing(
-        directory=BrowseDirectory.model_validate(directory) if directory else None,
-        directories=[BrowseDirectory.model_validate(d) for d in result.get("directories", [])],
-        materials=[_serialize_browse_material(m, user) for m in result.get("materials", [])],
-        breadcrumbs=[DirectoryBreadcrumb(**p) for p in breadcrumbs],
+    return project_browse_listing(
+        directory,
+        result,
+        breadcrumbs,
+        public=user.role == UserRole.GUEST,
     )
 
 

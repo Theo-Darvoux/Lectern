@@ -91,7 +91,7 @@ async def test_text_content_reads_the_owned_draft_key_instead_of_the_live_versio
     seen: list[str] = []
 
     with patch(
-        "app.routers.materials.stream_object",
+        "app.services.material_text.stream_object",
         new=_fake_stream_object(payloads, seen),
     ):
         response = await client.get(

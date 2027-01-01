@@ -414,8 +414,22 @@ legal, login toggles, JWT expiry days, `METRICS_TOKEN`, `BACKUP_DIR`).
 
 | Variable | Default | Description |
 |---|---|---|
-| `CORS_ALLOWED_HEADERS` | *(the headers the site sends)* | Headers the API accepts from a site on another origin. Comma-separated. Keep `X-Upload-Group-ID` in a custom list, or uploads of several files fail from another origin. |
+| `CORS_ALLOWED_HEADERS` | *(the headers the site sends, including MCP headers)* | Headers the API accepts from a site on another origin. Comma-separated. Keep `X-Upload-Group-ID` for multi-file uploads and `MCP-Protocol-Version`, `MCP-Method`, and `MCP-Name` for browser MCP clients when customizing this list. |
 | `TRUSTED_PROXY_HOSTS` | loopback + exact nginx IPs `10.233.254.10` and `10.233.255.10` in Compose | Proxy IPs/CIDRs whose forwarded client IP and scheme headers the API may trust. Other private peers are not trusted by default. Include every trusted hop, including an external load balancer in front of the checked-in nginx, or client-IP limits will resolve to the first omitted proxy. If you override `LECTERN_NGINX_*_IP`, update this list with the exact new addresses (see [setup.md](setup.md#option-b--production-deployment)). For a bare-metal API, prefer loopback only; never use `*` on an Internet-reachable port. |
+
+---
+
+## Hosted MCP
+
+| Variable | Default | Description |
+|---|---|---|
+| `MCP_ENABLED` | `true` | Mount `/api/mcp/` and run the official SDK manager in the API lifespan. |
+| `MCP_ALLOWED_HOSTS` | frontend host + loopback in development/test | Comma-separated `Host` allowlist for DNS-rebinding protection. Explicit values replace the derived list. Set the public API host in production; unmatched hosts receive `421`. |
+| `MCP_ALLOWED_ORIGINS` | `FRONTEND_URL` + loopback in development/test | Comma-separated `Origin` allowlist. Explicit values replace the derived list. Native clients may omit `Origin`; browser clients need their exact origin or receive `403`. |
+
+The endpoint is stateless Streamable HTTP with JSON responses, so no sticky
+session is required between API workers. See [mcp.md](mcp.md) for authentication,
+tools, PR submissions, and file staging.
 
 ---
 

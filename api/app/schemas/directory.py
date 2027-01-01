@@ -1,10 +1,10 @@
 import uuid
 from datetime import datetime
-from typing import Annotated, Literal
+from typing import Annotated, Any, Literal
 
 from pydantic import AliasChoices, BaseModel, Field, field_validator
 
-from app.schemas.material import MaterialDetailResponse
+from app.schemas.material import MaterialDetailResponse, project_material_detail
 
 
 class DirectoryOut(BaseModel):
@@ -71,6 +71,30 @@ class BrowseMaterial(BaseModel):
 
 
 BrowseResponse = Annotated[BrowseListing | BrowseMaterial, Field(discriminator="type")]
+
+
+def project_browse_material_detail(material: object, *, public: bool) -> MaterialDetailResponse:
+    """Apply the same guest/member field boundary to every browse transport."""
+    return project_material_detail(material, public=public)
+
+
+def project_browse_listing(
+    directory: dict[str, Any] | None,
+    result: dict[str, Any],
+    breadcrumbs: list[dict[str, Any]],
+    *,
+    public: bool,
+) -> BrowseListing:
+    """Build a browse listing without exposing member-only fields to guests."""
+    return BrowseListing(
+        directory=BrowseDirectory.model_validate(directory) if directory else None,
+        directories=[BrowseDirectory.model_validate(d) for d in result.get("directories", [])],
+        materials=[
+            project_browse_material_detail(material, public=public)
+            for material in result.get("materials", [])
+        ],
+        breadcrumbs=[DirectoryBreadcrumb(**path) for path in breadcrumbs],
+    )
 
 
 class DirectoryChildren(BaseModel):
