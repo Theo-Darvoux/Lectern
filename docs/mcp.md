@@ -35,9 +35,11 @@ capabilities in `params._meta` and mirror the method/name in `MCP-Method` and
 ## Connect a client
 
 The MCP resource URL is `https://intellect.example.org/api/mcp/` (use the real
-public origin). Interactive clients can use OAuth 2.0 authorization code with
-PKCE when `MCP_OAUTH_ENABLED=true`; the existing static bearer-token setup also
-remains supported.
+public origin). For interactive clients, OAuth 2.0 authorization code with PKCE
+is the default and recommended connection method when `MCP_OAUTH_ENABLED=true`.
+The existing static bearer-token setup remains supported as an alternative for
+clients that cannot use OAuth. This client preference does not change the
+server-side default: OAuth must still be enabled explicitly.
 
 ### OAuth 2.0 authorization code + PKCE
 
@@ -64,10 +66,10 @@ OAuth access and refresh tokens have dedicated `mcp_oauth_access` and
 `mcp_oauth_refresh` types. They are valid for this MCP resource only and are
 rejected by the ordinary INTellect API authentication dependencies.
 
-### Static bearer token
+### Static bearer token (alternative)
 
-A typical static remote-server entry looks like this; field names vary between
-MCP hosts:
+For clients that cannot use OAuth, a typical static remote-server entry looks
+like this; field names vary between MCP hosts:
 
 ```json
 {

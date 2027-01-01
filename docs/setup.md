@@ -314,8 +314,9 @@ for the API to accept its requests.
 
 The first-party MCP server is included in the FastAPI API at `/api/mcp/`; there
 is no separate container, process, or build. Start the API normally and configure
-an MCP client with that URL and either the current user's bearer token or, when
-`MCP_OAUTH_ENABLED=true`, the OAuth authorization-code + PKCE flow.
+an MCP client with that URL and, by default, the OAuth authorization-code + PKCE
+flow when `MCP_OAUTH_ENABLED=true`. The current user's bearer token remains
+supported as an alternative for clients that cannot use OAuth.
 
 The transport is stateless Streamable HTTP with JSON responses, so it works with
 the multiple production Gunicorn workers without sticky sessions. In production,
