@@ -7,6 +7,8 @@ proven against the real Lua code, not a Python re-implementation.
 
 from __future__ import annotations
 
+import asyncio
+
 from app.core.storage import capacity
 from tests.lua_storage_runner import LuaScriptRunner
 
@@ -114,10 +116,41 @@ def test_release_after_renew_frees_exactly_once() -> None:
     assert runner.total == 0
 
 
-def test_script_files_match_the_capacity_module_constants() -> None:
-    # Guard against the runner testing a stale copy of the scripts.
-    from tests.lua_storage_runner import LUA_DIR
+def test_fake_redis_capacity_matches_real_lua() -> None:
+    from tests.conftest import FakeRedis
 
-    assert (LUA_DIR / "storage_reserve.lua").read_text() == capacity._STORAGE_RESERVE_SCRIPT
-    assert (LUA_DIR / "storage_renew.lua").read_text() == capacity._STORAGE_RENEW_SCRIPT
-    assert (LUA_DIR / "storage_release.lua").read_text() == capacity._STORAGE_RELEASE_SCRIPT
+    fake = FakeRedis()
+    real = LuaScriptRunner()
+    scripts = {
+        "storage_reserve.lua": capacity._STORAGE_RESERVE_SCRIPT,
+        "storage_renew.lua": capacity._STORAGE_RENEW_SCRIPT,
+        "storage_release.lua": capacity._STORAGE_RELEASE_SCRIPT,
+    }
+    operations = [
+        ("storage_reserve.lua", ["A", "60", "1100", "1000", "100", "0"]),
+        ("storage_reserve.lua", ["B", "40", "1100", "1000", "100", "0"]),
+        ("storage_renew.lua", ["A", "60", "1101", "1001", "100", "50"]),
+        ("storage_renew.lua", ["A", "40", "1102", "1002", "100", "0"]),
+        ("storage_renew.lua", ["A", "60", "1103", "1003", "100", "0"]),
+        ("storage_reserve.lua", ["C", "10", "1300", "1200", "100", "0"]),
+        ("storage_renew.lua", ["A", "10", "1300", "1200", "100", "0"]),
+        ("storage_release.lua", ["A"]),
+        ("storage_release.lua", ["A"]),
+    ]
+
+    for script_name, args in operations:
+        expected = real.execute(script_name, args)
+        actual = asyncio.run(
+            fake.register_script(scripts[script_name])(
+                keys=capacity._STORAGE_RESERVATION_KEYS,
+                args=args,
+                client=fake,
+            )
+        )
+
+        assert actual == expected
+        assert (
+            fake.data.get(capacity._STORAGE_RESERVATION_TOTAL, 0),
+            fake.data.get(capacity._STORAGE_RESERVATION_SIZES, {}),
+            fake.data.get(capacity._STORAGE_RESERVATION_EXPIRIES, {}),
+        ) == (real.total, real.sizes, real.expiries)

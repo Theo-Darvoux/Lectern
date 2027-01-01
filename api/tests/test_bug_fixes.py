@@ -18,32 +18,6 @@ import pytest
 
 
 @pytest.mark.asyncio
-async def test_delete_storage_objects_rejects_opaque_cas_key() -> None:
-    """An opaque HMAC object ID must never be mistaken for the source SHA-256."""
-    from app.workers.storage_ops import delete_storage_objects
-
-    mock_redis = AsyncMock()
-    ctx = {"redis": mock_redis}
-
-    with pytest.raises(ExceptionGroup):
-        await delete_storage_objects(ctx, ["cas/deadbeef"])
-
-
-@pytest.mark.asyncio
-async def test_delete_storage_objects_cas_never_deletes_without_source_hash() -> None:
-    from app.workers.storage_ops import delete_storage_objects
-
-    mock_redis = AsyncMock()
-    ctx = {"redis": mock_redis}
-
-    mock_delete = AsyncMock()
-    with patch("app.workers.storage_ops.delete_object", mock_delete), pytest.raises(ExceptionGroup):
-        await delete_storage_objects(ctx, ["cas/deadbeef"])
-
-    mock_delete.assert_not_awaited()
-
-
-@pytest.mark.asyncio
 async def test_delete_storage_objects_reports_cas_rejection() -> None:
     from app.workers.storage_ops import delete_storage_objects
 

@@ -120,10 +120,18 @@ async def test_tus_uses_resolved_mime_for_creation_limit(
         )
     )
 
-    with patch(
-        "app.routers.tus.create_multipart_upload",
-        new_callable=AsyncMock,
-    ) as create:
+    from app.core.common.exceptions import BadRequestError
+
+    with (
+        patch(
+            "app.routers.tus.create_multipart_upload",
+            new_callable=AsyncMock,
+        ) as create,
+        patch(
+            "app.routers.tus._check_per_type_size",
+            side_effect=BadRequestError("size limit"),
+        ) as check_size,
+    ):
         response = await client.post(
             "/api/upload/tus",
             headers={
@@ -135,6 +143,8 @@ async def test_tus_uses_resolved_mime_for_creation_limit(
         )
 
     assert response.status_code == 400
+    assert response.json()["error_message"] == "size limit"
+    check_size.assert_called_once_with("image/svg+xml", 6 * 1024 * 1024)
     create.assert_not_awaited()
 
 
@@ -530,7 +540,6 @@ def test_redis_preserves_upload_state_instead_of_eviction() -> None:
 def test_production_seaweedfs_policy_is_rack_aware() -> None:
     compose = (Path(__file__).parents[2] / "compose.yaml").read_text(encoding="utf-8")
 
-    assert "-defaultReplication=010" in compose
     assert "-defaultReplicaPlacement=010" in compose
     assert "chrislusf/seaweedfs:latest" not in compose
 

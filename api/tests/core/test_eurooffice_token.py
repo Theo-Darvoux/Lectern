@@ -14,7 +14,6 @@ from app.config import settings
 from app.core.common.exceptions import BadRequestError, UnauthorizedError
 from app.routers import eurooffice
 from app.routers.eurooffice import (
-    _EXT_TO_DOCTYPE,
     _create_file_grant,
     _decode_file_grant,
     _verify_document_server_token,
@@ -186,8 +185,17 @@ async def test_eurooffice_file_route_ignores_legacy_query_bearer() -> None:
         ("pdf", "pdf"),
     ],
 )
-def test_ext_to_doctype_known_extensions(ext: str, expected_doc_type: str) -> None:
-    assert _EXT_TO_DOCTYPE[ext] == expected_doc_type
+@pytest.mark.asyncio
+async def test_ext_to_doctype_known_extensions(
+    ext: str, expected_doc_type: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _mock_current_version(monkeypatch, f"document.{ext}")
+    user = SimpleNamespace(id=uuid.uuid4(), display_name="Viewer", email="viewer@example.com")
+
+    config = await get_eurooffice_config(uuid.uuid4(), user, AsyncMock())
+
+    assert config["documentType"] == expected_doc_type
+    assert config["document"]["fileType"] == ext
 
 
 def _mock_current_version(monkeypatch: pytest.MonkeyPatch, file_name: str) -> None:

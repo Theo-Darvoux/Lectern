@@ -5,7 +5,6 @@ from app.core.common.upload_keys import UPLOAD_CANCEL_PREFIX
 IDEM_KEY_PREFIX = "upload:idem:"
 IDEM_TTL = 25 * 3600  # 25 h -- slightly longer than the 24 h file TTL
 UPLOAD_INTENT_PREFIX = "upload:intent:"
-UPLOAD_INTENT_TTL = 3600  # 1 h to complete a presigned single-part upload
 MULTIPART_INTENT_TTL = 24 * 3600  # resumable, so it matches the tus session lifetime
 UPLOAD_CANCEL_TTL = 24 * 3600
 DIRECT_UPLOAD_CANCEL_TTL = 600

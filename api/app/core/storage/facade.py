@@ -181,22 +181,6 @@ def stream_object(file_key: str) -> AbstractAsyncContextManager[Any]:
     return get_storage().stream_object(file_key)
 
 
-async def generate_presigned_put(
-    file_key: str,
-    content_type: str,
-    ttl: int = 3600,
-    content_length: int | None = None,
-    checksum_sha256: str | None = None,
-) -> str:
-    return await get_storage().generate_presigned_put(
-        file_key,
-        content_type,
-        ttl=ttl,
-        content_length=content_length,
-        checksum_sha256=checksum_sha256,
-    )
-
-
 async def generate_presigned_get(
     file_key: str,
     ttl: int = 900,

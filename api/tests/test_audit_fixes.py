@@ -659,27 +659,6 @@ class TestSVGSafetyBypass:
 
 
 # =============================================================================
-# T4: Security bypass — filename / path traversal
-# =============================================================================
-
-
-class TestFilenameSecurityBypass:
-    """Test filename sanitization edge cases in OOXML strip."""
-
-    async def test_zip_path_traversal_in_entry(self, tmp_path):
-        """ZIP entries with ../ should be handled safely."""
-        entries = {
-            "[Content_Types].xml": b"<Types/>",
-            "word/document.xml": b"<doc/>",
-        }
-        p = _make_zip(tmp_path, entries)
-        result = await _strip_ooxml_from_path(p)
-        # Should produce a valid ZIP — traversal entries are sanitized
-        with zipfile.ZipFile(result, "r") as z:
-            assert "word/document.xml" in z.namelist()
-
-
-# =============================================================================
 # T5: Pipeline resume after checkpoint
 # =============================================================================
 

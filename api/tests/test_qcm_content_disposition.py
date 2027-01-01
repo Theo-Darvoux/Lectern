@@ -72,22 +72,22 @@ def _quoted_filename(value: str) -> str:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "title",
+    ("title", "expected_name"),
     [
-        'evil"title',
-        "evil\\title",
-        "evil\r\ntitle",
-        'evil"\r\nX-Injected: 1',
-        "evil;title",
+        ('evil"title', "eviltitle.xml"),
+        ("evil\\title", "eviltitle.xml"),
+        ("evil\r\ntitle", "eviltitle.xml"),
+        ('evil"\r\nX-Injected: 1', "evilX-Injected-1.xml"),
+        ("evil;title", "eviltitle.xml"),
     ],
 )
-async def test_hostile_ascii_never_reaches_the_header(title: str) -> None:
+async def test_hostile_ascii_never_reaches_the_header(title: str, expected_name: str) -> None:
     """Refutation of response splitting: the slug sanitizer strips these."""
     response = await _export_response(title)
-    value = _header(response)
-    assert "\r" not in value and "\n" not in value
-    filename = _quoted_filename(value)
-    assert '"' not in filename and "\\" not in filename
+
+    assert _header(response) == (
+        f"attachment; filename=\"{expected_name}\"; filename*=UTF-8''{expected_name}"
+    )
 
 
 # ── Defect fixed: non-latin-1 word characters crashed header encoding ──

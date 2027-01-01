@@ -196,46 +196,6 @@ async def test_upload_quota_race_condition(
 
 
 @pytest.mark.asyncio
-async def test_presigned_upload_quota_reservation(
-    client: AsyncClient, db_session: AsyncSession
-) -> None:
-    user = await _create_user(db_session)
-    await db_session.commit()
-
-    import typing
-
-    state: dict[str, typing.Any] = {}
-    fake_redis = LocalFakeRedis(state)
-
-    with (
-        patch("app.services.upload.admission.MAX_PENDING_UPLOADS", 1),
-        patch("app.routers.upload.presigned.reserve_storage_limit", new_callable=AsyncMock),
-    ):
-        from app.core.database.redis import get_redis
-        from app.main import app
-
-        app.dependency_overrides[get_redis] = lambda: fake_redis
-
-        try:
-            resp1 = await client.post(
-                "/api/upload/init",
-                json={"filename": "1.pdf", "size": 1024, "mime_type": "application/pdf"},
-                headers=_auth_headers(user),
-            )
-            assert resp1.status_code == 200
-
-            resp2 = await client.post(
-                "/api/upload/init",
-                json={"filename": "2.pdf", "size": 1024, "mime_type": "application/pdf"},
-                headers=_auth_headers(user),
-            )
-            assert resp2.status_code == 400
-            assert "Too many pending" in resp2.text
-        finally:
-            app.dependency_overrides.pop(get_redis, None)
-
-
-@pytest.mark.asyncio
 async def test_tus_create_quota_reservation(client: AsyncClient, db_session: AsyncSession) -> None:
     user = await _create_user(db_session)
     await db_session.commit()

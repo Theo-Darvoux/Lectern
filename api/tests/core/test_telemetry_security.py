@@ -107,20 +107,30 @@ def test_setup_telemetry_initializes_provider_without_reinstrumenting_app(
     monkeypatch: Any,
 ) -> None:
     monkeypatch.setattr(telemetry.settings, "otel_endpoint", "https://otel.example.test")
+    monkeypatch.setattr(telemetry.settings, "otel_insecure", False)
     monkeypatch.setattr(telemetry, "_tracer", None)
     provider = MagicMock()
+    exporter = MagicMock()
+    processor = MagicMock()
     tracer = MagicMock()
 
     with (
-        patch.object(telemetry, "TracerProvider", return_value=provider),
-        patch.object(telemetry, "OTLPSpanExporter", return_value=MagicMock()),
-        patch.object(telemetry, "BatchSpanProcessor", return_value=MagicMock()),
-        patch.object(telemetry.trace, "set_tracer_provider"),
-        patch.object(telemetry.trace, "get_tracer", return_value=tracer),
+        patch.object(telemetry, "TracerProvider", return_value=provider) as provider_cls,
+        patch.object(telemetry, "OTLPSpanExporter", return_value=exporter) as exporter_cls,
+        patch.object(telemetry, "BatchSpanProcessor", return_value=processor) as processor_cls,
+        patch.object(telemetry.trace, "set_tracer_provider") as set_provider,
+        patch.object(telemetry.trace, "get_tracer", return_value=tracer) as get_tracer,
         patch.object(telemetry.FastAPIInstrumentor, "instrument_app") as instrument,
         patch.object(telemetry.RedisInstrumentor, "instrument") as redis_instrument,
     ):
         telemetry.setup_telemetry()
 
+    provider_cls.assert_called_once()
+    exporter_cls.assert_called_once_with(endpoint="https://otel.example.test", insecure=False)
+    processor_cls.assert_called_once_with(exporter)
+    provider.add_span_processor.assert_called_once_with(processor)
+    set_provider.assert_called_once_with(provider)
+    get_tracer.assert_called_once_with("lectern")
+    assert telemetry._tracer is tracer
     instrument.assert_not_called()
     redis_instrument.assert_called_once_with()

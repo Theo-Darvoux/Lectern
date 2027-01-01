@@ -944,45 +944,18 @@ async def test_search_client_replaced_after_setup_meilisearch():
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.parametrize(
+    ("is_dev", "count", "blocked"),
+    [(False, 120, False), (False, 121, True), (True, 300, False), (True, 301, True)],
+)
 @pytest.mark.asyncio
-async def test_rate_limit_search_authenticated_higher_limit(mock_redis):
-    """Authenticated users have 120/min limit."""
-    from app.config import settings
-    from app.dependencies.rate_limit import rate_limit_search
-
-    if settings.is_dev:
-        pytest.skip("Rate limit disabled in dev")
-
-    user = MagicMock()
-    user.id = uuid.uuid4()
-    user.role = UserRole.STUDENT
-
-    request = MagicMock()
-    request.client.host = "1.2.3.4"
-
-    # 31 requests — OK for authed (limit is 120)
-    pipe = AsyncMock()
-    pipe.__aenter__ = AsyncMock(return_value=pipe)
-    pipe.__aexit__ = AsyncMock(return_value=None)
-    pipe.incr = AsyncMock(return_value=pipe)
-    pipe.expire = AsyncMock(return_value=pipe)
-    pipe.execute = AsyncMock(return_value=[31, True])
-    mock_redis.pipeline = MagicMock(return_value=pipe)
-
-    # Should not raise for count=31 with auth
-    await rate_limit_search(request=request, redis=mock_redis, user=user)
-
-
-@pytest.mark.asyncio
-async def test_rate_limit_search_authenticated_blocked_at_121(mock_redis):
-    """Authenticated users blocked at 121/min."""
-    from app.config import settings
+async def test_rate_limit_search_enforces_environment_boundary(
+    mock_redis, is_dev: bool, count: int, blocked: bool
+):
+    """Search allows the configured limit and blocks the next request."""
     from app.core.common.exceptions import RateLimitError
     from app.dependencies.rate_limit import rate_limit_search
 
-    if settings.is_dev:
-        pytest.skip("Rate limit disabled in dev")
-
     user = MagicMock()
     user.id = uuid.uuid4()
     user.role = UserRole.STUDENT
@@ -995,11 +968,20 @@ async def test_rate_limit_search_authenticated_blocked_at_121(mock_redis):
     pipe.__aexit__ = AsyncMock(return_value=None)
     pipe.incr = AsyncMock(return_value=pipe)
     pipe.expire = AsyncMock(return_value=pipe)
-    pipe.execute = AsyncMock(return_value=[121, True])
+    pipe.execute = AsyncMock(return_value=[count, True])
     mock_redis.pipeline = MagicMock(return_value=pipe)
 
-    with pytest.raises(RateLimitError):
-        await rate_limit_search(request=request, redis=mock_redis, user=user)
+    with patch("app.dependencies.rate_limit.settings") as settings:
+        settings.is_dev = is_dev
+        if blocked:
+            with pytest.raises(RateLimitError, match="Too many search requests"):
+                await rate_limit_search(request=request, redis=mock_redis, user=user)
+        else:
+            await rate_limit_search(request=request, redis=mock_redis, user=user)
+
+    key = f"ratelimit:search:user:{user.id}:min"
+    pipe.incr.assert_awaited_once_with(key)
+    pipe.expire.assert_awaited_once_with(key, 60, nx=True)
 
 
 # ---------------------------------------------------------------------------
@@ -1095,33 +1077,3 @@ async def test_ensure_search_key_creates_key_when_none_exists():
 
     assert result == "brand-new-key"
     mock_admin.create_key.assert_awaited_once()
-
-
-@pytest.mark.asyncio
-async def test_setup_meilisearch_updates_search_client():
-    """setup_meilisearch must replace meili_search_client with a valid-key client."""
-    import app.core.search.meilisearch as ms_module
-    from app.core.search.meilisearch import setup_meilisearch
-
-    mock_admin = AsyncMock()
-    mock_admin.get_indexes = AsyncMock(return_value=[])
-    mock_admin.index = MagicMock(
-        return_value=MagicMock(
-            get_settings=AsyncMock(side_effect=Exception("no settings")),
-            update_settings=AsyncMock(return_value=SimpleNamespace(task_uid=702)),
-            get_pagination=AsyncMock(
-                return_value=MagicMock(max_total_hits=ms_module.SEARCH_MAX_TOTAL_HITS)
-            ),
-            update_pagination=AsyncMock(),
-        )
-    )
-
-    new_client = MagicMock()
-    with (
-        patch.object(ms_module, "meili_admin_client", mock_admin),
-        patch.object(ms_module, "_ensure_search_key", AsyncMock(return_value="auto-key")),
-        patch("app.core.search.meilisearch.AsyncClient", return_value=new_client),
-    ):
-        await setup_meilisearch()
-
-    assert ms_module.meili_search_client is new_client

@@ -1,16 +1,18 @@
 import { describe, expect, it } from "vitest";
 import {
-    DEFAULT_LOCALE,
     isSupportedLocale,
     loadLocaleMessages,
 } from "./locale-messages";
 
 describe("locale message loading", () => {
     it("recognizes only shipped locales", () => {
-        expect(DEFAULT_LOCALE).toBe("fr");
         expect(isSupportedLocale("fr")).toBe(true);
         expect(isSupportedLocale("en")).toBe(true);
         expect(isSupportedLocale("de")).toBe(false);
+    });
+
+    it("rejects loading a locale that is not shipped", async () => {
+        await expect(loadLocaleMessages("de")).rejects.toThrow("Unsupported locale: de");
     });
 
     it("deduplicates lazy catalog loads", async () => {

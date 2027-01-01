@@ -91,7 +91,7 @@ async def test_generate_presigned_get_uses_worker(monkeypatch: pytest.MonkeyPatc
 
 @pytest.mark.asyncio
 async def test_generate_presigned_get_rejects_quarantine() -> None:
-    with pytest.raises(ValueError, match="quarantine"):
+    with pytest.raises(ValueError, match="unscanned quarantine key"):
         await generate_presigned_get("quarantine/u/1/evil.exe")
 
 

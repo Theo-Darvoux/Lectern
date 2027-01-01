@@ -96,6 +96,13 @@ describe("PRLocationBreadcrumb & PRMoveTransition", () => {
     expect(host.textContent).toContain("Mathématiques");
     expect(host.textContent).toContain("New Exam Folder");
     expect(host.textContent).toContain("New");
+
+    // Segments with a slug are real links; the temp folder stays plain text.
+    expect(host.querySelector("a[href='/browse']")?.textContent).toContain("Root");
+    expect(host.querySelector("a[href='/browse/l1']")?.textContent).toContain("Licence 1");
+    expect(host.querySelector("a[href='/browse/l1/maths']")?.textContent).toContain("Mathématiques");
+    expect(host.querySelector("a[title='New Exam Folder']")).toBeNull();
+    expect(host.querySelector("span[title='New Exam Folder']")).not.toBeNull();
   });
 
   it("renders PRMoveTransition with origin and destination", async () => {
@@ -148,23 +155,28 @@ describe("PROperationThumbnail", () => {
       );
     });
 
-    expect(host.querySelector("svg")).not.toBeNull();
+    // The configured directory icon, not just any svg.
+    expect(host.querySelector("svg.lucide-calculator")).not.toBeNull();
+    expect(host.querySelector("svg.lucide-external-link")).toBeNull();
   });
 
-  it("renders link thumbnail for links", async () => {
+  it.each([
+    ["external", "https://example.com", "lucide-external-link"],
+    ["internal", "/browse/l1/maths", "lucide-link-2"],
+  ] as const)("renders the %s link icon for links", async (_kind, targetUrl, iconClass) => {
     await act(async () => {
       root.render(
         withQueryClient(
           <PROperationThumbnail
             materialType="link"
-            targetUrl="https://example.com"
+            targetUrl={targetUrl}
             size="md"
           />,
         ),
       );
     });
 
-    expect(host.querySelector("svg")).not.toBeNull();
+    expect(host.querySelector(`svg.${iconClass}`)).not.toBeNull();
   });
 
   it("renders file styled badge with extension label", async () => {

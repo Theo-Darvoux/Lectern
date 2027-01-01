@@ -135,41 +135,12 @@ async def test_comments_unauthenticated_returns_401(
     assert response.status_code == 401
 
 
-async def test_comments_authenticated_returns_paginated_list(
-    client: AsyncClient, db_session: AsyncSession
-) -> None:
-    user = await _create_test_user(db_session)
-    directory = await _create_test_directory(db_session, user)
-    await db_session.commit()
-
-    response = await client.get(
-        f"/api/comments?targetType=directory&targetId={directory.id}",
-        headers=_auth_headers(user),
-    )
-    assert response.status_code == 200
-    data = response.json()
-    assert "items" in data
-    assert data["total"] == 0
-
-
 # ── /api/browse & /api/directories ───────────────────────────────────────────
 
 
 async def test_browse_root_unauthenticated_returns_401(client: AsyncClient) -> None:
     response = await client.get("/api/browse")
     assert response.status_code == 401
-
-
-async def test_browse_root_authenticated_succeeds(
-    client: AsyncClient, db_session: AsyncSession
-) -> None:
-    user = await _create_test_user(db_session)
-    await db_session.commit()
-
-    response = await client.get("/api/browse", headers=_auth_headers(user))
-    assert response.status_code == 200
-    data = response.json()
-    assert data["type"] == "directory_listing"
 
 
 async def test_browse_path_unauthenticated_returns_401(

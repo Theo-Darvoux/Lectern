@@ -1,6 +1,5 @@
 """Unit tests for core/common submodules and re-export shims."""
 
-from app.core.common.constants import MAGIC_HEADER_SIZE
 from app.core.common.exceptions import (
     AppError,
     BadRequestError,
@@ -11,12 +10,7 @@ from app.core.common.exceptions import (
     ServiceUnavailableError,
     UnauthorizedError,
 )
-from app.core.common.natural_sorting import natural_sort_key
 from app.core.common.upload_errors import UploadErrorCode
-
-
-def test_constants():
-    assert MAGIC_HEADER_SIZE == 2048
 
 
 def test_exceptions_hierarchy():
@@ -41,30 +35,7 @@ def test_exceptions_hierarchy():
     assert ServiceUnavailableError().status_code == 503
 
 
-def test_natural_sorting():
-    # None or empty string
-    assert natural_sort_key(None) == ()
-    assert natural_sort_key("") == ()
-
-    # Pure text vs numbers
-    key_doc1 = natural_sort_key("Document 2")
-    key_doc10 = natural_sort_key("Document 10")
-    assert key_doc1 < key_doc10
-
-    # Sorting list of strings
-    files = ["file10.txt", "file2.txt", "file1.txt"]
-    files_sorted = sorted(files, key=natural_sort_key)
-    assert files_sorted == ["file1.txt", "file2.txt", "file10.txt"]
-
-    # Accents handling
-    assert natural_sort_key("Éléphant 1") == natural_sort_key("elephant 1")
-
-    # Non-Latin characters preservation
-    key_cyrillic = natural_sort_key("Документ 1")
-    assert len(key_cyrillic) > 0
-
-
-def test_upload_error_codes():
+def test_upload_error_codes_are_stable_api_constants():
     assert UploadErrorCode.FILE_TOO_LARGE == "ERR_FILE_TOO_LARGE"
     assert UploadErrorCode.TUS_CONCURRENCY_LIMIT == "ERR_TUS_CONCURRENCY_LIMIT"
     assert str(UploadErrorCode.MIME_MISMATCH) == "ERR_MIME_MISMATCH"

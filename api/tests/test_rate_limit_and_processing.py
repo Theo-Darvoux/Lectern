@@ -161,7 +161,7 @@ class TestRateLimitUploads:
         redis.register_script = MagicMock(return_value=AsyncMock(return_value=2))
         request = MagicMock(spec=Request)
         request.method = "POST"
-        request.url.path = "/api/upload/init"
+        request.url.path = "/api/upload/presigned-multipart/init"
         request.headers = {
             "X-Upload-Group-ID": str(uuid.uuid4()),
             "X-Upload-ID": str(uuid.uuid4()),

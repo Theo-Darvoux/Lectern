@@ -152,13 +152,13 @@ describe("HeroBar", () => {
     expect(handleFeaturedSuccess).toHaveBeenCalledTimes(1);
   });
 
-  it("renders featured button for bureau and vieux roles as well", async () => {
+  it.each(["bureau", "vieux"] as const)("renders featured button for the %s role", async (role) => {
     mockUser = {
-      id: "user-bureau",
-      email: "bureau@example.com",
-      display_name: "Bureau User",
+      id: `user-${role}`,
+      email: `${role}@example.com`,
+      display_name: "Staff User",
       avatar_url: null,
-      role: "bureau",
+      role,
       onboarded: true,
       auto_approve: false,
     };
@@ -167,7 +167,7 @@ describe("HeroBar", () => {
       root.render(
         <HeroBar
           greeting="Bonjour"
-          displayName="Bureau User"
+          displayName="Staff User"
           subtitle="Voici ce qui se passe sur Intellect"
         />,
       );

@@ -156,7 +156,7 @@ describe("self-hosted handler — /file", () => {
     expect(res.status).toBe(404);
   });
 
-  it("serves with 1-month cache and inline disposition", async () => {
+  it("serves with private, no-store Cache-Control and inline disposition", async () => {
     const token = signToken({ r2_key: "files/a.txt" });
     const res = await handleRequest(req(`/file/files/a.txt?token=${token}`), {
       source: source({ "files/a.txt": { bytes: utf8("hello"), contentType: "text/plain" } }),

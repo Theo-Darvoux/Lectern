@@ -1,4 +1,4 @@
-"""Presigned upload endpoints: single-part and multipart."""
+"""Presigned multipart upload endpoints."""
 
 import contextlib
 import json
@@ -7,7 +7,7 @@ import time
 from typing import Annotated, Any
 from uuid import uuid4
 
-from fastapi import APIRouter, Depends, HTTPException, Response
+from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy import select
 from sqlalchemy import update as sql_update
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -31,7 +31,6 @@ from app.core.storage.facade import (
     abort_multipart_upload,
     create_multipart_upload,
     delete_object,
-    generate_presigned_put,
     generate_presigned_upload_part,
     get_object_info,
     list_uploaded_parts,
@@ -54,8 +53,6 @@ from app.schemas.material import (
     PresignedMultipartCompleteRequest,
     PresignedMultipartInitOut,
     PresignedMultipartPart,
-    PresignedUploadOut,
-    UploadCompleteRequest,
     UploadInitRequest,
     UploadPendingOut,
     UploadStatus,
@@ -63,7 +60,6 @@ from app.schemas.material import (
 from app.services.upload import (
     MULTIPART_INTENT_TTL,
     UPLOAD_INTENT_PREFIX,
-    UPLOAD_INTENT_TTL,
     cancel_upload_lifecycle,
     check_pending_cap,
     create_upload_row,
@@ -77,14 +73,6 @@ logger = logging.getLogger(__name__)
 router = APIRouter()
 
 
-# ── POST /api/upload/init ────────────────────────────────────────────────────
-
-
-_PRESIGNED_DEPRECATION_HEADERS = {
-    "Deprecation": "true",
-    "Sunset": "Sat, 01 Jan 2027 00:00:00 GMT",
-    "Link": '</api/upload>; rel="successor-version"',
-}
 _PRESIGNED_MULTIPART_PART_SIZE = 8 * 1024 * 1024
 
 
@@ -203,167 +191,6 @@ async def _discard_multipart_intent(
         .values(status="failed", error_detail=reason)
     )
     await db.commit()
-
-
-@router.post("/init", response_model=PresignedUploadOut)
-async def init_upload(
-    data: UploadInitRequest,
-    user: CurrentUser,
-    redis: Annotated[RedisClient, Depends(get_redis)],
-    db: CommittedDb,
-    _: Annotated[None, Depends(rate_limit_uploads)],
-    response: Response,
-) -> PresignedUploadOut:
-    """Request a presigned PUT URL for direct-to-S3 upload."""
-    for k, v in _PRESIGNED_DEPRECATION_HEADERS.items():
-        response.headers[k] = v
-    user_id = str(user.id)
-
-    safe_name, _ext = _validate_filename(
-        data.filename, allowed_extensions=configured_allowed_extensions()
-    )
-    resolved_mime = MimeRegistry.resolve_upload_mime(safe_name, data.mime_type)
-
-    if not MimeRegistry.is_allowed_mime(resolved_mime, allowed=configured_allowed_mimes()):
-        raise BadRequestError(
-            f"MIME type '{data.mime_type}' is not allowed for upload.",
-            code=UploadErrorCode.TYPE_NOT_ALLOWED,
-        )
-
-    if data.size <= 0:
-        raise BadRequestError(
-            "File size must be greater than 0", code=UploadErrorCode.FILE_TOO_LARGE
-        )
-    _check_per_type_size(resolved_mime, data.size)
-
-    upload_id = str(uuid4())
-    quarantine_key = f"quarantine/{user_id}/{upload_id}/{safe_name}"
-
-    await check_pending_cap(
-        user_id,
-        redis,
-        db,
-        privileged=user.role in MODERATOR_ROLES,
-        reserve_key=quarantine_key,
-    )
-    await _reserve_or_release_quota(
-        data.size, upload_id, user_id, quarantine_key, redis, db, ttl_seconds=UPLOAD_INTENT_TTL
-    )
-    try:
-        presigned_url = await generate_presigned_put(
-            quarantine_key,
-            content_type=resolved_mime,
-            ttl=UPLOAD_INTENT_TTL,
-            content_length=data.size,
-        )
-
-        intent = json.dumps(
-            {
-                "user_id": user_id,
-                "upload_id": upload_id,
-                "quarantine_key": quarantine_key,
-                "filename": safe_name,
-                "mime_type": resolved_mime,
-                "sha256": getattr(data, "sha256", None),
-            }
-        )
-        await redis.set(f"{UPLOAD_INTENT_PREFIX}{upload_id}", intent, ex=UPLOAD_INTENT_TTL)
-
-        await create_upload_row(
-            upload_id=upload_id,
-            user_id=user_id,
-            quarantine_key=quarantine_key,
-            filename=safe_name,
-            mime_type=resolved_mime,
-            size_bytes=data.size,
-            db=db,
-        )
-    except Exception:
-        await release_storage_reservation(upload_id, redis)
-        await redis.zrem(f"{UPLOAD_QUOTA_PREFIX}{user_id}", quarantine_key)
-        raise
-
-    return PresignedUploadOut(
-        quarantine_key=quarantine_key,
-        upload_id=upload_id,
-        presigned_url=presigned_url,
-        expires_in=UPLOAD_INTENT_TTL,
-    )
-
-
-# ── POST /api/upload/complete ────────────────────────────────────────────────
-
-
-@router.post("/complete", response_model=UploadPendingOut, status_code=202)
-async def complete_upload(
-    data: UploadCompleteRequest,
-    user: CurrentUser,
-    redis: Annotated[RedisClient, Depends(get_redis)],
-    db: Annotated[AsyncSession, Depends(get_db)],
-) -> UploadPendingOut:
-    """Confirm a presigned upload and enqueue background processing."""
-    user_id = str(user.id)
-
-    intent_key = f"{UPLOAD_INTENT_PREFIX}{data.upload_id}"
-    async with redis_lock(redis, upload_lifecycle_lock_name(data.upload_id), timeout=5, expire=120):
-        intent_raw = await redis.get(intent_key)
-        if not intent_raw:
-            raise BadRequestError(
-                "Upload intent not found, expired, or already completed. Please restart the upload.",
-                code=UploadErrorCode.INTENT_EXPIRED,
-            )
-
-        intent = json.loads(intent_raw)
-        if intent["user_id"] != user_id:
-            raise ForbiddenError("Upload does not belong to you")
-        if intent["quarantine_key"] != data.quarantine_key:
-            raise BadRequestError(
-                "quarantine_key does not match the initiated upload.",
-                code=UploadErrorCode.INTENT_MISMATCH,
-            )
-        await _ensure_presigned_upload_active(intent, redis, db)
-
-        try:
-            info = await get_object_info(data.quarantine_key)
-        except Exception as exc:
-            raise BadRequestError(
-                "File not found in storage. Ensure the PUT to the presigned URL succeeded."
-            ) from exc
-
-        from app.core.storage.facade import read_object_bytes
-
-        head = await read_object_bytes(data.quarantine_key, byte_count=2048)
-        real_mime = detect_upload_mime(intent["filename"], head)
-        ext = MimeRegistry.get_extension(intent["filename"])
-        if real_mime != "application/octet-stream":
-            safe_name, ext = _apply_mime_correction(
-                intent["filename"], real_mime, ext, allowed_mimes=configured_allowed_mimes()
-            )
-            intent["filename"] = safe_name
-            intent["mime_type"] = real_mime
-
-        _check_per_type_size(intent["mime_type"], info["size"])
-        await reserve_storage_limit(info["size"], data.upload_id, redis, db)
-        await redis.zadd(f"{UPLOAD_QUOTA_PREFIX}{user_id}", {data.quarantine_key: time.time()})
-        await enqueue_processing(
-            user_id,
-            intent["upload_id"],
-            data.quarantine_key,
-            intent["filename"],
-            intent["mime_type"],
-            file_size=info["size"],
-            expected_sha256=intent.get("sha256"),
-            job_id=f"presigned-process:{intent['upload_id']}",
-        )
-        await redis.delete(intent_key)
-
-    return UploadPendingOut(
-        upload_id=data.upload_id,
-        file_key=data.quarantine_key,
-        status=UploadStatus.PENDING,
-        size=info["size"],
-        mime_type=intent["mime_type"],
-    )
 
 
 # ── Presigned Multipart ──────────────────────────────────────────────────────

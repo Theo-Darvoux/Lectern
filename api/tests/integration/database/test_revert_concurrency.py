@@ -18,6 +18,7 @@ from app.models.directory import Directory, DirectoryType
 from app.models.material import Material
 from app.models.outbox import OutboxJob
 from app.models.pull_request import PRStatus, PullRequest
+from app.models.scheduled_job_run import ScheduledJobRun
 from app.models.user import User, UserRole
 from app.routers.admin import retry_dead_letter_job
 from app.schemas.pull_request import PullRequestCreate
@@ -151,6 +152,17 @@ async def test_concurrent_year_rollover_has_one_durable_winner() -> None:
         updated = await check.get(User, user_id)
         assert updated is not None
         assert updated.academic_year == "2A"
+        runs = list(
+            (
+                await check.scalars(
+                    select(ScheduledJobRun).where(
+                        ScheduledJobRun.job_name == "year_rollover",
+                        ScheduledJobRun.run_key == str(run_year),
+                    )
+                )
+            ).all()
+        )
+        assert len(runs) == 1
 
     await engine.dispose()
 

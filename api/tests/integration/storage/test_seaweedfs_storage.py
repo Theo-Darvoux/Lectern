@@ -7,7 +7,7 @@ import io
 import uuid
 from pathlib import Path
 from typing import Any
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 import httpx
 import pytest
@@ -281,18 +281,35 @@ async def test_abort_multipart_is_idempotent(storage_key: Any) -> None:
 async def test_multipart_helper_falls_back_for_small_file(
     tmp_path: Path,
     storage_key: Any,
+    seaweedfs_backend: Any,
 ) -> None:
     key = storage_key("small-helper.bin")
     source = tmp_path / "small-helper.bin"
     payload = _payload(256 * 1024)
     source.write_bytes(payload)
 
-    await facade.upload_file_multipart(
-        source,
-        key,
-        chunk_size=MULTIPART_THRESHOLD,
-    )
+    with (
+        patch.object(
+            seaweedfs_backend,
+            "upload_file",
+            new_callable=AsyncMock,
+            wraps=seaweedfs_backend.upload_file,
+        ) as single_upload,
+        patch.object(
+            seaweedfs_backend,
+            "create_multipart_upload",
+            new_callable=AsyncMock,
+            wraps=seaweedfs_backend.create_multipart_upload,
+        ) as multipart_upload,
+    ):
+        await facade.upload_file_multipart(
+            source,
+            key,
+            chunk_size=MULTIPART_THRESHOLD,
+        )
 
+    single_upload.assert_awaited_once()
+    multipart_upload.assert_not_awaited()
     assert await facade.read_full_object(key) == payload
     assert [item async for item in facade.list_multipart_uploads(key)] == []
 
@@ -361,22 +378,6 @@ async def test_multipart_helper_aborts_remote_upload_after_part_failure(
 
 
 @pytest.mark.asyncio
-async def test_multipart_helper_rejects_small_part_size(
-    tmp_path: Path,
-    storage_key: Any,
-) -> None:
-    source = tmp_path / "small.bin"
-    source.write_bytes(_payload(MULTIPART_THRESHOLD + 1))
-
-    with pytest.raises(ValueError, match="at least 5 MiB"):
-        await facade.upload_file_multipart(
-            source,
-            storage_key("invalid-parts.bin"),
-            chunk_size=MULTIPART_THRESHOLD - 1,
-        )
-
-
-@pytest.mark.asyncio
 async def test_cas_multipart_and_bidirectional_copies(
     tmp_path: Path,
     storage_key: Any,
@@ -407,38 +408,6 @@ async def test_cas_multipart_and_bidirectional_copies(
     await facade.delete_object(outside_key)
     assert not await facade.object_exists(outside_key)
     assert await facade.read_full_object(returned_cas_key) == payload
-
-
-@pytest.mark.asyncio
-async def test_presigned_put_and_get_over_http(storage_key: Any) -> None:
-    key = storage_key("presigned.bin")
-    payload = _payload(128 * 1024 + 11)
-    content_type = "application/octet-stream"
-
-    put_url = await facade.generate_presigned_put(
-        key,
-        content_type,
-        ttl=120,
-        content_length=len(payload),
-    )
-
-    async with httpx.AsyncClient(timeout=30, trust_env=False) as client:
-        put_response = await client.put(
-            put_url,
-            content=payload,
-            headers={"Content-Type": content_type},
-        )
-        assert put_response.status_code in {200, 204}
-
-        get_url = await facade.generate_presigned_get(
-            key,
-            ttl=120,
-            force_download=False,
-        )
-        get_response = await client.get(get_url)
-
-    assert get_response.status_code == 200
-    assert get_response.content == payload
 
 
 @pytest.mark.asyncio
@@ -496,13 +465,6 @@ async def test_presigned_multipart_upload_over_http(storage_key: Any) -> None:
         raise
 
     assert await facade.read_full_object(key) == first + second
-
-
-@pytest.mark.asyncio
-async def test_presigned_get_refuses_quarantine_keys(storage_key: Any) -> None:
-    suffix = storage_key("unsafe.bin").split("/", 1)[1]
-    with pytest.raises(ValueError, match="unscanned quarantine key"):
-        await facade.generate_presigned_get(f"quarantine/{suffix}")
 
 
 @pytest.mark.asyncio

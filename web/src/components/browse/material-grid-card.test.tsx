@@ -83,48 +83,6 @@ describe("MaterialGridCard", () => {
     expect(container.textContent).toContain("Doc 1");
   });
 
-  it("calls onNavigate when clicked if provided", async () => {
-    const onNavigateMock = vi.fn();
-    await render(
-      <MaterialGridCard
-        material={material}
-        pathBase="/browse/math"
-        navIndex={0}
-        onNavigate={onNavigateMock}
-      />,
-    );
-
-    const linkElement = container.querySelector("a") as HTMLAnchorElement;
-    expect(linkElement).not.toBeNull();
-
-    const clickEvent = new MouseEvent("click", { bubbles: true, cancelable: true });
-    await act(async () => {
-      linkElement.dispatchEvent(clickEvent);
-    });
-
-    expect(clickEvent.defaultPrevented).toBe(true);
-    expect(onNavigateMock).toHaveBeenCalledTimes(1);
-  });
-
-  it("triggers onToggleSelect in selectMode", async () => {
-    const onToggleSelectMock = vi.fn();
-    await render(
-      <MaterialGridCard
-        material={material}
-        pathBase="/browse/math"
-        navIndex={0}
-        selectMode={true}
-        onToggleSelect={onToggleSelectMock}
-      />,
-    );
-
-    const linkElement = container.querySelector("a") as HTMLAnchorElement;
-    const clickEvent = new MouseEvent("click", { bubbles: true, cancelable: true });
-    await act(async () => {
-      linkElement.dispatchEvent(clickEvent);
-    });
-
-    expect(clickEvent.defaultPrevented).toBe(true);
-    expect(onToggleSelectMock).toHaveBeenCalledTimes(1);
-  });
+  // Click interactions (onNavigate, onToggleSelect) are covered for both card
+  // variants in material-card-interactions.test.tsx.
 });

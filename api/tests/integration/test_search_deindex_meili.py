@@ -38,11 +38,14 @@ async def test_real_meili_delete_waits_until_document_is_absent() -> None:
             raise_for_status=True,
         )
 
+        before = await index.search(marker)
+        assert any(str(hit.get("id")) == document_id for hit in before.hits)
+
         with patch("app.core.search.meilisearch.meili_admin_client", client):
             await delete_indexed_item({}, "materials", document_id)
 
         result = await index.search(marker)
-        assert all(str(hit.get("id")) != document_id for hit in result.hits)
+        assert result.hits == []
     finally:
         # Idempotent cleanup for a failed assertion/setup path.
         with contextlib.suppress(Exception):

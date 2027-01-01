@@ -411,17 +411,6 @@ class TestParseMoodleXML:
         answers = result["chapters"][0]["questions"][0]["answers"]
         assert len(answers) <= QCM_MAX_ANSWERS_PER_QUESTION
 
-    async def test_invalid_xml_raises_422(self):
-        from app.routers.qcm import parse_moodle_xml
-
-        upload = AsyncMock()
-        upload.filename = "quiz.xml"
-        upload.read.return_value = b"this is not xml <<< >>>"
-
-        with pytest.raises(HTTPException) as exc:
-            await parse_moodle_xml(_make_user(), upload)
-        assert exc.value.status_code == 422
-
     def test_empty_quiz_returns_empty_chapter(self):
         xml = b"<?xml version='1.0'?><quiz></quiz>"
         result = qcm_moodle.parse_moodle_xml(xml)

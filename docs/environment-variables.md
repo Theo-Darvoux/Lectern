@@ -95,7 +95,7 @@ Keep them consistent.
 ## Object storage (S3-compatible)
 
 The platform is storage-backend-agnostic: every backend speaks S3, and per-backend
-quirks (checksum mode, presigned-PUT host rewriting) are handled automatically
+quirks (checksum mode, signed-URL host rewriting) are handled automatically
 in `api/app/core/storage/backends/vendors.py`. Switching backends is env-only.
 
 | Variable | Default | Description |

@@ -31,19 +31,21 @@ def _auth_headers(user: User) -> dict[str, str]:
 
 
 @pytest.mark.asyncio
-async def test_upload_hardening_features(
+async def test_upload_id_reuses_idempotency_key_and_accepts_async(
     client: AsyncClient, db_session: AsyncSession, mock_redis: AsyncMock
 ):
-    """Test new hardening features: content-aware idempotency, fail-soft bazaar, and OOXML stripping."""
+    """X-Upload-ID scopes idempotency by user and acceptance remains asynchronous."""
+    from app.services.upload.keys import IDEM_KEY_PREFIX
+
     user = await _create_user(db_session)
     headers = _auth_headers(user)
     headers["X-Upload-ID"] = str(uuid.uuid4())
 
-    # 1. Test Content-Aware Idempotency (X-Upload-ID path uses just the header UUID)
     file1 = b"%PDF-1.4\ncontent 1"
     file2 = b"%PDF-1.4\ncontent 2"
 
     upload_id = headers["X-Upload-ID"]
+    idem_key = f"{IDEM_KEY_PREFIX}{user.id}:{upload_id}"
 
     with patch("app.routers.upload.direct.get_s3_client") as mock_s3_cm:
         mock_s3 = AsyncMock()
@@ -69,11 +71,14 @@ async def test_upload_hardening_features(
         )
         assert resp.status_code == 202
 
-        # Redis idem key must contain the X-Upload-ID
-        found_key1 = any(upload_id in str(call[0][0]) for call in mock_redis.get.call_args_list)
-        assert found_key1, "Redis idem key should contain the X-Upload-ID"
+        first_keys = [
+            str(call[0][0])
+            for call in mock_redis.get.call_args_list
+            if str(call[0][0]).startswith(IDEM_KEY_PREFIX)
+        ]
+        assert first_keys == [idem_key]
 
-        # Upload file 2 with the SAME X-Upload-ID but different content — same key
+        # The same X-Upload-ID must reuse the same key even when content changes.
         mock_redis.reset_mock()
         resp = await client.post(
             "/api/upload",
@@ -82,21 +87,20 @@ async def test_upload_hardening_features(
         )
         assert resp.status_code == 202
 
-        found_key2 = any(upload_id in str(call[0][0]) for call in mock_redis.get.call_args_list)
-        assert found_key2, "Redis idem key should contain the X-Upload-ID for file 2"
+        second_keys = [
+            str(call[0][0])
+            for call in mock_redis.get.call_args_list
+            if str(call[0][0]).startswith(IDEM_KEY_PREFIX)
+        ]
+        assert second_keys == [idem_key]
 
-        # 2. Scanning happens in the worker — router always returns 202 regardless
+        # Scanning and stripping happen in the worker, not during router acceptance.
         resp = await client.post(
             "/api/upload",
             files={"file": ("test.pdf", io.BytesIO(b"%PDF-1.4\nclean"), "application/pdf")},
             headers=_auth_headers(user),
         )
         assert resp.status_code == 202, "Upload should be accepted for async processing"
-
-    # 3. Test Fail-Closed Metadata Stripping (corrupted PDF = rejected)
-    # This now happens in the worker, so we test the worker status update.
-    # But for the router test, we can just check if it accepts the file for processing.
-    # The actual rejection logic is in the worker, which we test in test_async_upload.py.
 
 
 @pytest.mark.asyncio

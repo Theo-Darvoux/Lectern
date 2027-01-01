@@ -1,7 +1,10 @@
 from typing import Any
+from unittest.mock import patch
 
 import pytest
 from uvicorn.middleware.proxy_headers import ProxyHeadersMiddleware
+
+from app.config import settings
 
 TRUSTED_NGINX = ["127.0.0.1", "::1", "10.233.254.10", "10.233.255.10"]
 
@@ -18,7 +21,9 @@ async def _resolved_client(peer: str, forwarded_for: str) -> str:
     async def send(_message: dict[str, Any]) -> None:
         return None
 
-    middleware = ProxyHeadersMiddleware(app, trusted_hosts=TRUSTED_NGINX)
+    with patch.object(settings, "trusted_proxy_hosts", ",".join(TRUSTED_NGINX)):
+        trusted_hosts = settings.trusted_proxy_hosts_list
+    middleware = ProxyHeadersMiddleware(app, trusted_hosts=trusted_hosts)
     scope = {
         "type": "http",
         "asgi": {"version": "3.0"},
@@ -34,6 +39,15 @@ async def _resolved_client(peer: str, forwarded_for: str) -> str:
     }
     await middleware(scope, receive, send)  # type: ignore[arg-type]
     return captured["client"][0]
+
+
+def test_app_registers_configured_proxy_trust_boundaries() -> None:
+    from app.main import app
+
+    registered = next(
+        middleware for middleware in app.user_middleware if middleware.cls is ProxyHeadersMiddleware
+    )
+    assert registered.kwargs["trusted_hosts"] == settings.trusted_proxy_hosts_list
 
 
 @pytest.mark.asyncio

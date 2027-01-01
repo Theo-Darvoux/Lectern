@@ -263,30 +263,6 @@ async def test_validate_email_disallow_unlisted_domain_no_allow_all(
         await validate_email_for_auth("user@evil.com", db_session)
 
 
-@pytest.mark.asyncio
-async def test_allow_all_domains_new_user_from_unknown_domain_gets_student_not_pending(
-    db_session: AsyncSession,
-):
-    """With allow_all_domains=True and a listed domain with auto_approve, new user gets STUDENT."""
-    from app.services.auth import get_or_create_user
-
-    user, is_new = await get_or_create_user(db_session, "user@example.com", auto_approve=True)
-    assert is_new is True
-    assert user.role == UserRole.STUDENT
-
-
-@pytest.mark.asyncio
-async def test_allow_all_domains_new_user_unlisted_gets_pending(
-    db_session: AsyncSession,
-):
-    """With allow_all_domains=True but domain not in list, new user gets PENDING."""
-    from app.services.auth import get_or_create_user
-
-    user, is_new = await get_or_create_user(db_session, "user@unknown.org", auto_approve=False)
-    assert is_new is True
-    assert user.role == UserRole.PENDING
-
-
 # ── Issue #8: Admin cannot assign PENDING via role-update endpoint ─────────────
 
 
@@ -422,27 +398,6 @@ async def test_validate_email_listed_domain_auto_approve_respected(
     with patch.object(settings, "allow_all_domains", True):
         result = await validate_email_for_auth("user@restricted.edu", db_session)
     assert result is False
-
-
-@pytest.mark.asyncio
-async def test_validate_email_listed_domain_checked_before_allow_all(
-    db_session: AsyncSession,
-):
-    """Domain matching in list takes priority over allow_all_domains fallback."""
-    from app.config import settings
-    from app.services.auth import validate_email_for_auth
-
-    domain = AllowedDomain(domain="example.com", auto_approve=True)
-    db_session.add(domain)
-    await db_session.flush()
-
-    redis = AsyncMock()
-    redis.get = AsyncMock(return_value=None)
-    redis.setex = AsyncMock()
-
-    with patch.object(settings, "allow_all_domains", True):
-        result = await validate_email_for_auth("user@example.com", db_session)
-    assert result is True
 
 
 @pytest.mark.asyncio

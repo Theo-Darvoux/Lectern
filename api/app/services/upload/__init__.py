@@ -1,7 +1,7 @@
 """Upload lifecycle shared by the upload routes and workers.
 
-The transports (direct, presigned, tus, batch zip) stay in the routers: their state
-and the order in which they reserve capacity differ.
+The transports (direct, presigned multipart, tus, batch zip) stay in the routers:
+their state and the order in which they reserve capacity differ.
 """
 
 from app.services.upload.admission import (
@@ -16,7 +16,6 @@ from app.services.upload.keys import (
     IDEM_TTL,
     MULTIPART_INTENT_TTL,
     UPLOAD_INTENT_PREFIX,
-    UPLOAD_INTENT_TTL,
     direct_upload_cancel_key,
     upload_cancel_key,
     upload_lifecycle_lock_name,
@@ -44,7 +43,6 @@ __all__ = [
     "TUS_STATE_PREFIX",
     "TUS_STATE_TTL",
     "UPLOAD_INTENT_PREFIX",
-    "UPLOAD_INTENT_TTL",
     "UploadCancellationResult",
     "cancel_upload_lifecycle",
     "check_pending_cap",

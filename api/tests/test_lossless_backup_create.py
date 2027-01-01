@@ -196,8 +196,8 @@ def test_backup_prefixes_excludes_quarantine() -> None:
 
 
 @pytest.mark.asyncio
-async def test_all_four_prefixes_are_listed(db_session: AsyncSession, tmp_path: Path) -> None:
-    """list_objects must be called for each of the four backup prefixes."""
+async def test_all_backup_prefixes_are_listed(db_session: AsyncSession, tmp_path: Path) -> None:
+    """list_objects must be called once for each of the six backup prefixes."""
     dest = tmp_path / "b.zip"
     listed: list[str] = []
 
@@ -215,30 +215,10 @@ async def test_all_four_prefixes_are_listed(db_session: AsyncSession, tmp_path: 
     ):
         await create_backup_zip(db_session, dest)
 
-    assert set(listed) == set(BACKUP_PREFIXES)
+    assert listed == ["cas/", "materials/", "uploads/", "thumbnails/", "avatars/", "branding/"]
 
 
 # ── Table coverage ────────────────────────────────────────────────────────────
-
-
-@pytest.mark.asyncio
-async def test_all_application_tables_in_zip(db_session: AsyncSession, tmp_path: Path) -> None:
-    """ZIP must contain a db/{table}.json entry for every table in TABLE_INSERT_ORDER."""
-    dest = tmp_path / "b.zip"
-    with (
-        patch("app.services.backup.create.list_objects", side_effect=lambda p: _empty_gen()),
-        patch("app.services.backup.create.download_file_raw", new_callable=AsyncMock),
-        patch(
-            "app.services.backup.create.get_object_headers", new_callable=AsyncMock, return_value={}
-        ),
-    ):
-        await create_backup_zip(db_session, dest)
-
-    with zipfile.ZipFile(dest) as zf:
-        names = zf.namelist()
-
-    for tbl in TABLE_INSERT_ORDER:
-        assert f"db/{tbl}.json" in names, f"Missing table dump: {tbl}"
 
 
 def test_table_order_covers_every_application_table() -> None:

@@ -171,12 +171,15 @@ describe("PRList", () => {
     expect(window.location.search).toBe("?status=rejected&type=move_item");
   });
 
-  it("follows a link to the plain list", async () => {
+  it("resets filters and refetches when the URL returns to the plain list", async () => {
     vi.mocked(apiFetchWithResponse).mockResolvedValue(result([pr("Some contribution")]) as never);
     window.history.replaceState(null, "", "/pull-requests?status=approved&search=maths");
     await act(async () => root.render(withQueryClient(<PRList />)));
     await settleQueries();
 
+    // No link inside PRList targets the plain list: this mimics an external
+    // link (e.g. the navigation bar's) to /pull-requests, which changes the URL
+    // under the mounted component (see usePRListFilters) rather than a click.
     await act(async () => window.history.replaceState(null, "", "/pull-requests"));
     await act(async () => new Promise((resolve) => setTimeout(resolve, 350)));
     await settleQueries();

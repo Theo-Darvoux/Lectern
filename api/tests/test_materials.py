@@ -262,7 +262,9 @@ async def test_view_material(client: AsyncClient, db_session: AsyncSession) -> N
     assert response.json() == {"status": "ok"}
 
 
-async def test_view_material_twice_updates(client: AsyncClient, db_session: AsyncSession) -> None:
+async def test_view_material_twice_respects_cooldown(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
     user = await _create_user(db_session)
     directory = await _create_directory(db_session, user)
     material = await _create_material(db_session, directory, user)
@@ -279,6 +281,10 @@ async def test_view_material_twice_updates(client: AsyncClient, db_session: Asyn
         headers=_auth_headers(user),
     )
     assert response2.status_code == 200
+
+    await db_session.refresh(material)
+    assert material.total_views == 1
+    assert material.views_today == 1
 
 
 async def test_view_material_not_found(client: AsyncClient, db_session: AsyncSession) -> None:

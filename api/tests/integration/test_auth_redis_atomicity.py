@@ -133,6 +133,20 @@ async def test_magic_link_has_exactly_one_concurrent_redeemer(
     assert await redis.get(f"auth:challenge_gen:{email}") is None
 
 
+async def test_magic_link_expires_with_redis_ttl(redis: Redis) -> None:  # type: ignore[type-arg]
+    email = "expiring-magic@example.com"
+    token = "expiring-magic-token"
+    key = f"auth:magic:{token}"
+    with patch("app.services.auth.challenges.CODE_TTL_SECONDS", 1):
+        await auth_service.store_login_challenge(redis, email, "H2J3K4M5", token, auth_generation=0)
+
+    assert 0 < await redis.pttl(key) <= 1000
+    await asyncio.sleep(1.2)
+
+    assert await redis.get(key) is None
+    assert await _magic_email(redis, token) is None
+
+
 async def test_login_challenge_consumers_return_the_issuance_generation(
     redis: Redis,  # type: ignore[type-arg]
 ) -> None:

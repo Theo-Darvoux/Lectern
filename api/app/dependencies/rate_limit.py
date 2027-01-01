@@ -150,7 +150,6 @@ _UPLOAD_GROUP_SESSIONS_PER_FILE = 5
 _UPLOAD_GROUP_ELIGIBLE_PATHS = frozenset(
     {
         "/api/upload",
-        "/api/upload/init",
         "/api/upload/presigned-multipart/init",
         "/api/upload/tus",
         "/api/upload/tus/",

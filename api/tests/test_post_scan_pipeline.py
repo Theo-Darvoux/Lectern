@@ -251,8 +251,8 @@ def test_pull_request_model_has_auto_merge_pending_field() -> None:
 
 
 @pytest.mark.asyncio
-async def test_pipeline_enqueues_post_scan_job_after_scan() -> None:
-    """After scan+strip, the pipeline must enqueue process_upload_post_scan."""
+async def test_pipeline_delegates_post_scan_dispatch_after_scan() -> None:
+    """After scan+strip, the pipeline asks the repository to dispatch post-scan work."""
     from app.workers.upload.context import WorkerContext
     from app.workers.upload.pipeline import UploadPipeline
 
@@ -453,8 +453,8 @@ async def test_pipeline_does_not_thumbnail_in_job1() -> None:
 
 
 @pytest.mark.asyncio
-async def test_pipeline_sets_processing_status_pending_in_db() -> None:
-    """After fast finalize, processing_status must be set to 'pending' in the DB."""
+async def test_pipeline_publishes_clean_upload() -> None:
+    """After fast finalize, the clean publication is delegated to the repository."""
     from app.workers.upload.context import WorkerContext
     from app.workers.upload.pipeline import UploadPipeline
 
@@ -504,8 +504,11 @@ async def test_pipeline_sets_processing_status_pending_in_db() -> None:
 
         await pipeline._run_stages()
 
-    # Verify that publish_clean_upload was called
     repo_instance.publish_clean_upload.assert_awaited_once()
+    call = repo_instance.publish_clean_upload.await_args
+    assert call.args[1] == "uid-1"
+    assert call.kwargs["final_key"] == finalize_result.final_key
+    assert call.kwargs["content_sha256"] == finalize_result.content_sha256
 
 
 # ── Phase 2: process_upload_post_scan ────────────────────────────────────────
@@ -1159,7 +1162,7 @@ async def test_trigger_auto_merge_when_all_files_settled() -> None:
     mock_apply.assert_awaited_once()
     mock_cleanup.assert_awaited_once()
     mock_session.commit.assert_awaited()
-    assert True  # set via mock
+    assert mock_pr.auto_merge_pending is False
 
 
 @pytest.mark.asyncio
@@ -1303,52 +1306,49 @@ async def test_trigger_skips_when_no_pending_pr_found() -> None:
 
 
 @pytest.mark.asyncio
-async def test_update_processing_status_writes_to_db() -> None:
-    """update_processing_status must issue an UPDATE with the correct value."""
-    from app.workers.upload.context import WorkerContext
+async def test_update_processing_status_writes_to_db(db_session: AsyncSession) -> None:
+    """update_processing_status persists the new value only on the target row."""
     from app.workers.upload.repository import UploadWorkerRepository
 
-    mock_session = AsyncMock()
-    mock_session.__aenter__ = AsyncMock(return_value=mock_session)
-    mock_session.__aexit__ = AsyncMock(return_value=False)
-    mock_session.execute = AsyncMock()
-    mock_session.commit = AsyncMock()
-
-    ctx = WorkerContext(
-        redis=AsyncMock(),
-        db_sessionmaker=MagicMock(return_value=mock_session),
-        job_try=1,
+    user = await _create_user(db_session)
+    row = await _add_upload(db_session, user.id, processing_status="pending")
+    other = await _add_upload(db_session, user.id, processing_status="pending")
+    repo = UploadWorkerRepository(
+        WorkerContext(redis=AsyncMock(), db_sessionmaker=database.async_session_factory)
     )
-    repo = UploadWorkerRepository(ctx)
 
-    await repo.update_processing_status("uid-1", "complete")
+    assert await repo.update_processing_status(row.upload_id, "complete") is True
 
-    mock_session.execute.assert_awaited_once()
-    mock_session.commit.assert_awaited_once()
+    db_session.expire_all()
+    await db_session.refresh(row)
+    await db_session.refresh(other)
+    assert row.processing_status == "complete"
+    assert other.processing_status == "pending"
 
 
 @pytest.mark.asyncio
-async def test_update_upload_status_accepts_processing_status_kwarg() -> None:
-    """update_upload_status must accept and persist processing_status."""
-    from app.workers.upload.context import WorkerContext
+async def test_update_upload_status_accepts_processing_status_kwarg(
+    db_session: AsyncSession,
+) -> None:
+    """update_upload_status persists processing_status with the lifecycle transition."""
     from app.workers.upload.repository import UploadWorkerRepository
 
-    mock_session = AsyncMock()
-    mock_session.__aenter__ = AsyncMock(return_value=mock_session)
-    mock_session.__aexit__ = AsyncMock(return_value=False)
-    mock_session.execute = AsyncMock()
-    mock_session.commit = AsyncMock()
-
-    ctx = WorkerContext(
-        redis=AsyncMock(),
-        db_sessionmaker=MagicMock(return_value=mock_session),
-        job_try=1,
+    user = await _create_user(db_session)
+    row = await _add_upload(db_session, user.id, status="processing")
+    other = await _add_upload(db_session, user.id, status="processing")
+    repo = UploadWorkerRepository(
+        WorkerContext(redis=AsyncMock(), db_sessionmaker=database.async_session_factory)
     )
-    repo = UploadWorkerRepository(ctx)
 
-    # Must not raise when processing_status kwarg is passed
-    await repo.update_upload_status("uid-1", "clean", processing_status="pending")
-    mock_session.execute.assert_awaited_once()
+    assert (
+        await repo.update_upload_status(row.upload_id, "clean", processing_status="pending") is True
+    )
+
+    db_session.expire_all()
+    await db_session.refresh(row)
+    await db_session.refresh(other)
+    assert (row.status, row.processing_status) == ("clean", "pending")
+    assert (other.status, other.processing_status) == ("processing", "running")
 
 
 # ── WorkerSettings: post-scan function registered ────────────────────────────

@@ -22,7 +22,6 @@ describe("findDuplicateKeys", () => {
 
   it("détecte les clés équivalentes par échappement Unicode", () => {
     const content = '{"a": 1, "\\u0061": 2}';
-    expect(JSON.parse(content)).toEqual({ a: 2 });
     expect(findDuplicateKeys(content)).toEqual([{ key: "a", line: 1 }]);
   });
 

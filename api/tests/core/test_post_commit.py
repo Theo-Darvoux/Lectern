@@ -214,14 +214,6 @@ async def test_failed_outbox_delivery_remains_pending():
     session.commit.assert_awaited_once()
 
 
-def test_post_commit_key_enum_members():
-    assert PostCommitKey.JOBS == "post_commit_jobs"
-    assert PostCommitKey.SSE == "post_commit_sse_broadcasts"
-    assert PostCommitKey.JOB_KEYS == "post_commit_job_keys"
-    assert PostCommitKey.DEINDEX_KEYS == "post_commit_deindex_keys"
-    assert PostCommitKey.USER_SSE == "post_commit_user_sse_broadcasts"
-
-
 @pytest.mark.asyncio
 async def test_rollback_callback_failure_does_not_skip_remaining_callbacks() -> None:
     later = AsyncMock()

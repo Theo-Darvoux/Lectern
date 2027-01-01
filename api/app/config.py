@@ -112,7 +112,7 @@ class Settings(BaseSettings):
     redis_url: str = "redis://localhost:6379/0"
 
     # Object-storage backend selector. All backends speak S3, but each carries a
-    # few quirks (checksum handling, presigned-PUT host rewriting). Switching is
+    # few quirks (checksum handling, signed-URL host rewriting). Switching is
     # env-only — see app/core/storage/backends/vendors.py.
     #   r2        — Cloudflare R2 (default; current production)
     #   seaweedfs — self-hosted SeaweedFS

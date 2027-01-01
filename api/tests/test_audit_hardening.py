@@ -218,7 +218,6 @@ async def test_upload_status_per_key(
     assert response.status_code == 403
 
 
-@pytest.mark.integration  # needs a live S3/MinIO endpoint
 @pytest.mark.asyncio
 async def test_stale_pending_upload_cleanup(db_session: AsyncSession, fake_redis_setup):
     user = await _create_user(db_session)

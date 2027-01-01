@@ -2098,46 +2098,6 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
-    "/api/upload/init": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        /**
-         * Init Upload
-         * @description Request a presigned PUT URL for direct-to-S3 upload.
-         */
-        post: operations["init_upload_api_upload_init_post"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/upload/complete": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        /**
-         * Complete Upload
-         * @description Confirm a presigned upload and enqueue background processing.
-         */
-        post: operations["complete_upload_api_upload_complete_post"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
     "/api/upload/presigned-multipart/init": {
         parameters: {
             query?: never;
@@ -3985,20 +3945,6 @@ export interface components {
             /** Etag */
             etag?: string | null;
         };
-        /**
-         * PresignedUploadOut
-         * @description Response from POST /upload/init.
-         */
-        PresignedUploadOut: {
-            /** Quarantine Key */
-            quarantine_key: string;
-            /** Upload Id */
-            upload_id: string;
-            /** Presigned Url */
-            presigned_url: string;
-            /** Expires In */
-            expires_in: number;
-        };
         /** PublicAnnotationContribution */
         PublicAnnotationContribution: {
             /**
@@ -4667,16 +4613,6 @@ export interface components {
             /** Mime Type */
             mime_type: string;
         };
-        /**
-         * UploadCompleteRequest
-         * @description Body for POST /upload/complete — confirm a presigned upload and start processing.
-         */
-        UploadCompleteRequest: {
-            /** Quarantine Key */
-            quarantine_key: string;
-            /** Upload Id */
-            upload_id: string;
-        };
         /** UploadConfigOut */
         UploadConfigOut: {
             /** Allowed Extensions */
@@ -4767,7 +4703,7 @@ export interface components {
         };
         /**
          * UploadInitRequest
-         * @description Body for POST /upload/init — requests a presigned PUT URL.
+         * @description Body for POST /upload/presigned-multipart/init.
          */
         UploadInitRequest: {
             /** Filename */
@@ -4779,12 +4715,10 @@ export interface components {
              * @default application/octet-stream
              */
             mime_type: string;
-            /** Sha256 */
-            sha256?: string | null;
         };
         /**
          * UploadPendingOut
-         * @description Immediate response from POST /upload or POST /upload/complete.
+         * @description Immediate response from POST /upload or a multipart completion endpoint.
          *
          *     The file is in quarantine and being processed asynchronously.
          *     Follow the ``uploads`` channel of /events/sse, or poll
@@ -9121,72 +9055,6 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["UploadGroupOut"];
-                };
-            };
-            /** @description Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
-                };
-            };
-        };
-    };
-    init_upload_api_upload_init_post: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody: {
-            content: {
-                "application/json": components["schemas"]["UploadInitRequest"];
-            };
-        };
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["PresignedUploadOut"];
-                };
-            };
-            /** @description Validation Error */
-            422: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["HTTPValidationError"];
-                };
-            };
-        };
-    };
-    complete_upload_api_upload_complete_post: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody: {
-            content: {
-                "application/json": components["schemas"]["UploadCompleteRequest"];
-            };
-        };
-        responses: {
-            /** @description Successful Response */
-            202: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["UploadPendingOut"];
                 };
             };
             /** @description Validation Error */

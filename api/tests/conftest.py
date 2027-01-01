@@ -238,6 +238,8 @@ class FakeRedis:
         return lock_mock
 
     def register_script(self, script):
+        from app.core.storage import capacity as storage_capacity
+
         async def run(*, keys, args, client=None):
             if "auth_store_login_challenge_v3" in script:
 
@@ -351,21 +353,54 @@ class FakeRedis:
                     return 1
                 return 0
 
-            if "requested_size" in script:
+            if script in {
+                storage_capacity._STORAGE_RESERVE_SCRIPT,
+                storage_capacity._STORAGE_RENEW_SCRIPT,
+            }:
                 reservation_id = str(args[0])
                 requested_size = int(args[1])
-                capacity = int(args[4])
+                expires_at = int(args[2])
+                now = int(args[3])
+                capacity_limit = int(args[4])
                 stored = int(args[5])
+                expiries = self.data.setdefault(keys[0], {})
                 sizes = self.data.setdefault(keys[1], {})
-                previous = int(sizes.get(reservation_id, 0))
                 total_raw = self.data.get(keys[2], 0)
                 total = int(total_raw.decode() if isinstance(total_raw, bytes) else total_raw)
-                if stored + total - previous + requested_size > capacity:
+
+                expired = [rid for rid, deadline in expiries.items() if int(deadline) <= now]
+                for rid in expired:
+                    total = max(0, total - int(sizes.pop(rid, 0)))
+                    expiries.pop(rid, None)
+
+                previous = int(sizes.get(reservation_id, 0))
+                if script == storage_capacity._STORAGE_RENEW_SCRIPT and previous >= requested_size:
+                    if previous > requested_size:
+                        total = max(0, total - (previous - requested_size))
+                        sizes[reservation_id] = requested_size
+                    expiries[reservation_id] = expires_at
+                    self.data[keys[2]] = total
+                    return 1
+
+                next_total = total - previous + requested_size
+                if stored + next_total > capacity_limit:
                     self.data[keys[2]] = total
                     return 0
                 sizes[reservation_id] = requested_size
-                self.data[keys[2]] = total - previous + requested_size
+                expiries[reservation_id] = expires_at
+                self.data[keys[2]] = next_total
                 return 1
+
+            if script == storage_capacity._STORAGE_RELEASE_SCRIPT:
+                reservation_id = str(args[0])
+                sizes = self.data.setdefault(keys[1], {})
+                expiries = self.data.setdefault(keys[0], {})
+                released = int(sizes.pop(reservation_id, 0))
+                expiries.pop(reservation_id, None)
+                total_raw = self.data.get(keys[2], 0)
+                total = int(total_raw.decode() if isinstance(total_raw, bytes) else total_raw)
+                self.data[keys[2]] = max(0, total - released)
+                return released
 
             reservation_id = str(args[0])
             sizes = self.data.setdefault(keys[1], {})

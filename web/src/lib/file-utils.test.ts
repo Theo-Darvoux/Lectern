@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { ACCEPTED_FILE_TYPES, formatFileSize, toCsv, getFileExtension, getViewerType, guessFileMime, sniffFileType, MIME_TO_EXT, MIME_QCM, isThumbnailEligible } from "./file-utils";
+import { formatFileSize, toCsv, getFileExtension, getViewerType, guessFileMime, sniffFileType, MIME_QCM, isThumbnailEligible } from "./file-utils";
 
 describe("file-utils", () => {
   describe("formatFileSize", () => {
@@ -69,9 +69,7 @@ describe("file-utils", () => {
   });
 
   describe("guessFileMime", () => {
-    it("accepts Jupyter notebooks and infers their JSON MIME type", () => {
-      expect(ACCEPTED_FILE_TYPES.split(",")).toContain(".ipynb");
-
+    it("infers the JSON MIME type for Jupyter notebooks", () => {
       const file = { name: "analysis.ipynb", type: "" } as File;
       expect(guessFileMime(file)).toBe("application/json");
     });
@@ -92,15 +90,6 @@ describe("file-utils", () => {
     it("falls back to octet-stream for unknown extensions", () => {
       const file = { name: "test.unknown", type: "" } as File;
       expect(guessFileMime(file)).toBe("application/octet-stream");
-    });
-  });
-
-  describe("MIME_TO_EXT", () => {
-    it("maps common mime types to their canonical extension", () => {
-      expect(MIME_TO_EXT["application/pdf"]).toBe("pdf");
-      expect(MIME_TO_EXT["image/jpeg"]).toBe("jpg");
-      expect(MIME_TO_EXT["text/plain"]).toBe("txt");
-      expect(MIME_TO_EXT["text/markdown"]).toBe("md");
     });
   });
 

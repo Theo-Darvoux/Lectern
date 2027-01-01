@@ -33,6 +33,6 @@ slot stayed occupied while the server scanned the file.
 
 - Direct-to-bucket speed needs CORS exposing `ETag`. Without it, uploads still work
   through the API, after one failed probe per page.
-- `/api/upload/init` and `/api/upload/batch-zip` remain for existing API clients only.
+- `/api/upload/batch-zip` remains for existing API clients only.
 - A reload cannot recover `File` objects: stored files keep processing automatically,
   and unfinished transfers need the file re-attached or the folder dropped again.

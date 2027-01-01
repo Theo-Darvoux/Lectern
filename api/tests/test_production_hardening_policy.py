@@ -20,7 +20,7 @@ def _read(path: str) -> str:
 def test_production_compose_is_accepted_by_the_real_compose_cli(tmp_path: Path) -> None:
     docker = shutil.which("docker")
     if docker is None:
-        return
+        pytest.skip("docker CLI not available")
 
     runtime_env = tmp_path / "runtime.env"
     runtime_env.write_text("ENVIRONMENT=production\n", encoding="utf-8")

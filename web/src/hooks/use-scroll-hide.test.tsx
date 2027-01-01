@@ -63,9 +63,11 @@ describe("useScrollHide hook", () => {
 
     expect(useUIStore.getState().navbarVisible).toBe(false);
 
-    // Reopen navbar (e.g. via mouse to top)
+    // Reopen navbar with a real scroll back to the top: exercises useScrollHide's
+    // "near the top + scrolling up" branch instead of poking the store directly.
     act(() => {
-      useUIStore.getState().setNavbarVisible(true);
+      Object.defineProperty(scrollContainer, "scrollTop", { value: 0, configurable: true });
+      scrollContainer.dispatchEvent(new Event("scroll"));
     });
     expect(useUIStore.getState().navbarVisible).toBe(true);
   });

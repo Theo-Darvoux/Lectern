@@ -123,6 +123,19 @@ function cleanup(root: Root, container: HTMLDivElement) {
     container.remove();
 }
 
+/** Type into React's controlled textarea: set the value through the native
+ *  setter (so React's value tracker notices the change) and emit `input`. */
+async function typeInto(textarea: HTMLTextAreaElement, value: string) {
+    const nativeSetter = Object.getOwnPropertyDescriptor(
+        HTMLTextAreaElement.prototype,
+        "value",
+    )?.set;
+    await act(() => {
+        nativeSetter?.call(textarea, value);
+        textarea.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+}
+
 // ── AnnotationThread ──────────────────────────────────────────────────────────
 
 describe("AnnotationThread", () => {
@@ -329,23 +342,12 @@ describe("AnnotationForm", () => {
             <AnnotationForm onSubmit={async () => {}} />,
         );
         const textarea = container.querySelector("textarea") as HTMLTextAreaElement;
-        await act(() => {
-            textarea.value = "Hello";
-            textarea.dispatchEvent(new Event("input", { bubbles: true }));
-        });
-        // Trigger React's synthetic onChange
-        await act(() => {
-            const nativeInputValueSetter = Object.getOwnPropertyDescriptor(
-                HTMLTextAreaElement.prototype,
-                "value",
-            )?.set;
-            nativeInputValueSetter?.call(textarea, "Hello world");
-            textarea.dispatchEvent(new Event("change", { bubbles: true }));
-        });
-        const btn = container.querySelector("button") as HTMLButtonElement;
-        // With text in the textarea, button should become enabled
-        // (React state update observed via re-render)
-        expect(btn).not.toBeNull();
+        expect((container.querySelector("button") as HTMLButtonElement).disabled).toBe(true);
+
+        await typeInto(textarea, "Hello world");
+
+        expect(textarea.value).toBe("Hello world");
+        expect((container.querySelector("button") as HTMLButtonElement).disabled).toBe(false);
         cleanup(root, container);
     });
 
@@ -355,16 +357,16 @@ describe("AnnotationForm", () => {
             <AnnotationForm onSubmit={onSubmit} />,
         );
         const textarea = container.querySelector("textarea") as HTMLTextAreaElement;
+        await typeInto(textarea, "  Great point!  ");
 
-        // Simulate change via React's controlled input
-        await act(() => {
-            Object.defineProperty(textarea, "value", {
-                writable: true,
-                value: "  Great point!  ",
-            });
-            textarea.dispatchEvent(new Event("change", { bubbles: true }));
+        const btn = container.querySelector("button") as HTMLButtonElement;
+        expect(btn.disabled).toBe(false);
+        await act(async () => {
+            btn.click();
         });
 
+        expect(onSubmit).toHaveBeenCalledTimes(1);
+        expect(onSubmit).toHaveBeenCalledWith("Great point!");
         cleanup(root, container);
     });
 
@@ -383,15 +385,15 @@ describe("AnnotationForm", () => {
         const { container, root } = renderIntoDiv(
             <AnnotationForm onSubmit={onSubmit} />,
         );
+        const textarea = container.querySelector("textarea") as HTMLTextAreaElement;
+        await typeInto(textarea, "Test");
 
-        // Directly invoke the submit by calling onSubmit (tests error path)
-        try {
-            await onSubmit("test");
-        } catch {
-            // expected
-        }
+        await act(async () => {
+            (container.querySelector("button") as HTMLButtonElement).click();
+        });
 
-        expect(toast.error).not.toHaveBeenCalled(); // only called when submit fires inside component
+        expect(onSubmit).toHaveBeenCalledWith("Test");
+        expect(toast.error).toHaveBeenCalledWith("Server error");
         cleanup(root, container);
     });
 });

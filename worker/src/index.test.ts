@@ -1,6 +1,6 @@
 import worker from "./index.js";
 import { createExecutionContext, env, SELF, waitOnExecutionContext } from "cloudflare:test";
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
 // Must match the HMAC_SECRET binding in vitest.config.ts
 const TEST_SECRET = "test-hmac-secret-at-least-32-bytes";
@@ -8,8 +8,9 @@ const TEST_SECRET = "test-hmac-secret-at-least-32-bytes";
 /**
  * Signs a raw JSON text with the real HMAC, in the format the worker expects:
  *   b64url(json).b64url(hmac_sha256_sig)
+ * Uses TEST_SECRET unless another secret is passed (negative tests).
  */
-async function signPayloadJson(json: string): Promise<string> {
+async function signPayloadJson(json: string, secret = TEST_SECRET): Promise<string> {
   const bytes = new TextEncoder().encode(json);
   let binary = "";
   for (const b of bytes) binary += String.fromCharCode(b);
@@ -17,7 +18,7 @@ async function signPayloadJson(json: string): Promise<string> {
 
   const key = await crypto.subtle.importKey(
     "raw",
-    new TextEncoder().encode(TEST_SECRET),
+    new TextEncoder().encode(secret),
     { name: "HMAC", hash: "SHA-256" },
     false,
     ["sign"],
@@ -37,9 +38,10 @@ async function signPayloadJson(json: string): Promise<string> {
 async function signToken(
   payload: Record<string, unknown>,
   expOffsetSeconds = 3600,
+  secret = TEST_SECRET,
 ): Promise<string> {
   const full = { ...payload, exp: Math.floor(Date.now() / 1000) + expOffsetSeconds };
-  return signPayloadJson(JSON.stringify(full));
+  return signPayloadJson(JSON.stringify(full), secret);
 }
 
 /** Signs a payload as-is — no exp added — for malformed-payload contract tests. */
@@ -62,6 +64,12 @@ async function workerFetch(url: string, init?: RequestInit): Promise<Response> {
 // Each test uses a unique R2 key so no cross-test state leaks.
 // reset() is intentionally omitted: it races with Miniflare's internal ZIP
 // response buffering and produces spurious "Unspecified error (0)" rejections.
+//
+// vi.spyOn doubles on caches.default / env.BUCKET are restored between tests;
+// this afterEach only undoes spies — no Miniflare reset() is involved.
+afterEach(() => {
+  vi.restoreAllMocks();
+});
 
 // ---------------------------------------------------------------------------
 // Routing
@@ -114,8 +122,8 @@ describe("/branding/", () => {
 //
 // Each test uses a unique r2Key so that cache entries from one test cannot
 // bleed into another (the route caches canonical bytes by a versioned path key).
-// Tests use workerFetch() (direct handler) so ctx.waitUntil(cache.put(...))
-// is flushed before reset() is called in afterEach.
+// Tests use workerFetch() (direct handler) and await waitOnExecutionContext,
+// so ctx.waitUntil(cache.put(...)) tasks complete before assertions run.
 // ---------------------------------------------------------------------------
 describe("/file/", () => {
   it("returns 401 when no token is provided", async () => {
@@ -124,31 +132,45 @@ describe("/file/", () => {
   });
 
   it("returns 401 for an invalid token signature", async () => {
-    const res = await SELF.fetch("http://worker/file/k?token=eyJleHAiOjk5OTk5OTk5OTl9.badsig");
+    const r2Key = "files/bad-signature.txt";
+    await env.BUCKET.put(r2Key, "signature-bytes", {
+      httpMetadata: { contentType: "text/plain" },
+    });
+    // One payload, two tokens that differ ONLY in the signature part.
+    const payloadJson = JSON.stringify({
+      r2_key: r2Key,
+      exp: Math.floor(Date.now() / 1000) + 3600,
+    });
+    const validToken = await signPayloadJson(payloadJson);
+    const forgedToken = await signPayloadJson(
+      payloadJson,
+      "forged-secret-not-the-configured-one",
+    );
+
+    // Witness: the same payload with a valid signature is served (200), so
+    // neither the payload shape nor a missing object can explain the 401 below.
+    const witness = await workerFetch(`http://worker/file/${r2Key}?token=${validToken}`);
+    expect(witness.status).toBe(200);
+    expect(await witness.text()).toBe("signature-bytes");
+
+    const res = await workerFetch(`http://worker/file/${r2Key}?token=${forgedToken}`);
     expect(res.status).toBe(401);
   });
 
   it("rejects tokens when the configured HMAC key is too weak", async () => {
-    const token = await signToken({ r2_key: "some-key" });
+    const r2Key = "files/weak-secret.txt";
+    await env.BUCKET.put(r2Key, "weak-secret-bytes");
+    // Signed with the weak key itself, for an existing object: without the
+    // minimum-length guard this token would verify and return 200, so the
+    // 401 below discriminates the guard, not a signature mismatch.
+    const token = await signToken({ r2_key: r2Key }, 3600, "weak");
     const ctx = createExecutionContext();
     const res = await worker.fetch(
-      new Request(`http://worker/file/some-key?token=${token}`),
+      new Request(`http://worker/file/${r2Key}?token=${token}`),
       { ...(env as any), HMAC_SECRET: "weak" },
       ctx,
     );
     await waitOnExecutionContext(ctx);
-    expect(res.status).toBe(401);
-  });
-
-  it("returns 401 for an expired token", async () => {
-    const token = await signToken({ r2_key: "some-key" }, -10);
-    const res = await SELF.fetch(`http://worker/file/some-key?token=${token}`);
-    expect(res.status).toBe(401);
-  });
-
-  it("returns 401 when token payload has no r2_key", async () => {
-    const token = await signToken({});
-    const res = await SELF.fetch(`http://worker/file/some-key?token=${token}`);
     expect(res.status).toBe(401);
   });
 
@@ -158,7 +180,7 @@ describe("/file/", () => {
     expect(res.status).toBe(404);
   });
 
-  it("serves the file with long-lived Cache-Control and CORS", async () => {
+  it("serves the file with private, no-store Cache-Control and CORS", async () => {
     const r2Key = "files/serve-test.txt";
     await env.BUCKET.put(r2Key, "hello world", { httpMetadata: { contentType: "text/plain" } });
     const token = await signToken({ r2_key: r2Key });
@@ -173,6 +195,9 @@ describe("/file/", () => {
   });
 
   it("binds a capability to the decoded file path before consulting cache", async () => {
+    const matchSpy = vi.spyOn(caches.default, "match");
+    const putSpy = vi.spyOn(caches.default, "put");
+    const getSpy = vi.spyOn(env.BUCKET, "get");
     const allowedKey = "files/cache-binding-allowed.txt";
     const protectedKey = "files/cache-binding-protected.txt";
     await env.BUCKET.put(allowedKey, "allowed");
@@ -183,6 +208,11 @@ describe("/file/", () => {
       `http://worker/file/${protectedKey}?token=${protectedToken}`,
     );
     expect(await primed.text()).toBe("protected");
+    // Priming really warmed the shared cache: one match (miss), one storage
+    // read, one cache put.
+    expect(matchSpy).toHaveBeenCalledTimes(1);
+    expect(getSpy).toHaveBeenCalledTimes(1);
+    expect(putSpy).toHaveBeenCalledTimes(1);
 
     const allowedToken = await signToken({ r2_key: allowedKey });
     const attack = await workerFetch(
@@ -190,9 +220,18 @@ describe("/file/", () => {
     );
     expect(attack.status).toBe(403);
     expect(await attack.text()).not.toContain("protected");
+    // The path/token binding is enforced before the cache is consulted: the
+    // warm entry for protectedKey is never matched, read from storage, or
+    // rewritten.
+    expect(matchSpy).toHaveBeenCalledTimes(1);
+    expect(getSpy).toHaveBeenCalledTimes(1);
+    expect(putSpy).toHaveBeenCalledTimes(1);
   });
 
   it("applies response variants after a shared body-cache hit", async () => {
+    const matchSpy = vi.spyOn(caches.default, "match");
+    const putSpy = vi.spyOn(caches.default, "put");
+    const getSpy = vi.spyOn(env.BUCKET, "get");
     const r2Key = "files/cache-header-variant.pdf";
     await env.BUCKET.put(r2Key, "pdf-bytes", {
       httpMetadata: { contentType: "application/pdf" },
@@ -216,6 +255,16 @@ describe("/file/", () => {
     );
     expect(second.headers.get("Content-Type")).toBe("application/octet-stream");
     expect(await second.text()).toBe("pdf-bytes");
+
+    // Prove the second response came from the shared body cache, not from a
+    // storage re-read: a single storage read and a single cache put across
+    // both requests, and the second match() returned the cached 200 response.
+    expect(getSpy).toHaveBeenCalledTimes(1);
+    expect(putSpy).toHaveBeenCalledTimes(1);
+    expect(matchSpy).toHaveBeenCalledTimes(2);
+    const secondMatch = (await matchSpy.mock.results[1]?.value) as Response | undefined;
+    expect(secondMatch).toBeInstanceOf(Response);
+    expect(secondMatch?.status).toBe(200);
   });
 
   it("sets inline Content-Disposition by default", async () => {
@@ -320,18 +369,11 @@ describe("/file/", () => {
 // ---------------------------------------------------------------------------
 // Token payload contract — every token below is signed with the real HMAC,
 // so only payload shape is under test, never the signature check.
+// The positive control (a well-formed payload is served with 200) is the
+// /file/ serve test above, which also asserts the response headers.
 // ---------------------------------------------------------------------------
 describe("token payload contract", () => {
   const futureExp = () => Math.floor(Date.now() / 1000) + 3600;
-
-  it("accepts a well-formed payload (future exp, non-empty r2_key)", async () => {
-    const r2Key = "files/contract-valid.txt";
-    await env.BUCKET.put(r2Key, "ok");
-    const token = await signTokenRaw({ r2_key: r2Key, exp: futureExp() });
-    const res = await workerFetch(`http://worker/file/${r2Key}?token=${token}`);
-    expect(res.status).toBe(200);
-    expect(await res.text()).toBe("ok");
-  });
 
   const rejected: Array<[string, unknown]> = [
     ["exp absent", { r2_key: "k" }],

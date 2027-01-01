@@ -67,15 +67,17 @@ async def test_scan_file_path_runs_local_yara_only(
             "app.core.security.scanner.scan_yara_isolated",
             new_callable=AsyncMock,
             return_value=None,
-        ),
+        ) as scan_yara,
     ):
+        mock_settings.malware_scan_enabled = True
         mock_settings.yara_scan_timeout = 10
         bazaar_spy = AsyncMock(return_value=None)
         scanner.check_malwarebazaar = bazaar_spy
 
         await scanner.scan_file_path(test_file, "file.pdf")
 
-    bazaar_spy.assert_not_called()
+    scan_yara.assert_awaited_once_with(test_file, compiled_rules_path=test_file, timeout=10)
+    bazaar_spy.assert_not_awaited()
 
 
 async def _check_bazaar(pipeline: Any) -> None:

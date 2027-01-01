@@ -26,34 +26,43 @@ async def test_yara_scan_clean(tmp_path) -> None:
     assert result is None
 
 
-async def test_yara_scan_match(tmp_path) -> None:
-    scanner = MalwareScanner()
-    scanner.rules = MagicMock()
-    scanner._compiled_rules_path = tmp_path / "rules.yarac"
-    scanner._compiled_rules_path.touch()
-    with patch(
-        "app.core.security.scanner.scan_yara_isolated",
-        new=AsyncMock(return_value="EICAR_test_file"),
-    ):
-        sample = tmp_path / "test.txt"
-        sample.write_bytes(b"X5O!P%@AP[4\\PZX54(P^)7CC)7}$EICAR")
-        result = await scanner._scan_yara_path(sample, "test.txt")
-    assert result == "EICAR_test_file"
+def test_yara_scan_multiple_matches_returns_first(tmp_path) -> None:
+    import yara
 
+    from app.core.security.parser_child import _scan_yara
 
-async def test_yara_scan_multiple_matches_returns_first(tmp_path) -> None:
-    scanner = MalwareScanner()
-    scanner.rules = MagicMock()
-    scanner._compiled_rules_path = tmp_path / "rules.yarac"
-    scanner._compiled_rules_path.touch()
-    with patch(
-        "app.core.security.scanner.scan_yara_isolated",
-        new=AsyncMock(return_value="PE_in_non_executable"),
-    ):
-        sample = tmp_path / "test.pdf"
-        sample.write_bytes(b"MZ\x90\x00PE\x00\x00")
-        result = await scanner._scan_yara_path(sample, "test.pdf")
-    assert result == "PE_in_non_executable"
+    source = tmp_path / "matches.bin"
+    source.write_bytes(b"alpha beta")
+    compiled = tmp_path / "rules.yarac"
+    rules = yara.compile(
+        source="""
+            rule First_Rule {
+                meta:
+                    description = "First description"
+                strings:
+                    $marker = "alpha"
+                condition:
+                    $marker
+            }
+            rule Second_Rule {
+                meta:
+                    description = "Second description"
+                strings:
+                    $marker = "beta"
+                condition:
+                    $marker
+            }
+        """
+    )
+    rules.save(str(compiled))
+
+    matches = rules.match(filepath=str(source), timeout=10)
+    assert len(matches) == 2
+    first = matches[0]
+
+    result = _scan_yara([str(source), str(compiled), "10"])
+
+    assert result["match"] == (f"{first.meta['description']} (YARA rule: {first.rule})")
 
 
 async def test_yara_scan_not_initialized(tmp_path) -> None:
@@ -240,30 +249,26 @@ async def test_hash_lookup_not_initialized() -> None:
         await scanner.check_malwarebazaar("abc123", "test.pdf")
 
 
-# ── Combined scan tests ──
+# ── scan_file_path gate tests ──
 
 
-async def test_combined_scan_both_clean() -> None:
+async def test_scan_file_path_yara_positive() -> None:
     scanner = MalwareScanner()
-    scanner.check_malwarebazaar = AsyncMock(return_value=None)  # type: ignore[method-assign]
-    scanner._scan_yara_path = AsyncMock(return_value=None)  # type: ignore[method-assign]
-    # Should not raise
-    await scanner.scan_file_path(Path("test.pdf"), "test.pdf")
-
-
-async def test_combined_scan_yara_positive() -> None:
-    scanner = MalwareScanner()
-    scanner.check_malwarebazaar = AsyncMock(return_value=None)  # type: ignore[method-assign]
     scanner._scan_yara_path = AsyncMock(return_value="EICAR_test_file")  # type: ignore[method-assign]
-    with pytest.raises(BadRequestError, match="ERR_MALWARE_DETECTED"):
+    with (
+        patch.object(settings, "malware_scan_enabled", True),
+        pytest.raises(BadRequestError, match="ERR_MALWARE_DETECTED"),
+    ):
         await scanner.scan_file_path(Path("test.pdf"), "test.pdf")
 
 
-async def test_combined_scan_yara_error_fails_closed() -> None:
+async def test_scan_file_path_yara_error_fails_closed() -> None:
     scanner = MalwareScanner()
-    scanner.check_malwarebazaar = AsyncMock(return_value=None)  # type: ignore[method-assign]
     scanner._scan_yara_path = AsyncMock(side_effect=RuntimeError("YARA crashed"))  # type: ignore[method-assign]
-    with pytest.raises(ServiceUnavailableError, match="temporarily unavailable"):
+    with (
+        patch.object(settings, "malware_scan_enabled", True),
+        pytest.raises(ServiceUnavailableError, match="temporarily unavailable"),
+    ):
         await scanner.scan_file_path(Path("test.pdf"), "test.pdf")
 
 
@@ -286,13 +291,14 @@ async def test_yara_scan_path_match(tmp_path) -> None:
     assert isolated_scan.await_args.args[0] == test_file
 
 
-async def test_combined_scan_path_both_clean(tmp_path) -> None:
+async def test_scan_file_path_clean(tmp_path) -> None:
     scanner = MalwareScanner()
-    scanner.check_malwarebazaar = AsyncMock(return_value=None)  # type: ignore[method-assign]
     scanner._scan_yara_path = AsyncMock(return_value=None)  # type: ignore[method-assign]
 
     test_file = tmp_path / "test.pdf"
     test_file.write_bytes(b"clean content")
 
-    # Should not raise
-    await scanner.scan_file_path(test_file, "test.pdf")
+    with patch.object(settings, "malware_scan_enabled", True):
+        await scanner.scan_file_path(test_file, "test.pdf")
+
+    scanner._scan_yara_path.assert_awaited_once_with(test_file, "test.pdf")

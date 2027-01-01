@@ -153,9 +153,10 @@ async def test_late_failure_does_not_fail_a_published_upload() -> None:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("published", [True, False])
-async def test_reservation_is_released_only_after_the_publication_commit(
+async def test_reservation_is_released_only_after_publication_returns(
     published: bool,
 ) -> None:
+    """The repository owns the COMMIT; the pipeline releases after its return."""
     pipeline = _pipeline()
     pipeline.pf = MagicMock(sha256=AsyncMock(return_value="d" * 64))
     release = AsyncMock()
@@ -358,7 +359,7 @@ async def test_resume_replays_checkpointed_manifest(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("status", ["cancelled", "failed", "malicious", "applied"])
-@pytest.mark.parametrize("action", ["resume", "multipart_complete", "single_complete"])
+@pytest.mark.parametrize("action", ["resume", "multipart_complete"])
 async def test_presigned_upload_with_a_final_status_is_refused(
     client: AsyncClient,
     db_session: AsyncSession,
@@ -382,17 +383,12 @@ async def test_presigned_upload_with_a_final_status_is_refused(
     await db_session.commit()
     await _store_intent(fake_redis_setup, str(user.id), upload_id)
 
-    quarantine_key = f"quarantine/{user.id}/{upload_id}/large.pdf"
     parts = [{"PartNumber": n, "ETag": f'"{n}"'} for n in (1, 2, 3)]
     url, body = {
         "resume": (f"/api/upload/presigned-multipart/{upload_id}/resume", None),
         "multipart_complete": (
             "/api/upload/presigned-multipart/complete",
             {"upload_id": upload_id, "parts": parts},
-        ),
-        "single_complete": (
-            "/api/upload/complete",
-            {"upload_id": upload_id, "quarantine_key": quarantine_key},
         ),
     }[action]
 

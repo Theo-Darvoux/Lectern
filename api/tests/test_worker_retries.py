@@ -55,13 +55,18 @@ async def test_storage_jobs_are_retried_then_fail(job: Any) -> None:
             await job({"redis": redis, "job_try": 3})
 
 
-async def test_outbox_driven_deletion_leaves_the_retry_to_the_outbox() -> None:
+async def test_delete_storage_objects_propagates_reservation_release_failure() -> None:
+    redis = AsyncMock()
+    delete = AsyncMock()
     failure = AsyncMock(side_effect=ConnectionError("redis down"))
     with (
-        patch("app.workers.storage_ops.delete_object", AsyncMock()),
+        patch("app.workers.storage_ops.delete_object", delete),
         patch("app.core.storage.capacity.release_storage_reservation", failure),
-        pytest.raises(ExceptionGroup),
+        pytest.raises(ExceptionGroup, match="storage reservations could not be released"),
     ):
         await storage_ops.delete_storage_objects(
-            {"redis": AsyncMock(), "job_try": 1}, ["uploads/u/i/f.txt"], ["i"]
+            {"redis": redis, "job_try": 1}, ["uploads/u/i/f.txt"], ["i"]
         )
+
+    delete.assert_awaited_once_with("uploads/u/i/f.txt")
+    failure.assert_awaited_once_with("i", redis)

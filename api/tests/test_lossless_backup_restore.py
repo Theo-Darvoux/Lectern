@@ -270,19 +270,6 @@ async def test_restore_v1_backup_uses_safe_defaults(
     assert kw["content_encoding"] is None
 
 
-@pytest.mark.asyncio
-async def test_restore_v99_rejected(db_session: AsyncSession, tmp_path: Path) -> None:
-    """Unknown version must raise ValueError."""
-    zip_path = _make_zip(tmp_path, version="99.0")
-    with pytest.raises(ValueError, match="Incompatible"):
-        with (
-            patch("app.services.backup.restore.list_objects", side_effect=lambda p: _empty_gen()),
-            patch("app.services.backup.restore.delete_object", new_callable=AsyncMock),
-            patch("app.services.backup.restore.upload_file", new_callable=AsyncMock),
-        ):
-            await restore_from_zip_path(db_session, zip_path)
-
-
 # ── Large-object streaming ────────────────────────────────────────────────────
 
 

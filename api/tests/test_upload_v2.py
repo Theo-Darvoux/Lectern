@@ -502,14 +502,21 @@ def test_svg_dom_rejects_foreignobject() -> None:
         check_svg_safety(svg, "test.svg")
 
 
-def test_svg_dom_accepts_safe_svg() -> None:
-    """DOM check must pass a benign SVG without raising."""
-    svg = (
-        b'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100">'
-        b'<circle cx="50" cy="50" r="40" fill="blue"/>'
-        b"</svg>"
-    )
-    check_svg_safety(svg, "safe.svg")  # must not raise
+@pytest.mark.parametrize(
+    "svg",
+    [
+        (
+            b'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100">'
+            b'<circle cx="50" cy="50" r="40" fill="blue"/>'
+            b"</svg>"
+        ),
+        b'<svg xmlns="http://www.w3.org/2000/svg"><rect width="100" height="100" fill="red"/></svg>',
+    ],
+    ids=("circle", "rect"),
+)
+def test_svg_dom_accepts_safe_svg(svg: bytes) -> None:
+    """DOM check must pass benign geometric SVGs without raising."""
+    check_svg_safety(svg, "safe.svg")
 
 
 def test_svg_dom_accepts_safe_style_element() -> None:
@@ -566,14 +573,6 @@ def test_svg_safety_two_pass_catches_encoded_payload() -> None:
 
     with pytest.raises(SvgSecurityError):
         check_svg_safety(svg, "encoded.svg")
-
-
-def test_svg_safety_accepts_clean_svg() -> None:
-    """Full check_svg_safety must pass a plain geometric SVG."""
-    svg = (
-        b'<svg xmlns="http://www.w3.org/2000/svg"><rect width="100" height="100" fill="red"/></svg>'
-    )
-    check_svg_safety(svg, "clean.svg")  # must not raise
 
 
 # ─────────────────────────────────────────────────────────────────────────────

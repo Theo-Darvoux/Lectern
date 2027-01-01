@@ -15,6 +15,7 @@ in-memory SQLite DB as db_session.
 """
 
 import uuid
+from datetime import UTC, datetime, timedelta
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -60,13 +61,18 @@ async def test_reset_daily_views_skips_zero_views_today(db_session: AsyncSession
 
 async def test_reset_daily_views_updates_last_view_reset(db_session: AsyncSession) -> None:
     m = await _make_material(db_session, views_today=3, views_14d=0)
-    original_reset = m.last_view_reset
+    original_reset = datetime.now(UTC) - timedelta(days=1)
+    m.last_view_reset = original_reset
+    await db_session.commit()
 
     await reset_daily_views({"db_sessionmaker": c_db.async_session_factory})
 
     await db_session.refresh(m)
-    assert m.last_view_reset is not None
-    assert m.last_view_reset >= original_reset if original_reset else True
+    actual_reset = m.last_view_reset
+    assert actual_reset is not None
+    if actual_reset.tzinfo is None:
+        actual_reset = actual_reset.replace(tzinfo=UTC)
+    assert actual_reset > original_reset
 
 
 async def test_reset_14d_views_zeros_counter(db_session: AsyncSession) -> None:

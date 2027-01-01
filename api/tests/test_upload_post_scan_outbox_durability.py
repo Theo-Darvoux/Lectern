@@ -55,6 +55,10 @@ async def test_clean_publication_persists_post_scan_intent_atomically(
         post_scan_kwargs=post_scan_kwargs,
     )
 
+    row = await db_session.scalar(select(Upload).where(Upload.upload_id == upload_id))
+    assert row is not None
+    assert (row.status, row.processing_status) == ("clean", "pending")
+
     outbox = await db_session.scalar(
         select(OutboxJob).where(OutboxJob.id == _post_scan_outbox_id(upload_id))
     )

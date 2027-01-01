@@ -241,14 +241,6 @@ class TestOnboardIn:
         with pytest.raises(ValidationError):
             self._make(display_name="")
 
-    def test_rejects_display_name_too_long(self):
-        with pytest.raises(ValidationError):
-            self._make(display_name="a" * 65)
-
-    def test_display_name_max_length_ok(self):
-        m = self._make(display_name="a" * 64)
-        assert len(m.display_name) == 64
-
     def test_rejects_invalid_academic_year(self):
         with pytest.raises(ValidationError):
             self._make(academic_year="4A")
@@ -280,14 +272,6 @@ class TestUserUpdateIn:
     def test_rejects_empty_display_name(self):
         with pytest.raises(ValidationError):
             self._make(display_name="")
-
-    def test_bio_max_length_ok(self):
-        m = self._make(bio="b" * 500)
-        assert len(m.bio) == 500
-
-    def test_rejects_bio_too_long(self):
-        with pytest.raises(ValidationError):
-            self._make(bio="b" * 501)
 
     def test_strips_control_chars_from_bio(self):
         m = self._make(bio="hello\x00world")
@@ -543,14 +527,6 @@ class TestPullRequestCreate:
     def test_rejects_title_too_short(self):
         with pytest.raises(ValidationError):
             self._make(title="ab")
-
-    def test_rejects_title_too_long(self):
-        with pytest.raises(ValidationError):
-            self._make(title="a" * 301)
-
-    def test_title_max_length_ok(self):
-        m = self._make(title="a" * 300)
-        assert len(m.title) == 300
 
     def test_strips_null_from_title(self):
         m = self._make(title="My\x00PR")
@@ -849,27 +825,6 @@ class TestUploadInitRequest:
         m = self._make(size=0)
         assert m.size == 0
 
-    def test_valid_sha256(self):
-        sha = "a" * 64
-        m = self._make(sha256=sha)
-        assert m.sha256 == sha
-
-    def test_rejects_short_sha256(self):
-        with pytest.raises(ValidationError):
-            self._make(sha256="abc")
-
-    def test_rejects_long_sha256(self):
-        with pytest.raises(ValidationError):
-            self._make(sha256="a" * 65)
-
-    def test_rejects_non_hex_sha256(self):
-        with pytest.raises(ValidationError):
-            self._make(sha256="z" * 64)
-
-    def test_none_sha256_ok(self):
-        m = self._make(sha256=None)
-        assert m.sha256 is None
-
     def test_mime_type_max_length_ok(self):
         m = self._make(mime_type="application/pdf")
         assert m.mime_type == "application/pdf"
@@ -1026,11 +981,6 @@ class TestStripNullChars:
         assert "\x00" not in result["a"][0]
         assert "\x01" not in result["a"][1]["c"]
 
-    def test_non_string_passthrough(self):
-        assert self.fn(42) == 42
-        assert self.fn(None) is None
-        assert self.fn(3.14) == 3.14
-
     def test_bidi_stripped_from_nested(self):
         result = self.fn({"text": "hello\u202eworld"})
         assert "\u202e" not in result["text"]
@@ -1101,6 +1051,21 @@ class TestBoundaryMatrix:
                 ),
                 "bio",
                 500,
+                {},
+            ),
+            (
+                lambda kw: __import__(
+                    "app.schemas.pull_request", fromlist=["PullRequestCreate"]
+                ).PullRequestCreate(
+                    operations=[
+                        __import__(
+                            "app.schemas.pull_request", fromlist=["CreateMaterialOp"]
+                        ).CreateMaterialOp(title="Doc", type="document")
+                    ],
+                    **kw,
+                ),
+                "title",
+                300,
                 {},
             ),
         ],

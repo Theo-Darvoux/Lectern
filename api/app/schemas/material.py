@@ -132,7 +132,7 @@ class UploadStatus(StrEnum):
 
 
 class UploadPendingOut(BaseModel):
-    """Immediate response from POST /upload or POST /upload/complete.
+    """Immediate response from POST /upload or a multipart completion endpoint.
 
     The file is in quarantine and being processed asynchronously.
     Follow the ``uploads`` channel of /events/sse, or poll
@@ -178,44 +178,15 @@ class UploadStatusOut(BaseModel):
     error_code: str | None = None  # UploadErrorCode of a terminal failure
 
 
-# ── Presigned upload schemas ──
+# ── Presigned multipart upload schemas ──
 
 
 class UploadInitRequest(BaseModel):
-    """Body for POST /upload/init — requests a presigned PUT URL."""
+    """Body for POST /upload/presigned-multipart/init."""
 
     filename: str = Field(..., min_length=1, max_length=255)
     size: int = Field(..., ge=0)
     mime_type: str = Field("application/octet-stream", max_length=200)
-    sha256: str | None = None
-
-    @field_validator("sha256")
-    @classmethod
-    def validate_sha256(cls, v: str | None) -> str | None:
-        if v is not None:
-            if len(v) != 64:
-                raise ValueError("sha256 must be exactly 64 characters long")
-            try:
-                bytes.fromhex(v)
-            except ValueError:
-                raise ValueError("sha256 must be a valid hex string")
-        return v
-
-
-class PresignedUploadOut(BaseModel):
-    """Response from POST /upload/init."""
-
-    quarantine_key: str
-    upload_id: str
-    presigned_url: str
-    expires_in: int
-
-
-class UploadCompleteRequest(BaseModel):
-    """Body for POST /upload/complete — confirm a presigned upload and start processing."""
-
-    quarantine_key: str
-    upload_id: str
 
 
 # ── Batch-zip schemas ─────────────────────────────────────────────────────────

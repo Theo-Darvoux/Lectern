@@ -31,7 +31,7 @@ import pytest
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.services.backup import BACKUP_VERSION, create_backup_zip, restore_from_zip_path
+from app.services.backup import BACKUP_VERSION, restore_from_zip_path
 from app.services.backup.table_io import TABLE_INSERT_ORDER
 
 # ── helpers ───────────────────────────────────────────────────────────────────
@@ -522,28 +522,3 @@ async def test_comments_roundtrip(db_session: AsyncSession, tmp_path: Path) -> N
 
     r = await db_session.execute(text("SELECT body FROM comments WHERE id = :id"), {"id": cid})
     assert r.scalar_one() == "great stuff"
-
-
-# ── full 24-table round-trip ──────────────────────────────────────────────────
-
-
-@pytest.mark.asyncio
-async def test_all_tables_present_in_backup_output(
-    db_session: AsyncSession, tmp_path: Path
-) -> None:
-    """create_backup_zip must produce a db/*.json entry for every table."""
-    dest = tmp_path / "full.zip"
-    with (
-        patch("app.services.backup.create.list_objects", side_effect=lambda p: _empty_gen()),
-        patch("app.services.backup.create.download_file_raw", new_callable=AsyncMock),
-        patch(
-            "app.services.backup.create.get_object_headers", new_callable=AsyncMock, return_value={}
-        ),
-    ):
-        await create_backup_zip(db_session, dest)
-
-    with zipfile.ZipFile(dest) as zf:
-        names = zf.namelist()
-
-    missing = [t for t in TABLE_INSERT_ORDER if f"db/{t}.json" not in names]
-    assert missing == [], f"Missing table entries: {missing}"

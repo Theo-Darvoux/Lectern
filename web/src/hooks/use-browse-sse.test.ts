@@ -71,6 +71,9 @@ describe("useBrowseSSE — directory listing", () => {
     beforeEach(() => {
         capturedListeners.length = 0;
         usePendingContributionsStore.setState({ contributions: {} });
+        // No residual mock calls from earlier tests: behavioral assertions below
+        // must only see what the current test triggered.
+        vi.clearAllMocks();
         vi.useFakeTimers();
     });
 
@@ -84,20 +87,6 @@ describe("useBrowseSSE — directory listing", () => {
         breadcrumbs: [{ id: "dir-abc", name: "Test", slug: "test" }],
     };
 
-    it("registers child_added listener", () => {
-        const cleanup = renderHookWith(dirData);
-        act(() => { vi.runAllTimers(); });
-        expect(capturedListeners.some((l) => "child_added" in l)).toBe(true);
-        cleanup();
-    });
-
-    it("registers child_updated listener", () => {
-        const cleanup = renderHookWith(dirData);
-        act(() => { vi.runAllTimers(); });
-        expect(capturedListeners.some((l) => "child_updated" in l)).toBe(true);
-        cleanup();
-    });
-
     it("registers child_removed listener", () => {
         const cleanup = renderHookWith(dirData);
         act(() => { vi.runAllTimers(); });
@@ -105,67 +94,40 @@ describe("useBrowseSSE — directory listing", () => {
         cleanup();
     });
 
-    it("registers pr_closed listener", () => {
+    it("child_updated refreshes the listing", () => {
         const cleanup = renderHookWith(dirData);
         act(() => { vi.runAllTimers(); });
-        expect(capturedListeners.some((l) => "pr_closed" in l)).toBe(true);
-        cleanup();
-    });
 
-    it("child_updated refreshes the listing", () => {
-        const container = document.createElement("div");
-        document.body.appendChild(container);
+        const listeners = capturedListeners.find((l) => "child_updated" in l);
+        expect(listeners).toBeDefined();
+        act(() => { (listeners!["child_updated"] as () => void)(); });
 
-        function TestComponent() {
-            useBrowseSSE(dirData, "/browse/test");
-            return null;
-        }
-
-        const root = createRoot(container);
-        act(() => { root.render(React.createElement(TestComponent)); });
-        act(() => { vi.runAllTimers(); });
-
-        // Find the listeners that have child_updated and call it.
-        const listenersWithUpdate = capturedListeners.find((l) => "child_updated" in l);
-        expect(listenersWithUpdate).toBeDefined();
-        act(() => { (listenersWithUpdate!["child_updated"] as () => void)(); });
-
+        expect(invalidateBrowseEntity).toHaveBeenCalledTimes(1);
         expect(invalidateBrowseEntity).toHaveBeenCalledWith(
             "directory:dir-abc",
             "/browse/test",
         );
-
-        act(() => root.unmount());
-        container.remove();
+        cleanup();
     });
 
     it("child_added immediately refreshes the current listing", () => {
-        const container = document.createElement("div");
-        document.body.appendChild(container);
-
-        function TestComponent() {
-            useBrowseSSE(dirData, "/browse/test");
-            return null;
-        }
-
-        const root = createRoot(container);
-        act(() => { root.render(React.createElement(TestComponent)); });
+        const cleanup = renderHookWith(dirData);
         act(() => { vi.runAllTimers(); });
 
         const listeners = capturedListeners.find((candidate) => "child_added" in candidate);
+        expect(listeners).toBeDefined();
         act(() => {
-            (listeners?.child_added as (event: MessageEvent) => void)(
+            (listeners!.child_added as (event: MessageEvent) => void)(
                 new MessageEvent("child_added"),
             );
         });
 
+        expect(invalidateBrowseEntity).toHaveBeenCalledTimes(1);
         expect(invalidateBrowseEntity).toHaveBeenCalledWith(
             "directory:dir-abc",
             "/browse/test",
         );
-
-        act(() => root.unmount());
-        container.remove();
+        cleanup();
     });
 
     it("removes optimistic pending files when their contribution closes", () => {
@@ -180,13 +142,18 @@ describe("useBrowseSSE — directory listing", () => {
         act(() => { vi.runAllTimers(); });
 
         const listeners = capturedListeners.find((candidate) => "pr_closed" in candidate);
+        expect(listeners).toBeDefined();
         act(() => {
-            (listeners?.pr_closed as (event: MessageEvent) => void)(
+            (listeners!.pr_closed as (event: MessageEvent) => void)(
                 new MessageEvent("pr_closed", { data: JSON.stringify({ id: "pr-closed" }) }),
             );
         });
 
         expect(pendingOperations(usePendingContributionsStore.getState())).toEqual([]);
+        expect(invalidateBrowseEntity).toHaveBeenCalledWith(
+            "directory:dir-abc",
+            "/browse/test",
+        );
         cleanup();
     });
 });

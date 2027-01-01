@@ -268,14 +268,6 @@ async def test_directory_zip_crlf_in_name_never_reaches_the_header(
     assert disposition == ("attachment; filename=\"a__b.zip\"; filename*=UTF-8''a%0D%0Ab.zip")
 
 
-@pytest.mark.asyncio
-async def test_directory_zip_normal_name_unchanged(
-    client: AsyncClient, db_session: AsyncSession
-) -> None:
-    disposition = await _download_disposition(client, db_session, "MyDir")
-    assert disposition == ("attachment; filename=\"MyDir.zip\"; filename*=UTF-8''MyDir.zip")
-
-
 # ---------------------------------------------------------------------------
 # Creation validator reachability (documents why no validator change was needed)
 # ---------------------------------------------------------------------------

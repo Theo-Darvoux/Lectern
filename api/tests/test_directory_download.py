@@ -411,7 +411,9 @@ class TestDownloadDirectoryZipEndpoint:
 
         assert response.status_code == 200
         assert response.headers["content-type"] == "application/zip"
-        assert "MyDir.zip" in response.headers["content-disposition"]
+        assert response.headers["content-disposition"] == (
+            "attachment; filename=\"MyDir.zip\"; filename*=UTF-8''MyDir.zip"
+        )
 
         # Parse the returned ZIP and verify contents
         zf = zipfile.ZipFile(io.BytesIO(response.content))

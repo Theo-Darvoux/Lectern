@@ -44,11 +44,16 @@ def test_pure_number_compares_numerically() -> None:
     assert sorted(items, key=natural_sort_key) == ["2", "20", "100"]
 
 
-def test_cached_sort_key_is_immutable() -> None:
-    """A caller cannot mutate the value retained by the shared cache."""
-    key = natural_sort_key("Chapter 12")
+def test_cached_sort_key_reuses_immutable_tuple() -> None:
+    """Repeated lookups share the immutable tuple retained by the cache."""
+    natural_sort_key.cache_clear()
 
-    assert isinstance(key, tuple)
+    first = natural_sort_key("Chapter 12")
+    second = natural_sort_key("Chapter 12")
+
+    assert first is second
+    assert isinstance(first, tuple)
+    assert natural_sort_key.cache_info().hits == 1
 
 
 def test_content_status_sort_key_order() -> None:

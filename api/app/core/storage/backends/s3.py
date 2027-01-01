@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import base64
 import gzip
 import hashlib
 import inspect
@@ -669,34 +668,6 @@ class S3Backend:
                 await _finish_response_body(s3_body, primary_error=sys.exception())
 
     # presigned URLs
-
-    async def generate_presigned_put(
-        self,
-        file_key: str,
-        content_type: str,
-        ttl: int = 3600,
-        content_length: int | None = None,
-        checksum_sha256: str | None = None,
-    ) -> str:
-        cfg = self._cfg()
-        params: dict[str, Any] = {
-            "Bucket": cfg["bucket"],
-            "Key": file_key,
-            "ContentType": content_type,
-        }
-        if content_length is not None:
-            params["ContentLength"] = content_length
-
-        async with self._client(cfg) as client:
-            if checksum_sha256 is not None:
-                params["ChecksumAlgorithm"] = "SHA256"
-                params["ChecksumSHA256"] = base64.b64encode(bytes.fromhex(checksum_sha256)).decode()
-            url: str = await client.generate_presigned_url(
-                "put_object",
-                Params=params,
-                ExpiresIn=ttl,
-            )
-            return self._rewrite_host(url, cfg)
 
     async def generate_presigned_get(
         self,

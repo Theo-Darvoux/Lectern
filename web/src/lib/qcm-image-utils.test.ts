@@ -41,7 +41,6 @@ describe("qcmImageUrlTransform", () => {
     /^(https?|data):/.test(url) ? url : "";
 
   it("preserves qcmimg: refs the default transform would strip", () => {
-    expect(stripUnknownProtocol("qcmimg:img_abc")).toBe(""); // sanity: default drops it
     expect(qcmImageUrlTransform("qcmimg:img_abc", "src", stripUnknownProtocol)).toBe(
       "qcmimg:img_abc",
     );

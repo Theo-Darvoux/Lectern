@@ -13,7 +13,6 @@ from PIL import Image
 
 from app.core.security.file_security import check_pdf_safety
 from app.core.security.file_security.formats.pdf import (
-    _PDF_DANGEROUS_ACTION_KEYS,
     _apply_pdf_security_strip,
     _walk_page_tree_for_actions,
 )
@@ -214,12 +213,6 @@ class TestCheckPdfSafety:
         p.write_bytes(b"not-a-pdf")
         with pytest.raises(ValueError, match="malformed"):
             check_pdf_safety(p)
-
-
-class TestPdfDangerousActionKeys:
-    def test_flat_keys_present(self):
-        expected = {"/AA", "/Launch", "/SubmitForm", "/ImportData"}
-        assert expected == _PDF_DANGEROUS_ACTION_KEYS
 
 
 class TestWalkPageTreeForActions:

@@ -87,12 +87,6 @@ async def test_download_file_with_hash_optimization(fake_redis_setup, tmp_path):
     from app.core.storage.facade import download_file_with_hash
 
     content = b"optimised streaming content"
-    expected_hash = (
-        "796906960cc00099009960bdcc09bc0096cc00099009960bdcc09bc009600099"  # Not real, mock it
-    )
-    expected_hash = (
-        "6df600cf860df06900cf860df06900cf860df06900cf860df06900cf860df069"  # Still not real
-    )
     import hashlib
 
     expected_hash = hashlib.sha256(content).hexdigest()

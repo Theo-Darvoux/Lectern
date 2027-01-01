@@ -1061,57 +1061,6 @@ async def test_status_does_not_resurrect_cached_clean_after_cancellation(
 
 
 @pytest.mark.asyncio
-async def test_single_part_presigned_completion_rejects_database_cancelled_intent(
-    fake_redis_setup: Any,
-) -> None:
-    from types import SimpleNamespace
-
-    from app.core.common.exceptions import ConflictError
-    from app.routers.upload.presigned import complete_upload
-    from app.schemas.material import UploadCompleteRequest
-
-    upload_id = str(uuid.uuid4())
-    user = SimpleNamespace(id=uuid.uuid4())
-    quarantine_key = f"quarantine/{user.id}/{upload_id}/document.pdf"
-    await fake_redis_setup.set(
-        f"upload:intent:{upload_id}",
-        json.dumps(
-            {
-                "user_id": str(user.id),
-                "upload_id": upload_id,
-                "quarantine_key": quarantine_key,
-                "filename": "document.pdf",
-                "mime_type": "application/pdf",
-                "size": 128,
-            }
-        ),
-    )
-    db = AsyncMock()
-    db.scalar = AsyncMock(return_value="cancelled")
-    _locks, shared_lock = _serialized_lock()
-
-    with (
-        patch("app.routers.upload.presigned.redis_lock", new=shared_lock),
-        patch(
-            "app.routers.upload.presigned.get_object_info",
-            new_callable=AsyncMock,
-        ) as get_object_info,
-    ):
-        with pytest.raises(ConflictError):
-            await complete_upload(
-                UploadCompleteRequest(
-                    upload_id=upload_id,
-                    quarantine_key=quarantine_key,
-                ),
-                user,
-                fake_redis_setup,
-                db,
-            )
-
-    get_object_info.assert_not_awaited()
-
-
-@pytest.mark.asyncio
 async def test_cancellation_rejects_upload_claimed_by_open_pr(
     db_session: AsyncSession,
     fake_redis_setup: Any,
@@ -1291,59 +1240,18 @@ async def test_duplicate_upload_rows_cannot_satisfy_missing_pr_key(
 
 @pytest.mark.asyncio
 async def test_processing_status_database_failure_is_retryable() -> None:
-    repo = UploadWorkerRepository(WorkerContext(redis=AsyncMock(), db_sessionmaker=MagicMock()))
-    with patch(
-        "app.workers.upload.repository._retry_db",
-        new=AsyncMock(side_effect=OSError("database unavailable")),
-    ):
+    session = AsyncMock()
+    session.__aenter__.return_value = session
+    session.execute.side_effect = OSError("database unavailable")
+    session_factory = MagicMock(return_value=session)
+    repo = UploadWorkerRepository(WorkerContext(redis=AsyncMock(), db_sessionmaker=session_factory))
+
+    with patch("app.workers.upload.repository.asyncio.sleep", new_callable=AsyncMock) as sleep:
         with pytest.raises(OSError, match="database unavailable"):
             await repo.update_processing_status("upload-db-outage", "running")
 
-
-@pytest.mark.asyncio
-async def test_status_overrides_stale_clean_after_cancellation(
-    db_session: AsyncSession,
-    fake_redis_setup: Any,
-) -> None:
-    from app.routers.upload.file_status import upload_status
-    from app.schemas.material import UploadStatus
-
-    upload_id = str(uuid.uuid4())
-    user = await _create_user_and_upload(
-        db_session,
-        upload_id=upload_id,
-        quarantine_key=f"quarantine/pending/{upload_id}/document.pdf",
-        size=128,
-    )
-    quarantine_key = f"quarantine/{user.id}/{upload_id}/document.pdf"
-    row = await db_session.scalar(select(Upload).where(Upload.upload_id == upload_id))
-    assert row is not None
-    row.quarantine_key = quarantine_key
-    row.final_key = "cas/cancelled-status"
-    row.status = "cancelled"
-    row.error_detail = "Cancelled by user"
-    row.cas_ref_count = 0
-    await db_session.commit()
-
-    stale_clean = json.dumps(
-        {
-            "upload_id": upload_id,
-            "file_key": quarantine_key,
-            "status": "clean",
-            "detail": "Success",
-            "result": {"file_key": row.final_key, "size": 128, "original_size": 128},
-        }
-    )
-    await fake_redis_setup.set(f"upload:status:{quarantine_key}", stale_clean)
-
-    status = await upload_status(
-        quarantine_key,
-        user,
-        fake_redis_setup,
-        db_session,
-    )
-    assert status.status == UploadStatus.FAILED
-    assert status.result is None
+    assert session.execute.await_count == 3
+    assert [call.args[0] for call in sleep.await_args_list] == [0.5, 1.0]
 
 
 @pytest.mark.asyncio

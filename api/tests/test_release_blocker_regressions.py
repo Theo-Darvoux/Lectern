@@ -129,36 +129,6 @@ async def test_legacy_material_version_never_gets_payload_cas_hash(
     assert mv.cas_sha256 is None
 
 
-@pytest.mark.asyncio
-async def test_usage_counts_soft_deleted_version_inside_revert_grace(
-    db_session: AsyncSession, monkeypatch
-) -> None:
-    monkeypatch.setattr(settings, "pr_revert_grace_days", 7)
-    user = await _create_user(db_session)
-    directory = await _create_directory(db_session, user)
-    material = Material(
-        directory_id=directory.id,
-        title="Revertable",
-        slug="revertable",
-        type="document",
-        author_id=user.id,
-    )
-    db_session.add(material)
-    db_session.add(
-        MaterialVersion(
-            material=material,
-            version_number=1,
-            file_key="materials/revertable/file.txt",
-            file_name="file.txt",
-            file_size=123,
-            file_mime_type="text/plain",
-            deleted_at=datetime.now(UTC),
-        )
-    )
-    await db_session.flush()
-    assert await capacity.get_storage_usage(db_session) == 123
-
-
 class _NoSplitStr(str):
     def splitlines(self, *args, **kwargs):  # type: ignore[no-untyped-def]
         raise AssertionError("splitlines() must not run for oversized diff input")
@@ -182,7 +152,10 @@ def test_text_diff_preflight_skips_split_and_difflib_for_many_lines() -> None:
     assert material_text._TEXT_DIFF_OMITTED in diff
 
 
-@pytest.mark.parametrize("separator", ["\r", "\x85", "\u2028", "\u2029"])
+@pytest.mark.parametrize(
+    "separator",
+    ["\n", "\r", "\r\n", "\v", "\f", "\x1c", "\x1d", "\x1e", "\x85", "\u2028", "\u2029"],
+)
 def test_text_diff_preflight_handles_all_splitlines_separators(separator: str) -> None:
     hostile = _NoSplitStr(f"x{separator}" * (material_text._TEXT_DIFF_MAX_LINES + 1))
     with patch.object(

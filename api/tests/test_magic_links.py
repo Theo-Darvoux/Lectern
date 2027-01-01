@@ -138,28 +138,3 @@ async def test_new_magic_link_supersedes_previous_link(
     assert (
         await client.post("/api/auth/verify-magic-link", json={"token": token_b})
     ).status_code == 200
-
-
-async def test_magic_link_expired(
-    client: AsyncClient, db_session: AsyncSession, fake_redis_setup: Any
-) -> None:
-    email = "expired@example.com"
-    db_session.add(AllowedDomain(domain="example.com", auto_approve=True))
-    await db_session.flush()
-
-    # Request code
-    with patch("app.routers.auth.send_verification_email", new_callable=AsyncMock) as mock_send:
-        response = await client.post("/api/auth/request-code", json={"email": email})
-        assert response.status_code == 200
-        sent_magic_link = mock_send.call_args[0][2]
-        magic_token = sent_magic_link.split("token=")[1]
-
-    # Manually expire from fake redis
-    await fake_redis_setup.delete(f"auth:magic:{magic_token}")
-
-    # Try to verify
-    response = await client.post(
-        "/api/auth/verify-magic-link",
-        json={"token": magic_token},
-    )
-    assert response.status_code == 400

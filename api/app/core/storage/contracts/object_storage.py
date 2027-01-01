@@ -103,14 +103,6 @@ class ObjectStorage(Protocol):
     async def read_object_bytes(self, file_key: str, byte_count: int = ...) -> bytes: ...
     def stream_object(self, file_key: str) -> AbstractAsyncContextManager[Any]: ...
 
-    async def generate_presigned_put(
-        self,
-        file_key: str,
-        content_type: str,
-        ttl: int = 3600,
-        content_length: int | None = None,
-        checksum_sha256: str | None = None,
-    ) -> str: ...
     async def generate_presigned_get(
         self,
         file_key: str,
