@@ -64,12 +64,21 @@ def _integration_config() -> SeaweedFSTestConfig:
             "Set SEAWEEDFS_ALLOW_REMOTE=1 only for a dedicated disposable test service."
         )
 
+    access_key = os.getenv("SEAWEEDFS_TEST_ACCESS_KEY")
+    secret_key = os.getenv("SEAWEEDFS_TEST_SECRET_KEY")
+    if not access_key or not secret_key:
+        pytest.fail(
+            "SEAWEEDFS_TEST_ACCESS_KEY and SEAWEEDFS_TEST_SECRET_KEY must be set: "
+            "the runners generate ephemeral per-run credentials and render the "
+            "mounted S3 config from them; no default is provided"
+        )
+
     endpoint = parsed.netloc
     bucket = f"lectern-it-{uuid.uuid4().hex[:20]}"
     return SeaweedFSTestConfig(
         endpoint=endpoint,
-        access_key=os.getenv("SEAWEEDFS_TEST_ACCESS_KEY", "minioadmin"),
-        secret_key=os.getenv("SEAWEEDFS_TEST_SECRET_KEY", "minioadmin"),
+        access_key=access_key,
+        secret_key=secret_key,
         region=os.getenv("SEAWEEDFS_TEST_REGION", "us-east-1"),
         bucket=bucket,
         use_ssl=parsed.scheme == "https",

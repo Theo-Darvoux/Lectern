@@ -144,7 +144,8 @@ export function useMaterialFile({
                 // the body transparently while keeping the content-encoding header,
                 // causing double-decompression. The /text-content endpoint handles
                 // decompression correctly server-side and returns clean UTF-8 text.
-                const res = await apiRequest(`/materials/${materialId}/text-content`, {
+                const query = fileKey ? `?file_key=${encodeURIComponent(fileKey)}` : "";
+                const res = await apiRequest(`/materials/${materialId}/text-content${query}`, {
                     signal,
                 });
                 let text = await res.text();

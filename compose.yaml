@@ -23,21 +23,18 @@
 #   docker compose up --watch
 # File changes in ./api/app and ./web/src are synced live into the containers.
 
-x-common-env: &common-env
+# Shared by the API and the workers: connection strings, the CAS key-derivation
+# domain (must stay identical across roles or CAS digests diverge), the search
+# index and the sandbox/processing limits. Defaults mirror app/config.py.
+x-shared-env: &shared-env
   ENVIRONMENT: ${ENVIRONMENT:-development}
   DATABASE_URL: ${DATABASE_URL}
   REDIS_URL: ${REDIS_URL}
-  MEILI_URL: ${MEILI_URL}
-  MEILI_MASTER_KEY: ${MEILI_MASTER_KEY}
   SECRET_KEY: ${SECRET_KEY}
-  TRUSTED_PROXY_HOSTS: ${TRUSTED_PROXY_HOSTS:-127.0.0.1,::1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16}
   CAS_HKDF_SALT: ${CAS_HKDF_SALT:-lectern-cas-salt-v1}
   CAS_HKDF_INFO: ${CAS_HKDF_INFO:-lectern-cas-v1}
-  MALWAREBAZAAR_API_KEY: ${MALWAREBAZAAR_API_KEY}
-  EUROOFFICE_JWT_SECRET: ${EUROOFFICE_JWT_SECRET}
-  EUROOFFICE_FILE_TOKEN_SECRET: ${EUROOFFICE_FILE_TOKEN_SECRET}
-  WORKER_ZIP_URL: ${WORKER_ZIP_URL:-}
-  WORKER_ZIP_HMAC_SECRET: ${WORKER_ZIP_HMAC_SECRET:-}
+  MEILI_URL: ${MEILI_URL}
+  MEILI_MASTER_KEY: ${MEILI_MASTER_KEY}
   PROCESSING_ROOT: ${PROCESSING_ROOT:-/var/lib/lectern/processing}
   SANDBOX_MEMORY_LIMIT_MB: ${SANDBOX_MEMORY_LIMIT_MB:-1024}
   SANDBOX_CPU_LIMIT_SECONDS: ${SANDBOX_CPU_LIMIT_SECONDS:-60}
@@ -45,6 +42,85 @@ x-common-env: &common-env
   SANDBOX_PROCESS_LIMIT: ${SANDBOX_PROCESS_LIMIT:-64}
   GLOBAL_MAX_SUBPROCESSES: ${GLOBAL_MAX_SUBPROCESSES:-4}
   MAX_CONCURRENT_IMAGE_OPS: ${MAX_CONCURRENT_IMAGE_OPS:-3}
+
+# API runtime (web-facing): shared base + the API-only secrets and settings.
+# The API keeps env_file for its remaining settings.
+x-common-env: &common-env
+  <<: *shared-env
+  APP_ROLE: api
+  TRUSTED_PROXY_HOSTS: ${TRUSTED_PROXY_HOSTS:-127.0.0.1,::1,10.233.254.10,10.233.255.10}
+  MALWAREBAZAAR_API_KEY: ${MALWAREBAZAAR_API_KEY}
+  EUROOFFICE_JWT_SECRET: ${EUROOFFICE_JWT_SECRET}
+  EUROOFFICE_FILE_TOKEN_SECRET: ${EUROOFFICE_FILE_TOKEN_SECRET}
+  WORKER_ZIP_URL: ${WORKER_ZIP_URL:-}
+  WORKER_ZIP_HMAC_SECRET: ${WORKER_ZIP_HMAC_SECRET:-}
+
+# Worker runtime (least privilege): shared base + every setting the background
+# workers read on their executed paths. No EuroOffice secrets, no delivery HMAC,
+# no SMTP/branding/auth/web-only settings, no bootstrap token. Replaces the broad
+# env_file on the workers so no value outside this list reaches them. Defaults
+# mirror app/config.py; S3 credentials are required (no weak default is shipped).
+# These live here (not in x-shared-env) so the API's env_file override layer is
+# unchanged. Behaviour fields are passed through with their config.py default so
+# a customised deployment keeps its values instead of silently reverting.
+x-worker-env: &worker-env
+  <<: *shared-env
+  APP_ROLE: worker
+  # Object storage: workers read/write CAS + quarantine objects and reconcile
+  # multipart uploads through the S3 backend.
+  STORAGE_BACKEND: ${STORAGE_BACKEND:-r2}
+  S3_ENDPOINT: ${S3_ENDPOINT:-localhost:9000}
+  S3_PUBLIC_ENDPOINT: ${S3_PUBLIC_ENDPOINT:-}
+  S3_ACCESS_KEY: ${S3_ACCESS_KEY:?S3_ACCESS_KEY must be set (see .env.example)}
+  S3_SECRET_KEY: ${S3_SECRET_KEY:?S3_SECRET_KEY must be set (see .env.example)}
+  S3_BUCKET: ${S3_BUCKET:-lectern}
+  S3_REGION: ${S3_REGION:-us-east-1}
+  S3_USE_SSL: ${S3_USE_SSL:-false}
+  S3_USE_ACCELERATE_ENDPOINT: ${S3_USE_ACCELERATE_ENDPOINT:-false}
+  # Capacity accounting and storage reservations (cleanup_uploads, storage_ops).
+  MAX_STORAGE_GB: ${MAX_STORAGE_GB:-10}
+  # Upload validation limits (download/validate stage + file_security formats).
+  MAX_FILE_SIZE_MB: ${MAX_FILE_SIZE_MB:-100}
+  MAX_SVG_SIZE_MB: ${MAX_SVG_SIZE_MB:-5}
+  MAX_IMAGE_SIZE_MB: ${MAX_IMAGE_SIZE_MB:-50}
+  MAX_AUDIO_SIZE_MB: ${MAX_AUDIO_SIZE_MB:-200}
+  MAX_VIDEO_SIZE_MB: ${MAX_VIDEO_SIZE_MB:-500}
+  MAX_DOCUMENT_SIZE_MB: ${MAX_DOCUMENT_SIZE_MB:-200}
+  MAX_OFFICE_SIZE_MB: ${MAX_OFFICE_SIZE_MB:-100}
+  MAX_TEXT_SIZE_MB: ${MAX_TEXT_SIZE_MB:-20}
+  ALLOWED_EXTENSIONS: ${ALLOWED_EXTENSIONS:-}
+  ALLOWED_MIME_TYPES: ${ALLOWED_MIME_TYPES:-}
+  ALLOW_EXTERNAL_DOCUMENT_LINKS: ${ALLOW_EXTERNAL_DOCUMENT_LINKS:-true}
+  # Upload pipeline deadline and resumable/multipart upload behaviour.
+  UPLOAD_PIPELINE_MAX_SECONDS: ${UPLOAD_PIPELINE_MAX_SECONDS:-600}
+  TUS_CHUNK_MIN_BYTES: ${TUS_CHUNK_MIN_BYTES:-5242880}
+  TUS_CHUNK_MAX_BYTES: ${TUS_CHUNK_MAX_BYTES:-104857600}
+  TUS_MAX_SIZE_BYTES: ${TUS_MAX_SIZE_BYTES:-524288000}
+  TUS_MAX_CONCURRENT_PER_USER: ${TUS_MAX_CONCURRENT_PER_USER:-8}
+  TUS_MAX_CONCURRENT_GLOBAL: ${TUS_MAX_CONCURRENT_GLOBAL:-8}
+  ENABLE_PRESIGNED_MULTIPART: ${ENABLE_PRESIGNED_MULTIPART:-true}
+  DIRECT_UPLOAD_THRESHOLD_MB: ${DIRECT_UPLOAD_THRESHOLD_MB:-10}
+  # Pull-request retention and limits (cleanup_uploads, storage liveness).
+  PR_EXPIRY_DAYS: ${PR_EXPIRY_DAYS:-7}
+  PR_REVERT_GRACE_DAYS: ${PR_REVERT_GRACE_DAYS:-7}
+  PR_MAX_OPS_STUDENT: ${PR_MAX_OPS_STUDENT:-50}
+  PR_MAX_OPS_STAFF: ${PR_MAX_OPS_STAFF:-500}
+  PR_MAX_ATTACHMENTS_PER_MATERIAL: ${PR_MAX_ATTACHMENTS_PER_MATERIAL:-50}
+  PR_MAX_OPEN_PER_USER: ${PR_MAX_OPEN_PER_USER:-5}
+  # Thumbnail generation (recalculate_thumbnail, post-scan render).
+  THUMBNAIL_QUALITY: ${THUMBNAIL_QUALITY:-85}
+  THUMBNAIL_SIZE_PX: ${THUMBNAIL_SIZE_PX:-640}
+  # Malware scanning (YARA + optional MalwareBazaar lookups).
+  MALWARE_SCAN_ENABLED: ${MALWARE_SCAN_ENABLED:-true}
+  YARA_RULES_DIR: ${YARA_RULES_DIR:-yara_rules}
+  YARA_SCAN_TIMEOUT: ${YARA_SCAN_TIMEOUT:-60}
+  MALWAREBAZAAR_API_KEY: ${MALWAREBAZAAR_API_KEY:-}
+  MALWAREBAZAAR_URL: ${MALWAREBAZAAR_URL:-https://mb-api.abuse.ch/api/v1/}
+  MALWAREBAZAAR_TIMEOUT: ${MALWAREBAZAAR_TIMEOUT:-5}
+  MALWAREBAZAAR_FAIL_CLOSED: ${MALWAREBAZAAR_FAIL_CLOSED:-false}
+  # Observability (workers run setup_telemetry at startup).
+  OTEL_ENDPOINT: ${OTEL_ENDPOINT:-}
+  OTEL_INSECURE: ${OTEL_INSECURE:-false}
 
 x-worker-base: &worker-base
   restart: unless-stopped
@@ -241,8 +317,7 @@ services:
       target: worker
     image: ghcr.io/theo-darvoux/lectern/worker:latest
     command: arq app.workers.settings.WorkerSettings
-    env_file: ${RUNTIME_ENV_FILE:-.env}
-    environment: *common-env
+    environment: *worker-env
     deploy:
       resources:
         limits:
@@ -262,9 +337,8 @@ services:
       target: worker
     image: ghcr.io/theo-darvoux/lectern/worker:latest
     command: arq app.workers.settings.UploadFastWorkerSettings
-    env_file: ${RUNTIME_ENV_FILE:-.env}
     environment:
-      <<: *common-env
+      <<: *worker-env
       WORKER_FAST_MAX_JOBS: ${WORKER_FAST_MAX_JOBS:-4}
     deploy:
       replicas: ${WORKER_FAST_REPLICAS:-1}
@@ -286,9 +360,8 @@ services:
       target: worker
     image: ghcr.io/theo-darvoux/lectern/worker:latest
     command: arq app.workers.settings.UploadSlowWorkerSettings
-    env_file: ${RUNTIME_ENV_FILE:-.env}
     environment:
-      <<: *common-env
+      <<: *worker-env
       WORKER_SLOW_MAX_JOBS: ${WORKER_SLOW_MAX_JOBS:-2}
     deploy:
       replicas: ${WORKER_SLOW_REPLICAS:-1}
@@ -358,9 +431,10 @@ services:
     profiles: [ eurooffice ]
     # Pinned so upgrades are deliberate; bump EUROOFFICE_IMAGE to update.
     # Stay on v9.3.4 until Euro-Office/DocumentServer#415 is fixed: from v9.3.5
-    # the converter binaries need a CPU newer than baseline x86-64 and fail
-    # with "CPU ISA level is lower than required" on generic VM CPU models, so
-    # no document opens (fonts are never generated, conversions fail).
+    # through v9.3.10 the converter binaries need a CPU newer than baseline
+    # x86-64 and fail with "CPU ISA level is lower than required" on generic
+    # VM CPU models, so no document opens (fonts are never generated,
+    # conversions fail). The issue is still open; a fix is planned upstream.
     image: ${EUROOFFICE_IMAGE:-ghcr.io/euro-office/documentserver:v9.3.4}
     container_name: lectern-eurooffice-1
     restart: unless-stopped
@@ -417,8 +491,10 @@ services:
       timeout: 5s
       retries: 3
     networks:
-      - frontend
-      - backend
+      frontend:
+        ipv4_address: ${LECTERN_NGINX_FRONTEND_IP:-10.233.255.10}
+      backend:
+        ipv4_address: ${LECTERN_NGINX_BACKEND_IP:-10.233.254.10}
     deploy:
       resources:
         limits:
@@ -434,15 +510,23 @@ services:
     image: ${SEAWEEDFS_IMAGE:-chrislusf/seaweedfs:4.29}
     networks:
       - backend
+    # -ip.bind stays 0.0.0.0 inside the container: the api, nginx and
+    # seaweedfs-setup containers reach the gateway over the backend network.
+    # Only the host publication below is restricted.
     command: >
       server -dir=/data -ip.bind=0.0.0.0 -master.volumeSizeLimitMB=1024 -s3 -s3.config=/etc/seaweedfs/s3.json
     volumes:
       - seaweedfs_data:/data
-      - ./infra/docker/seaweedfs/s3.json:/etc/seaweedfs/s3.json:ro
+    configs:
+      # Rendered by Compose from S3_ACCESS_KEY/S3_SECRET_KEY (top-level configs
+      # block below): no credential is stored in the repository.
+      - source: seaweedfs-dev-s3
+        target: /etc/seaweedfs/s3.json
     ports:
-      - "8333:8333"
-      - "8888:8888"
-      - "9333:9333"
+      # S3 gateway only, loopback-only: host-run tools and tests (docs/setup.md,
+      # "API without Docker") reach it at 127.0.0.1:8333. The filer (8888) and
+      # master (9333) admin interfaces are no longer published on the host.
+      - "127.0.0.1:8333:8333"
     healthcheck:
       test: [ "CMD-SHELL", "wget -q -O /dev/null http://localhost:9333/cluster/healthz || exit 1" ]
       interval: 5s
@@ -467,8 +551,8 @@ services:
       - ./infra/docker/seaweedfs/setup.sh:/setup.sh:ro
     command: /setup.sh
     environment:
-      S3_ACCESS_KEY: ${S3_ACCESS_KEY:-minioadmin}
-      S3_SECRET_KEY: ${S3_SECRET_KEY:-minioadmin}
+      S3_ACCESS_KEY: ${S3_ACCESS_KEY:?S3_ACCESS_KEY must be set (see .env.example)}
+      S3_SECRET_KEY: ${S3_SECRET_KEY:?S3_SECRET_KEY must be set (see .env.example)}
       S3_BUCKET: ${S3_BUCKET:-lectern}
       S3_REGION: ${S3_REGION:-us-east-1}
 
@@ -585,8 +669,8 @@ services:
       S3_ENDPOINT: ${S3_ENDPOINT:-seaweedfs:8333}
       S3_USE_SSL: ${S3_USE_SSL:-false}
       S3_REGION: ${S3_REGION:-us-east-1}
-      S3_ACCESS_KEY: ${S3_ACCESS_KEY:-minioadmin}
-      S3_SECRET_KEY: ${S3_SECRET_KEY:-minioadmin}
+      S3_ACCESS_KEY: ${S3_ACCESS_KEY:?S3_ACCESS_KEY must be set (see .env.example)}
+      S3_SECRET_KEY: ${S3_SECRET_KEY:?S3_SECRET_KEY must be set (see .env.example)}
       S3_BUCKET: ${S3_BUCKET:-lectern}
     ports:
       - "127.0.0.1:${SELFHOST_WORKER_HOST_PORT:-8788}:8788"
@@ -616,7 +700,41 @@ services:
 
 networks:
   frontend:
+    ipam:
+      config:
+        - subnet: ${LECTERN_FRONTEND_SUBNET:-10.233.255.0/24}
   backend:
+    ipam:
+      config:
+        - subnet: ${LECTERN_BACKEND_SUBNET:-10.233.254.0/24}
+
+configs:
+  seaweedfs-dev-s3:
+    # Dev SeaweedFS S3 identities, rendered by Compose from the environment so
+    # the gateway accepts exactly the credentials the api, workers,
+    # seaweedfs-setup and selfhost-worker use. No weak default is shipped:
+    # generate strong values with `openssl rand -hex 32` and set them in .env.
+    # Production renders /opt/seaweedfs/s3.json from s3.json.template at deploy
+    # time instead (see docs/r2-to-seaweedfs-migration.md).
+    content: |
+      {
+        "identities": [
+          {
+            "name": "lectern",
+            "credentials": [
+              {
+                "accessKey": "${S3_ACCESS_KEY:?S3_ACCESS_KEY must be set (see .env.example)}",
+                "secretKey": "${S3_SECRET_KEY:?S3_SECRET_KEY must be set (see .env.example)}"
+              }
+            ],
+            "actions": ["Admin", "Read", "Write", "List", "Tagging"]
+          },
+          {
+            "name": "anonymous",
+            "actions": ["Read:${S3_BUCKET:-lectern}/branding"]
+          }
+        ]
+      }
 
 volumes:
   postgres_data:

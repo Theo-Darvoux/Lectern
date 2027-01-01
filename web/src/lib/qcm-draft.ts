@@ -1,5 +1,6 @@
 import { apiFetch } from "@/lib/api-client";
 import { MIME_QCM } from "@/lib/file-utils";
+import { fetchQcmLimits } from "@/lib/qcm-limits";
 import type { QCMFile } from "@/lib/qcm-types";
 import { validateQCMFile } from "@/lib/qcm-utils";
 
@@ -35,6 +36,6 @@ export async function stageQcmFile(qcm: QCMFile, title: string) {
 /** Read back a QCM saved to the draft. */
 export async function fetchStagedQcm(fileKey: string): Promise<QCMFile> {
   const data = await apiFetch<unknown>(`/qcm/staged?file_key=${encodeURIComponent(fileKey)}`);
-  if (!validateQCMFile(data)) throw new Error("Invalid QCM file format");
+  if (!validateQCMFile(data, await fetchQcmLimits())) throw new Error("Invalid QCM file format");
   return data as QCMFile;
 }

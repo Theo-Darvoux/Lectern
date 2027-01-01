@@ -1,70 +1,23 @@
 import { Project, Node } from "ts-morph";
 import * as fs from "fs";
 import * as path from "path";
+import {
+  findDuplicateKeys,
+  findKeyDifferences,
+  findPlaceholderMismatches,
+  getFlatKeys,
+  hasBlockingIssues,
+} from "./check-i18n-utils";
 
-const MESSAGES_DIR = "messages";
+const MESSAGES_DIR = process.env.I18N_MESSAGES_DIR ?? "messages";
 const EN_PATH = path.join(MESSAGES_DIR, "en.json");
 const FR_PATH = path.join(MESSAGES_DIR, "fr.json");
 
-function getFlatKeys(obj: Record<string, unknown>, prefix = ""): Map<string, string> {
-  const keys = new Map<string, string>();
-  for (const key in obj) {
-    const fullKey = prefix ? `${prefix}.${key}` : key;
-    if (typeof obj[key] === "object" && obj[key] !== null && !Array.isArray(obj[key])) {
-      const subKeys = getFlatKeys(obj[key] as Record<string, unknown>, fullKey);
-      subKeys.forEach((v, k) => keys.set(k, v));
-    } else if (typeof obj[key] === "string") {
-      keys.set(fullKey, obj[key] as string);
-    }
-  }
-  return keys;
-}
-
 function findDuplicates(filePath: string): string[] {
   const content = fs.readFileSync(filePath, "utf-8");
-  const lines = content.split("\n");
-  const duplicates: string[] = [];
-  const stack: Set<string>[] = [new Set()];
-  
-  for (let i = 0; i < lines.length; i++) {
-    const line = lines[i].trim();
-    if (line.includes("{")) stack.push(new Set());
-    if (line.includes("}")) stack.pop();
-    
-    const match = line.match(/^"([^"]+)":/);
-    if (match) {
-      const key = match[1];
-      const currentScope = stack[stack.length - 1];
-      if (currentScope && currentScope.has(key)) {
-        duplicates.push(`${filePath}:${i + 1} -> Duplicate key: "${key}"`);
-      }
-      currentScope?.add(key);
-    }
-  }
-  return duplicates;
-}
-
-function extractPlaceholders(text: string): string[] {
-  const placeholders = new Set<string>();
-  let depth = 0;
-  for (let i = 0; i < text.length; i++) {
-    const char = text[i];
-    if (char === "{") {
-      depth++;
-      if (depth === 1) {
-        let j = i + 1;
-        let varName = "";
-        while (j < text.length && text[j] !== "}" && text[j] !== "," && text[j] !== " ") {
-          varName += text[j];
-          j++;
-        }
-        if (varName && varName !== "#") placeholders.add(varName);
-      }
-    } else if (char === "}") {
-      depth--;
-    }
-  }
-  return Array.from(placeholders).sort();
+  return findDuplicateKeys(content).map(
+    (d) => `${filePath}:${d.line} -> Duplicate key: "${d.key}"`,
+  );
 }
 
 function unwrapAssertions(node: Node): Node {
@@ -144,8 +97,7 @@ if (enDuplicates.length > 0 || frDuplicates.length > 0) {
 }
 
 console.log(`\n\x1b[1m--- 2. Key Consistency ---\x1b[0m`);
-const missingInFr = enKeys.filter(k => !frMap.has(k));
-const extraInFr = Array.from(frMap.keys()).filter(k => !enMap.has(k));
+const { missingInFr, extraInFr } = findKeyDifferences(enMap, frMap);
 
 if (missingInFr.length > 0) {
   console.error(`\x1b[31m❌ Missing in fr.json (${missingInFr.length}):\x1b[0m`);
@@ -160,21 +112,13 @@ if (extraInFr.length > 0) {
 }
 
 console.log(`\n\x1b[1m--- 3. Placeholder Consistency ---\x1b[0m`);
-let placeholderErrors = 0;
-enMap.forEach((enVal, key) => {
-    const frVal = frMap.get(key);
-    if (frVal) {
-        const enPlaceholders = extractPlaceholders(enVal);
-        const frPlaceholders = extractPlaceholders(frVal);
-        if (enPlaceholders.join(",") !== frPlaceholders.join(",")) {
-            placeholderErrors++;
-            console.error(`\x1b[31m❌ Mismatch in "${key}":\x1b[0m`);
-            console.error(`   EN: ${enVal} (\x1b[36m${enPlaceholders.join(", ") || "none"}\x1b[0m)`);
-            console.error(`   FR: ${frVal} (\x1b[36m${frPlaceholders.join(", ") || "none"}\x1b[0m)`);
-        }
-    }
-});
-if (placeholderErrors === 0) console.log(`\x1b[32m✅ All placeholders match between languages\x1b[0m`);
+const placeholderMismatches = findPlaceholderMismatches(enMap, frMap);
+for (const m of placeholderMismatches) {
+    console.error(`\x1b[31m❌ Mismatch in "${m.key}":\x1b[0m`);
+    console.error(`   EN: ${m.en} (\x1b[36m${m.enPlaceholders.join(", ") || "none"}\x1b[0m)`);
+    console.error(`   FR: ${m.fr} (\x1b[36m${m.frPlaceholders.join(", ") || "none"}\x1b[0m)`);
+}
+if (placeholderMismatches.length === 0) console.log(`\x1b[32m✅ All placeholders match between languages\x1b[0m`);
 
 console.log(`\n\x1b[1m--- 4. Code Usage Scan ---\x1b[0m`);
 
@@ -492,4 +436,15 @@ if (dynamicUsages.length > 0) {
 }
 
 
+const blocking = hasBlockingIssues({
+  duplicates: enDuplicates.length + frDuplicates.length,
+  missingInFr: missingInFr.length,
+  placeholderMismatches: placeholderMismatches.length,
+  missingKeys: missingKeys.size,
+});
+
 console.log(`\nScan complete.`);
+if (blocking) {
+  console.error(`\x1b[31m❌ Blocking i18n issues found (see above); exiting with code 1.\x1b[0m`);
+  process.exitCode = 1;
+}

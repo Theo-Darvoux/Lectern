@@ -1,38 +1,39 @@
 # Production overlay: docker compose -f compose.yaml -f compose.prod.yaml up -d
 # Images are built and pushed to GHCR by .github/workflows/release.yml.
-# IMAGE_TAG defaults to latest; pin a release with IMAGE_TAG=sha-<commit>.
+# IMAGE_TAG is required: copy the immutable sha-<commit> tag from the release
+# workflow summary (or the GitHub Release notes for alpha-* tags). No latest default.
 services:
   # Only the other containers reach the database.
   postgres:
     ports: !reset []
 
   api:
-    image: ghcr.io/theo-darvoux/lectern/api:${IMAGE_TAG:-latest}
+    image: ghcr.io/theo-darvoux/lectern/api:${IMAGE_TAG:?IMAGE_TAG must be set to an immutable sha-<commit> tag}
     build: !reset null
     environment:
       ENVIRONMENT: production
     command: gunicorn app.main:app -w 4 -k app.core.http.gunicorn_worker.RecyclingUvicornWorker -b 0.0.0.0:8000 --timeout 60 --keep-alive 5 --max-requests 2000 --max-requests-jitter 200 --preload
 
   worker:
-    image: ghcr.io/theo-darvoux/lectern/worker:${IMAGE_TAG:-latest}
+    image: ghcr.io/theo-darvoux/lectern/worker:${IMAGE_TAG:?IMAGE_TAG must be set to an immutable sha-<commit> tag}
     build: !reset null
     environment:
       ENVIRONMENT: production
 
   worker-fast:
-    image: ghcr.io/theo-darvoux/lectern/worker:${IMAGE_TAG:-latest}
+    image: ghcr.io/theo-darvoux/lectern/worker:${IMAGE_TAG:?IMAGE_TAG must be set to an immutable sha-<commit> tag}
     build: !reset null
     environment:
       ENVIRONMENT: production
 
   worker-slow:
-    image: ghcr.io/theo-darvoux/lectern/worker:${IMAGE_TAG:-latest}
+    image: ghcr.io/theo-darvoux/lectern/worker:${IMAGE_TAG:?IMAGE_TAG must be set to an immutable sha-<commit> tag}
     build: !reset null
     environment:
       ENVIRONMENT: production
 
   web:
-    image: ghcr.io/theo-darvoux/lectern/web:${IMAGE_TAG:-latest}
+    image: ghcr.io/theo-darvoux/lectern/web:${IMAGE_TAG:?IMAGE_TAG must be set to an immutable sha-<commit> tag}
     build: !reset null
     # null restores the runner image's CMD (node server.js). [] would clear it.
     command: null
@@ -53,7 +54,7 @@ services:
           memory: 128M
 
   selfhost-worker:
-    image: ghcr.io/theo-darvoux/lectern/selfhost-worker:${IMAGE_TAG:-latest}
+    image: ghcr.io/theo-darvoux/lectern/selfhost-worker:${IMAGE_TAG:?IMAGE_TAG must be set to an immutable sha-<commit> tag}
     build: !reset null
     environment:
       S3_ENDPOINT: ${SELFHOST_WORKER_S3_ENDPOINT:-seaweedfs-s3:8333}

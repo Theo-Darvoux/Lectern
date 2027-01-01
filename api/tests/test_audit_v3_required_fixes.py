@@ -4,6 +4,7 @@ import asyncio
 import io
 import subprocess
 import time
+from collections.abc import Iterator
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -21,6 +22,29 @@ from app.core.security.sandbox import (
     async_sandboxed_run,
 )
 from tests.image_helpers import strip_image_metadata
+
+
+@pytest.fixture(autouse=True)
+def _isolate_redis_unavailable_cooldown() -> Iterator[None]:
+    """Keep the production Redis circuit-breaker cooldown module-local.
+
+    `_get_concurrency_guard` records a monotonic deadline in the module-global
+    `_redis_unavailable_until` when Redis is unavailable. Left behind, that 5 s
+    cooldown makes unrelated production-guard tests fail depending on execution
+    order (this module's circuit test runs first, a later guard test then raises
+    RedisSemaphoreUnavailableError before reaching storage). Each test starts
+    from a cleared cooldown and the prior state is restored afterwards.
+    """
+    from app.core.security.file_security import _concurrency
+
+    cooldown = _concurrency._redis_unavailable_until
+    snapshot = dict(cooldown)
+    cooldown.clear()
+    try:
+        yield
+    finally:
+        cooldown.clear()
+        cooldown.update(snapshot)
 
 
 # =============================================================================

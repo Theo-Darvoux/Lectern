@@ -55,7 +55,11 @@ from app.core.database.redis_locks import (
     redis_semaphore,
 )
 from app.core.media.mimetypes import MimeRegistry, detect_upload_mime
-from app.core.storage.capacity import release_storage_reservation, reserve_storage_limit
+from app.core.storage.capacity import (
+    release_storage_reservation,
+    renew_storage_reservation,
+    reserve_storage_limit,
+)
 from app.core.storage.facade import (
     abort_multipart_upload,
     create_multipart_upload,
@@ -186,6 +190,10 @@ async def _finalize_tus_upload(
                 }
             ),
         )
+
+    await renew_storage_reservation(
+        total_length, state["upload_id"], redis, db, ttl_seconds=TUS_STATE_TTL
+    )
 
     if state.get("multipart_completed") != "1":
         try:
@@ -584,6 +592,10 @@ async def _tus_patch_admitted(
                             await redis.hset(tus_state_key(tus_id_str), "sniffed", "1")  # type: ignore[misc]
 
                 await _ensure_upload_active(state, redis, db)
+
+                await renew_storage_reservation(
+                    total_length, state["upload_id"], redis, db, ttl_seconds=TUS_STATE_TTL
+                )
 
                 if chunk_size == 0:
                     if current_offset == total_length:

@@ -214,6 +214,10 @@ async def test_tus_head_finalization_and_delete_are_serialized_cancellation_wins
         patch("app.routers.tus.abort_multipart_upload", new_callable=AsyncMock),
         patch("app.routers.tus.delete_object", new_callable=AsyncMock) as delete_object,
         patch("app.routers.tus.release_storage_reservation", new_callable=AsyncMock),
+        # This serialization test injects a state with no capacity reservation and a
+        # fully mocked db that cannot compute the storage usage; the capacity
+        # revalidation is out of its scope.
+        patch("app.routers.tus.renew_storage_reservation", new_callable=AsyncMock),
     ):
         head_task = asyncio.create_task(tus_head(uuid.UUID(tus_id), user, fake_redis_setup, db))
         await asyncio.wait_for(enqueue_entered.wait(), timeout=2)
@@ -566,7 +570,6 @@ async def test_worker_cancellation_after_publish_blocks_clean_and_post_scan() ->
         ),
         patch("app.workers.upload.pipeline.run_bazaar_check", new=AsyncMock()),
         patch("app.core.database.redis.arq_pool", arq_pool),
-        patch("app.config.settings.bazaar_async_enabled", False),
     ):
         with pytest.raises(UploadError, match="cancelled"):
             await pipeline._fast_finalize_and_enqueue_post_scan()

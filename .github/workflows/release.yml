@@ -57,23 +57,32 @@ jobs:
           cache-from: type=gha,scope=${{ matrix.image }}
           cache-to: type=gha,scope=${{ matrix.image }},mode=max
 
-  # Moves `latest` (or the release tag) once every image exists, so a failed build
-  # never leaves the images on two different versions.
-  tag:
+  # Publishes the deployment manifest once every immutable image exists. No
+  # mutable tag is ever moved onto the images: a failed build cannot leave the
+  # registry on two versions, and production pins IMAGE_TAG explicitly.
+  release:
     needs: build
     runs-on: ubuntu-latest
     permissions:
-      packages: write
+      contents: write
     steps:
-      - uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4.6.0
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-      - env:
-          TAG: ${{ github.ref_type == 'tag' && github.ref_name || 'latest' }}
+      - name: Write the deployment manifest to the workflow summary
         run: |
-          for image in api worker web selfhost-worker; do
-            name="ghcr.io/theo-darvoux/lectern/$image"
-            docker buildx imagetools create --tag "$name:$TAG" "$name:sha-$GITHUB_SHA"
-          done
+          {
+            echo '## Deployment manifest'
+            echo ''
+            echo 'Copy this exact line into `.env` on the server, then pull and up:'
+            echo ''
+            echo '```'
+            echo 'IMAGE_TAG=sha-${{ github.sha }}'
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Publish the GitHub Release for alpha-* tags
+        if: github.ref_type == 'tag' && startsWith(github.ref_name, 'alpha-')
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          gh release create "${{ github.ref_name }}" \
+            --title "${{ github.ref_name }}" \
+            --notes "Deploy the immutable tag shared by api, worker, web and selfhost-worker: IMAGE_TAG=sha-${{ github.sha }}. Rollback stays conditioned on migrations, see docs/setup.md."

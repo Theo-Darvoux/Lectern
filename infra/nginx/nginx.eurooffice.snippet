@@ -56,7 +56,10 @@ location ~* ^/(eurooffice/)?(\d+\.\d+\.\d+[\.-][a-zA-Z0-9]+/)?(doc|coauthoring)/
     proxy_send_timeout 300s;
 }
 
-# 3. General EuroOffice Document Server — serves JS API and editor assets
+# 3. General EuroOffice Document Server — serves JS API and editor assets.
+# Gzip and buffering stay enabled (inherited from the http block): the editor
+# bundles are several MB of JS/CSS and compress ~10x. No proxy_cache here —
+# api.js changes between Document Server versions and the URL is not versioned.
 location /eurooffice/ {
     set $eurooffice_upstream http://eurooffice;
     rewrite ^/eurooffice/(.*)$ /$1 break;
@@ -69,9 +72,6 @@ location /eurooffice/ {
     proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
     proxy_set_header X-Forwarded-Proto $http_x_forwarded_proto;
     proxy_set_header X-Forwarded-Host $host;
-    proxy_buffering off;
-    proxy_cache off;
-    gzip off;
     proxy_read_timeout 300s;
     proxy_send_timeout 300s;
 
@@ -90,6 +90,9 @@ location /eurooffice/ {
 }
 
 # 4. Versioned build paths (for absolute requests like /9.2.1-hash/web-apps/...)
+# The version hash is in the URL, so these assets are immutable: safe to cache
+# in nginx. Buffering lets nginx absorb the upstream response at full speed and
+# release the Document Server connection before sending to a slow client.
 location ~* ^/(\d+\.\d+\.\d+[\.-][a-zA-Z0-9]+)/ {
     set $eurooffice_upstream http://eurooffice;
     proxy_pass $eurooffice_upstream;
@@ -100,6 +103,12 @@ location ~* ^/(\d+\.\d+\.\d+[\.-][a-zA-Z0-9]+)/ {
     proxy_set_header X-Real-IP $remote_addr;
     proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
     proxy_set_header X-Forwarded-Proto $http_x_forwarded_proto;
+
+    proxy_cache eurooffice_versioned;
+    proxy_cache_valid 200 7d;
+    proxy_cache_lock on;
+    proxy_cache_use_stale error timeout updating;
+    proxy_cache_background_update on;
 
     # Successes keep the document server's caching; errors are never cached
     # (see the $eurooffice_cache_control map). Any add_header here stops the
@@ -112,7 +121,10 @@ location ~* ^/(\d+\.\d+\.\d+[\.-][a-zA-Z0-9]+)/ {
     add_header Referrer-Policy "strict-origin-when-cross-origin" always;
 }
 
-# 5. Absolute asset paths (requested by the editor JS)
+# 5. Absolute asset paths (requested by the editor JS).
+# Buffering enabled so nginx absorbs upstream responses at full speed.
+# No proxy_cache: these URLs carry no version hash, so a cached response
+# would go stale after a Document Server upgrade.
 location ~* ^/(cache|web-apps|sdkjs|sdkjs-plugins|fonts|dictionaries|meta|printfile)/ {
     set $eurooffice_upstream http://eurooffice;
     proxy_pass $eurooffice_upstream;

@@ -21,6 +21,7 @@ from aiobotocore.config import AioConfig
 from app.config import settings
 from app.core.common.constants import MAGIC_HEADER_SIZE
 from app.core.security.async_utils import shielded_await, shielded_to_thread
+from app.core.storage.content_disposition import ascii_filename_fallback
 from app.core.storage.contracts.object_storage import BackendQuirks
 from app.core.storage.delivery import get_delivery
 
@@ -733,7 +734,7 @@ class S3Backend:
         }
 
         if filename:
-            ascii_safe = filename.encode("ascii", "replace").decode()
+            ascii_safe = ascii_filename_fallback(filename)
             utf8_encoded = quote(filename)
             disposition = "attachment" if force_download else "inline"
             params["ResponseContentDisposition"] = (

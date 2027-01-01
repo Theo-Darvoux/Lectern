@@ -16,6 +16,7 @@ import re
 import uuid
 from datetime import UTC, datetime, timedelta
 from typing import Annotated, Any
+from urllib.parse import quote
 
 from defusedxml import ElementTree
 from fastapi import APIRouter, Depends, HTTPException, UploadFile
@@ -32,10 +33,12 @@ from app.core.database.redis import redis_client
 from app.core.media.mimetypes import QCM_MIME_TYPE
 from app.core.security.cas import hmac_cas_key
 from app.core.storage.capacity import release_storage_reservation, reserve_storage_limit
+from app.core.storage.content_disposition import ascii_filename_fallback
 from app.core.storage.facade import read_full_object
 from app.core.storage.facade import upload_file as storage_upload_file
 from app.core.storage.liveness import acquire_storage_lifecycle_xact_lock
 from app.dependencies.auth import CurrentUser
+from app.dependencies.database import CommittedDb
 from app.dependencies.rate_limit import rate_limit_uploads
 from app.models.cas_staging_claim import CasStagingClaim
 from app.models.user import User
@@ -56,7 +59,9 @@ router = APIRouter(prefix="/api/qcm", tags=["qcm"])
 # Configuration
 # ---------------------------------------------------------------------------
 
-# Embedded image limits (kept in sync with the web client's qcm-types constants).
+# Embedded image limits. GET /api/qcm/limits exposes every enforced limit to
+# clients; the web client's qcm-types constants are only a fallback that must
+# match these defaults.
 QCM_MAX_IMAGE_CHARS: int = int(os.environ.get("QCM_MAX_IMAGE_CHARS", "500000"))
 QCM_MAX_BYTES = 20 * 1024 * 1024
 MOODLE_XML_MAX_BYTES = 10 * 1024 * 1024
@@ -267,9 +272,16 @@ class QCMStageResponse(BaseModel):
 
 @router.get("/limits")
 async def get_qcm_limits() -> dict[str, Any]:
+    """Return every QCM limit the API enforces on staged files.
+
+    Clients validate against this DTO instead of hard-coded defaults. There is
+    deliberately no chapter entry: the API enforces no chapter-count limit.
+    """
     return {
         "max_questions_per_qcm": QCM_MAX_QUESTIONS,
         "max_answers_per_question": QCM_MAX_ANSWERS_PER_QUESTION,
+        "max_images_per_qcm": QCM_MAX_IMAGES,
+        "max_image_chars": QCM_MAX_IMAGE_CHARS,
     }
 
 
@@ -300,7 +312,7 @@ async def get_staged_qcm(
 async def stage_qcm(
     body: QCMStageRequest,
     user: CurrentUser,
-    db: Annotated[AsyncSession, Depends(get_db)],
+    db: CommittedDb,
     _: Annotated[None, Depends(rate_limit_uploads)] = None,
 ) -> QCMStageResponse:
     """Validate a QCM JSON structure, write it to the CAS, and return the file key.
@@ -403,10 +415,18 @@ async def export_moodle_xml(
 
     xml_bytes = generate_moodle_xml(qcm_data)
 
+    # The slug above still allows non-latin-1 word characters (\w is Unicode),
+    # which Starlette cannot encode into a header value (latin-1). Carry the
+    # exact name in filename* and a quoted-string-safe ASCII fallback in
+    # filename, like the other download routes.
+    disposition = (
+        f'attachment; filename="{ascii_filename_fallback(filename)}"; '
+        f"filename*=UTF-8''{quote(filename, safe='')}"
+    )
     return Response(
         content=xml_bytes,
         media_type="application/xml",
-        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+        headers={"Content-Disposition": disposition},
     )
 
 

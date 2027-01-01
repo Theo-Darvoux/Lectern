@@ -130,8 +130,14 @@ function loadImageElement(file: File): Promise<HTMLImageElement> {
  * Validate, downscale and re-encode an image file into a `data:` URL suitable
  * for embedding in a QCM. PNG/transparent sources keep PNG; everything else is
  * encoded as JPEG, dropping quality as needed to stay under the size cap.
+ *
+ * `maxChars` is the server's per-image data-URL limit (from GET /api/qcm/limits);
+ * it defaults to the documented fallback matching the API default.
  */
-export async function processQcmImageFile(file: File): Promise<string> {
+export async function processQcmImageFile(
+  file: File,
+  maxChars: number = QCM_IMAGE_MAX_CHARS,
+): Promise<string> {
   if (!file.type.startsWith("image/")) throw new QcmImageError("not-image");
 
   const img = await loadImageElement(file);
@@ -152,16 +158,16 @@ export async function processQcmImageFile(file: File): Promise<string> {
   let dataUrl = canvas.toDataURL(keepPng ? "image/png" : "image/jpeg", 0.85);
 
   // PNG that overflows the budget falls back to JPEG.
-  if (dataUrl.length > QCM_IMAGE_MAX_CHARS && keepPng) {
+  if (dataUrl.length > maxChars && keepPng) {
     dataUrl = canvas.toDataURL("image/jpeg", 0.85);
   }
   // Step quality down until it fits.
   let quality = 0.85;
-  while (dataUrl.length > QCM_IMAGE_MAX_CHARS && quality > 0.4) {
+  while (dataUrl.length > maxChars && quality > 0.4) {
     quality -= 0.15;
     dataUrl = canvas.toDataURL("image/jpeg", quality);
   }
-  if (dataUrl.length > QCM_IMAGE_MAX_CHARS) throw new QcmImageError("too-large");
+  if (dataUrl.length > maxChars) throw new QcmImageError("too-large");
 
   return dataUrl;
 }

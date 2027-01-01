@@ -27,6 +27,7 @@ def test_production_compose_is_accepted_by_the_real_compose_cli(tmp_path: Path) 
     env = {
         **os.environ,
         "RUNTIME_ENV_FILE": str(runtime_env),
+        "IMAGE_TAG": "sha-compose-policy",
         "EUROOFFICE_JWT_SECRET": "compose-policy-test",
         "WORKER_ZIP_HMAC_SECRET": "compose-hmac-test-secret",
         "S3_ACCESS_KEY": "compose-access-key",
@@ -81,6 +82,11 @@ def test_production_compose_is_accepted_by_the_real_compose_cli(tmp_path: Path) 
             "host_ip": "127.0.0.1",
         }
     ]
+    # IMAGE_TAG is required and immutable: every rendered image carries the tag.
+    for service in ("api", "worker", "web", "selfhost-worker"):
+        assert config["services"][service]["image"] == (
+            f"ghcr.io/theo-darvoux/lectern/{service}:sha-compose-policy"
+        )
 
 
 def test_production_master_restore_guards_numeric_volume_id_monotonicity() -> None:
@@ -117,10 +123,13 @@ def test_production_overlay_forces_hardened_runtime_and_compose_trusts_its_proxy
 
     compose = _read("compose.yaml")
     trusted_default = (
-        "TRUSTED_PROXY_HOSTS: ${TRUSTED_PROXY_HOSTS:-"
-        "127.0.0.1,::1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16}"
+        "TRUSTED_PROXY_HOSTS: ${TRUSTED_PROXY_HOSTS:-127.0.0.1,::1,10.233.254.10,10.233.255.10}"
     )
     assert trusted_default in compose
+    assert "ipv4_address: ${LECTERN_NGINX_BACKEND_IP:-10.233.254.10}" in compose
+    assert "ipv4_address: ${LECTERN_NGINX_FRONTEND_IP:-10.233.255.10}" in compose
+    assert "subnet: ${LECTERN_BACKEND_SUBNET:-10.233.254.0/24}" in compose
+    assert "subnet: ${LECTERN_FRONTEND_SUBNET:-10.233.255.0/24}" in compose
 
 
 def test_parser_hosts_drop_default_capabilities_and_forbid_privilege_escalation() -> None:
@@ -254,3 +263,62 @@ def test_production_topology_storage_proof_is_independent_of_redis() -> None:
     assert 'prefix = f"integration/{uuid.uuid4().hex}"' in conftest
     assert 'storage_key("cross-rack-failover.bin")' in topology_test
     assert '"cas/' not in topology_test
+
+
+def test_dev_seaweedfs_publishes_only_loopback_s3_and_renders_identities_from_env() -> None:
+    compose = _read("compose.yaml")
+    dev = compose.split("  seaweedfs:\n", 1)[1].split("  seaweedfs-setup:", 1)[0]
+    # Host publication: S3 gateway on loopback only; the filer (8888) and master
+    # (9333) admin interfaces are no longer published on the host.
+    assert '"127.0.0.1:8333:8333"' in dev
+    assert '"8888:8888"' not in dev
+    assert '"9333:9333"' not in dev
+    # The container bind stays 0.0.0.0: api, nginx and seaweedfs-setup reach the
+    # gateway over the backend network; only the host publication is restricted.
+    assert "-ip.bind=0.0.0.0" in dev
+    # No static credential file is mounted anymore: Compose renders the S3
+    # config from S3_ACCESS_KEY/S3_SECRET_KEY (top-level configs block).
+    assert "infra/docker/seaweedfs/s3.json" not in dev
+    assert "- source: seaweedfs-dev-s3" in dev
+    configs = compose.split("\nconfigs:\n", 1)[1].split("\nvolumes:", 1)[0]
+    assert '"accessKey": "${S3_ACCESS_KEY:?' in configs
+    assert '"secretKey": "${S3_SECRET_KEY:?' in configs
+
+
+def test_no_weak_default_s3_credential_remains_in_compose_setup_or_env_example() -> None:
+    for path in (
+        "compose.yaml",
+        "compose.prod.yaml",
+        "infra/docker/seaweedfs/setup.sh",
+        ".env.example",
+        "api/scripts/run-seaweedfs-integration-tests.sh",
+        "api/scripts/run-seaweedfs-topology-tests.sh",
+        "api/tests/integration/storage/conftest.py",
+        "api/tests/integration/storage/README.md",
+    ):
+        assert "minioadmin" not in _read(path), path
+    compose = _read("compose.yaml")
+    assert "${S3_ACCESS_KEY:?" in compose
+    assert "${S3_SECRET_KEY:?" in compose
+    # The static credential file is gone: nothing mounts it anymore (the dev
+    # gateway renders its config from the environment, the runners generate
+    # ephemeral per-run credentials).
+    assert not (REPO_ROOT / "infra/docker/seaweedfs/s3.json").exists()
+    assert "infra/docker/seaweedfs/s3.json" not in compose
+
+
+def test_seaweedfs_runners_generate_ephemeral_credentials_and_render_their_config() -> None:
+    for path in (
+        "api/scripts/run-seaweedfs-integration-tests.sh",
+        "api/scripts/run-seaweedfs-topology-tests.sh",
+    ):
+        runner = _read(path)
+        assert "/dev/urandom" in runner, path
+        assert "mktemp" in runner, path
+        assert '"$S3_CONFIG:/etc/seaweedfs/s3.json:ro,Z"' in runner, path
+        assert 'SEAWEEDFS_TEST_ACCESS_KEY="$S3_ACCESS_KEY"' in runner, path
+        assert 'SEAWEEDFS_TEST_SECRET_KEY="$S3_SECRET_KEY"' in runner, path
+        assert "infra/docker/seaweedfs/s3.json" not in runner, path
+    conftest = _read("api/tests/integration/storage/conftest.py")
+    assert 'os.getenv("SEAWEEDFS_TEST_ACCESS_KEY")' in conftest
+    assert 'os.getenv("SEAWEEDFS_TEST_SECRET_KEY")' in conftest

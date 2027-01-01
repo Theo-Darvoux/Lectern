@@ -31,11 +31,17 @@ export interface QCMAnswer {
   correct: boolean;
 }
 
+// Server-enforced limits. The authoritative values are served by
+// GET /api/qcm/limits (see qcm-limits.ts); these constants are only the
+// documented fallback used when that fetch is impossible, and must match the
+// API defaults (QCM_MAX_QUESTIONS=100, QCM_MAX_ANSWERS_PER_QUESTION=10,
+// QCM_MAX_IMAGES=30, QCM_MAX_IMAGE_CHARS=500000).
 export const MAX_ANSWERS_PER_QUESTION = 10;
 export const MAX_QUESTIONS_PER_QCM = 100;
+/** Client-side UI guard only: the API enforces no chapter-count limit. */
 export const MAX_CHAPTERS_PER_QCM = 20;
 
-// Image limits (must stay in sync with the API: QCM_MAX_IMAGES / QCM_MAX_IMAGE_CHARS)
+// Image limits (fallbacks matching the API defaults; see the note above).
 export const MAX_IMAGES_PER_QCM = 30;
 /** Longest side (px) an embedded image is downscaled to before encoding. */
 export const QCM_IMAGE_MAX_DIMENSION = 1024;

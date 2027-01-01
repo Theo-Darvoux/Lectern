@@ -208,7 +208,7 @@ async def upload_batch_zip(
                 storage_reserved = False
                 quota_reserved = False
                 object_uploaded = False
-                committed = False
+                commit_attempted = False
                 try:
                     # Validate filename & extension
                     try:
@@ -339,8 +339,8 @@ async def upload_batch_zip(
                             file_size=pf.size,
                         )
                         await persist_post_commit_jobs(entry_db)
+                        commit_attempted = True
                         await entry_db.commit()
-                        committed = True
                         await dispatch_post_commit_actions(entry_db)
 
                     return BatchZipEntry(
@@ -356,7 +356,7 @@ async def upload_batch_zip(
                     raise
                 except Exception:
                     logger.exception("Unexpected error processing zip entry %s", entry.filename)
-                    if not committed:
+                    if not commit_attempted:
                         if object_uploaded and quarantine_key is not None:
                             with contextlib.suppress(Exception):
                                 await delete_object(quarantine_key)

@@ -1,6 +1,8 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
-import { apiRequest, apiFetchRetry, isRetriableError, getClientId, getMaterialFileUrl, invalidateMaterialFileUrl, ApiError } from "./api-client";
+import { apiRequest, apiFetchRetry, isRetriableError, getClientId, getMaterialFileUrl, invalidateMaterialFileUrl, clearMaterialFileUrlCache, ApiError } from "./api-client";
 import { getAccessToken, setAccessToken, clearAccessToken } from "./auth-tokens";
+import type { UserBrief } from "./guest";
+import { useAuthStore } from "./stores";
 
 // Mock auth-tokens
 vi.mock("./auth-tokens", () => ({
@@ -22,6 +24,19 @@ function jsonResponse(status: number, body: unknown): Response {
   } as Response;
 }
 
+function signIn(id: string) {
+  const user: UserBrief = {
+    id,
+    email: `${id}@example.fr`,
+    display_name: id,
+    avatar_url: null,
+    role: "member",
+    onboarded: true,
+    auto_approve: false,
+  };
+  useAuthStore.getState().setUser(user);
+}
+
 /** What nginx/Cloudflare return while the API container is down: an HTML
  *  error page and, over HTTP/2, an empty statusText. */
 function gatewayErrorResponse(status: number): Response {
@@ -38,6 +53,8 @@ describe("api-client", () => {
   beforeEach(() => {
     vi.clearAllMocks();
     localStorage.clear();
+    useAuthStore.getState().logout();
+    clearMaterialFileUrlCache();
   });
 
   describe("getClientId", () => {
@@ -403,6 +420,30 @@ describe("api-client", () => {
       invalidateMaterialFileUrl("cache-test-material");
       await expect(getMaterialFileUrl("cache-test-material")).resolves.toBe("https://cdn.test/second");
       expect(fetch).toHaveBeenCalledTimes(2);
+    });
+
+    it("transmet file_key, isole le cache par owner et le purge", async () => {
+      vi.mocked(fetch)
+        .mockResolvedValueOnce(jsonResponse(200, { url: "https://cdn.test/A" }))
+        .mockResolvedValueOnce(jsonResponse(200, { url: "https://cdn.test/B" }))
+        .mockResolvedValueOnce(jsonResponse(200, { url: "https://cdn.test/B-new" }));
+      signIn("A");
+
+      await expect(getMaterialFileUrl("mat", undefined, "cas/draft key")).resolves.toBe("https://cdn.test/A");
+      await expect(getMaterialFileUrl("mat", undefined, "cas/draft key")).resolves.toBe("https://cdn.test/A");
+      expect(fetch).toHaveBeenCalledTimes(1);
+      expect(vi.mocked(fetch).mock.calls[0][0]).toContain(
+        "/materials/mat/inline?file_key=cas%2Fdraft%20key",
+      );
+
+      // Un changement de compte sans purge ne doit jamais recevoir l'URL de A.
+      signIn("B");
+      await expect(getMaterialFileUrl("mat", undefined, "cas/draft key")).resolves.toBe("https://cdn.test/B");
+      expect(fetch).toHaveBeenCalledTimes(2);
+
+      clearMaterialFileUrlCache();
+      await expect(getMaterialFileUrl("mat", undefined, "cas/draft key")).resolves.toBe("https://cdn.test/B-new");
+      expect(fetch).toHaveBeenCalledTimes(3);
     });
   });
 });

@@ -1,7 +1,6 @@
 "use client";
 
 import { useEffect, useState, useRef, useCallback } from "react";
-import { apiFetch } from "@/lib/api-client";
 import { Loader2, ImageOff, PlusCircle, UploadCloud, CheckCircle2 } from "lucide-react";
 import {
     Dialog,
@@ -13,6 +12,8 @@ import {
 import { Button } from "@/components/ui/button";
 import { uploadFile, logicalFileSize } from "@/lib/upload-client";
 import { useStagingStore } from "@/lib/staging-store";
+import { useAuthStore } from "@/lib/stores";
+import { cachedMaterialImageFetch } from "@/lib/material-image-cache";
 import { useTranslations } from "next-intl";
 
 interface AsyncMaterialImageProps {
@@ -22,22 +23,17 @@ interface AsyncMaterialImageProps {
     className?: string;
 }
 
-// Short-lived cache so the images of one markdown file share their lookups
-// (same directory / material). Entries expire, so an attachment added or
-// replaced later shows up on the next render, and signed URLs never go stale.
-const FETCH_CACHE_TTL_MS = 5 * 60 * 1000;
-const fetchCache = new Map<string, { promise: Promise<unknown>; expiresAt: number }>();
-
-function cachedApiFetch<T>(url: string): Promise<T> {
-    const now = Date.now();
-    const hit = fetchCache.get(url);
-    if (hit && hit.expiresAt > now) return hit.promise as Promise<T>;
-    const promise = apiFetch<T>(url).catch((err) => {
-        fetchCache.delete(url); // Don't cache errors aggressively
-        throw err;
-    });
-    fetchCache.set(url, { promise, expiresAt: now + FETCH_CACHE_TTL_MS });
-    return promise;
+/**
+ * Decode a URI component, returning the raw value when the encoding is
+ * malformed ("%", "%G0", …) instead of throwing a URIError that would crash
+ * the render path.
+ */
+export function safeDecodeURIComponent(value: string): string {
+    try {
+        return decodeURIComponent(value);
+    } catch {
+        return value;
+    }
 }
 
 // ────────────────────────────────────────────────────────────────────────────────
@@ -289,7 +285,20 @@ function MissingImageUploadDialog({
 // Main component
 // ────────────────────────────────────────────────────────────────────────────────
 
-export function AsyncMaterialImage({ src, alt, material, className }: AsyncMaterialImageProps) {
+export function AsyncMaterialImage(props: AsyncMaterialImageProps) {
+    const ownerId = useAuthStore((s) => s.user?.id ?? null);
+    // Remount on account changes so the previous owner's signed URL and loading
+    // state cannot remain visible while the new owner's lookup is pending.
+    return <AsyncMaterialImageForOwner key={ownerId ?? "anonymous"} {...props} ownerId={ownerId} />;
+}
+
+function AsyncMaterialImageForOwner({
+    src,
+    alt,
+    material,
+    className,
+    ownerId,
+}: AsyncMaterialImageProps & { ownerId: string | null }) {
     const t = useTranslations("MissingImage");
     const [url, setUrl] = useState<string | null>(null);
     const [error, setError] = useState(false);
@@ -319,7 +328,7 @@ export function AsyncMaterialImage({ src, alt, material, className }: AsyncMater
                 // Handle wiki-links like "image.png" or "attachments/image.png"
                 // Decode URI encoding (e.g. "Pasted%20image%20..." → "Pasted image ...")
                 // Extract just the filename to be robust against standard markdown relativity
-                const fileName = decodeURIComponent(src.split("/").pop() || src);
+                const fileName = safeDecodeURIComponent(src.split("/").pop() || src);
 
                 // For Obsidian-style pasted images ("Pasted image 20260410132919.png"),
                 // also try matching against just the timestamp portion ("20260410132919.png").
@@ -342,7 +351,7 @@ export function AsyncMaterialImage({ src, alt, material, className }: AsyncMater
                 // Step 1: Try attachments of the current material
                 if (material.id) {
                     try {
-                        const attachments = await cachedApiFetch<Record<string, unknown>[]>(`/materials/${material.id}/attachments`);
+                        const attachments = await cachedMaterialImageFetch<Record<string, unknown>[]>(`/materials/${material.id}/attachments`);
                         const matched = attachments.find(matchesFileName);
                         if (matched) targetMaterialId = matched.id as string;
                     } catch {
@@ -354,7 +363,7 @@ export function AsyncMaterialImage({ src, alt, material, className }: AsyncMater
                 if (!targetMaterialId && material.directory_id) {
                     try {
                         // The light tree listing: names are all this lookup needs.
-                        const children = await cachedApiFetch<{ materials: Record<string, unknown>[] }>(
+                        const children = await cachedMaterialImageFetch<{ materials: Record<string, unknown>[] }>(
                             `/directories/${material.directory_id}/tree`
                         );
                         const matched = children.materials?.find(matchesFileName);
@@ -367,7 +376,7 @@ export function AsyncMaterialImage({ src, alt, material, className }: AsyncMater
                 // Step 3: Try global search as a fallback
                 if (!targetMaterialId) {
                     try {
-                        const searchRes = await cachedApiFetch<{ items: Record<string, unknown>[] }>(
+                        const searchRes = await cachedMaterialImageFetch<{ items: Record<string, unknown>[] }>(
                             `/search?query=${encodeURIComponent(fileName)}&limit=10`
                         );
                         const matched = searchRes.items?.find(
@@ -381,7 +390,7 @@ export function AsyncMaterialImage({ src, alt, material, className }: AsyncMater
 
                 // If found, fetch the presigned inline URL
                 if (targetMaterialId && mounted) {
-                    const inlineRes = await cachedApiFetch<{ url: string }>(`/materials/${targetMaterialId}/inline`);
+                    const inlineRes = await cachedMaterialImageFetch<{ url: string }>(`/materials/${targetMaterialId}/inline`);
                     setUrl(inlineRes.url);
                 } else {
                     if (mounted) setError(true);
@@ -398,7 +407,7 @@ export function AsyncMaterialImage({ src, alt, material, className }: AsyncMater
         return () => {
             mounted = false;
         };
-    }, [src, material]);
+    }, [src, material, ownerId]);
 
     if (loading) {
         return (
@@ -413,7 +422,7 @@ export function AsyncMaterialImage({ src, alt, material, className }: AsyncMater
     }
 
     if (error || !url) {
-        const decodedFileName = decodeURIComponent(src.split("/").pop() || src);
+        const decodedFileName = safeDecodeURIComponent(src.split("/").pop() || src);
         const canUpload = !!(material?.id);
 
         return (

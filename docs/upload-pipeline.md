@@ -196,10 +196,11 @@ attachment. Previews still work, because `<img>` ignores that header.
 **MalwareBazaar** runs before publication when `MALWAREBAZAAR_API_KEY` is set (the
 service rejects anonymous requests, so without a key the lookup is skipped and
 workers log a warning at startup). A clean verdict is cached by hash
-for 7 days. With `MALWAREBAZAAR_FAIL_CLOSED=true` (the default) a lookup error
+for 7 days. With `MALWAREBAZAAR_FAIL_CLOSED=true` a lookup error
 rejects publication, after three attempts for short-lived failures: the file fails
 with an explicit retry-later error rather than being labeled as malware. In
-fail-open mode an unavailable service is skipped and no verdict is cached.
+fail-open mode (the default, `MALWAREBAZAAR_FAIL_CLOSED=false`) an unavailable
+service is skipped and no verdict is cached.
 
 ### Stage 3 : Content-Addressed Storage (CAS)
 

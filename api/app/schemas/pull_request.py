@@ -96,6 +96,11 @@ def _validate_file_name(file_name: str | None) -> str | None:
         raise ValueError(f"file_name too long (max {MAX_FILE_NAME_LENGTH})")
     if "/" in file_name or "\\" in file_name or "\x00" in file_name:
         raise ValueError("Invalid characters in file_name")
+    # C0 controls, DEL and C1 controls (CR/LF among them) must not reach
+    # header values downstream. Quotes stay allowed: the Content-Disposition
+    # fallback neutralizes them.
+    if any(ord(c) < 0x20 or 0x7F <= ord(c) <= 0x9F for c in file_name):
+        raise ValueError("Control characters are not allowed in file_name")
     return file_name
 
 

@@ -6,16 +6,11 @@ import { describe, expect, it } from "vitest";
 const TEST_SECRET = "test-hmac-secret-at-least-32-bytes";
 
 /**
- * Produces a signed token in the same format the worker expects:
- *   b64url(json_payload).b64url(hmac_sha256_sig)
+ * Signs a raw JSON text with the real HMAC, in the format the worker expects:
+ *   b64url(json).b64url(hmac_sha256_sig)
  */
-async function signToken(
-  payload: Record<string, unknown>,
-  expOffsetSeconds = 3600,
-): Promise<string> {
-  const full = { ...payload, exp: Math.floor(Date.now() / 1000) + expOffsetSeconds };
-
-  const bytes = new TextEncoder().encode(JSON.stringify(full));
+async function signPayloadJson(json: string): Promise<string> {
+  const bytes = new TextEncoder().encode(json);
   let binary = "";
   for (const b of bytes) binary += String.fromCharCode(b);
   const b64 = btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=/g, "");
@@ -33,6 +28,23 @@ async function signToken(
   const sig = btoa(sigBin).replace(/\+/g, "-").replace(/\//g, "_").replace(/=/g, "");
 
   return `${b64}.${sig}`;
+}
+
+/**
+ * Produces a signed token in the same format the worker expects:
+ *   b64url(json_payload).b64url(hmac_sha256_sig)
+ */
+async function signToken(
+  payload: Record<string, unknown>,
+  expOffsetSeconds = 3600,
+): Promise<string> {
+  const full = { ...payload, exp: Math.floor(Date.now() / 1000) + expOffsetSeconds };
+  return signPayloadJson(JSON.stringify(full));
+}
+
+/** Signs a payload as-is — no exp added — for malformed-payload contract tests. */
+async function signTokenRaw(payload: unknown): Promise<string> {
+  return signPayloadJson(JSON.stringify(payload));
 }
 
 /**
@@ -134,10 +146,10 @@ describe("/file/", () => {
     expect(res.status).toBe(401);
   });
 
-  it("returns 400 when token payload has no r2_key", async () => {
+  it("returns 401 when token payload has no r2_key", async () => {
     const token = await signToken({});
     const res = await SELF.fetch(`http://worker/file/some-key?token=${token}`);
-    expect(res.status).toBe(400);
+    expect(res.status).toBe(401);
   });
 
   it("returns 404 when the R2 object does not exist", async () => {
@@ -302,5 +314,52 @@ describe("/file/", () => {
 
     expect(res.status).toBe(416);
     expect(res.headers.get("Content-Range")).toBe("bytes */10");
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Token payload contract — every token below is signed with the real HMAC,
+// so only payload shape is under test, never the signature check.
+// ---------------------------------------------------------------------------
+describe("token payload contract", () => {
+  const futureExp = () => Math.floor(Date.now() / 1000) + 3600;
+
+  it("accepts a well-formed payload (future exp, non-empty r2_key)", async () => {
+    const r2Key = "files/contract-valid.txt";
+    await env.BUCKET.put(r2Key, "ok");
+    const token = await signTokenRaw({ r2_key: r2Key, exp: futureExp() });
+    const res = await workerFetch(`http://worker/file/${r2Key}?token=${token}`);
+    expect(res.status).toBe(200);
+    expect(await res.text()).toBe("ok");
+  });
+
+  const rejected: Array<[string, unknown]> = [
+    ["exp absent", { r2_key: "k" }],
+    ["exp non-numeric string", { r2_key: "k", exp: "abc" }],
+    ["exp numeric string", { r2_key: "k", exp: String(futureExp()) }],
+    ["exp null", { r2_key: "k", exp: null }],
+    ["exp boolean", { r2_key: "k", exp: true }],
+    ["exp in the past", { r2_key: "k", exp: Math.floor(Date.now() / 1000) - 10 }],
+    ["exp array", { r2_key: "k", exp: [futureExp()] }],
+    ["exp object", { r2_key: "k", exp: { value: futureExp() } }],
+    ["r2_key absent", { exp: futureExp() }],
+    ["r2_key non-string", { r2_key: 42, exp: futureExp() }],
+    ["r2_key empty string", { r2_key: "", exp: futureExp() }],
+    ["payload null", null],
+    ["payload array", [{ r2_key: "k", exp: futureExp() }]],
+    ["payload string", "not-an-object"],
+    ["payload number", 42],
+  ];
+
+  it.each(rejected)("returns 401 for %s", async (_label, payload) => {
+    const token = await signTokenRaw(payload);
+    const res = await SELF.fetch(`http://worker/file/k?token=${token}`);
+    expect(res.status).toBe(401);
+  });
+
+  it("returns 401 for a non-finite exp (JSON 1e999 parses to Infinity)", async () => {
+    const token = await signPayloadJson('{"r2_key":"k","exp":1e999}');
+    const res = await SELF.fetch(`http://worker/file/k?token=${token}`);
+    expect(res.status).toBe(401);
   });
 });

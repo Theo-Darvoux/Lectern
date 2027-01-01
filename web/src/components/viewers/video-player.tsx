@@ -18,7 +18,7 @@ export function VideoPlayer({ materialId, fileKey }: VideoPlayerProps) {
     const [loading, setLoading] = useState(true);
     const videoRef = useRef<HTMLVideoElement>(null);
 
-    const streamUrl = `${API_BASE}/materials/${materialId}/file?v=${fileKey}`;
+    const streamUrl = `${API_BASE}/materials/${materialId}/file?file_key=${encodeURIComponent(fileKey)}`;
 
     // If the browser already has data ready by the time the component mounts
     // (e.g. served from cache or a very fast local server), the loadeddata /

@@ -10,6 +10,11 @@ class Settings(BaseSettings):
     model_config = {"env_file": ".env", "extra": "ignore"}
 
     environment: Literal["development", "production", "test"] = "development"
+    # Runtime role, set explicitly by Compose (APP_ROLE) before the app is imported so
+    # the production secret validator can enforce least privilege per role. "api" (the
+    # default, so a missing value fails safe) keeps every requirement; "worker" only
+    # enforces the secrets on the paths the background workers actually execute.
+    app_role: Literal["api", "worker"] = "api"
     secret_key: SecretStr = SecretStr(
         "change-this-to-a-secure-random-string-with-at-least-32-bytes"
     )
@@ -171,9 +176,6 @@ class Settings(BaseSettings):
     # When True, a MalwareBazaar timeout/error fails the scan (fail-closed).
     # When False (default), YARA remains the authoritative gatekeeper on API failure.
     malwarebazaar_fail_closed: bool = False
-    # Deprecated compatibility setting. MalwareBazaar admission checks now always
-    # finish before an upload is published as clean; this flag no longer defers them.
-    bazaar_async_enabled: bool = True
 
     smtp_host: str = "smtp.example.com"
     smtp_ip: str | None = None
@@ -296,7 +298,17 @@ class Settings(BaseSettings):
         if self.environment == "production" and self.dev_login_code_enabled:
             raise ValueError("DEV_LOGIN_CODE_ENABLED is forbidden in production.")
 
-        # Production guard for critical secrets
+        # Production guards for critical secrets, split by runtime role so each role
+        # only enforces the secrets on the paths it actually executes.
+        #
+        # Shared by the API and the workers (both roles run these code paths):
+        #   SECRET_KEY        — CAS HKDF key derivation (app/core/security/cas.py,
+        #                       called by the upload pipeline/download/finalize stages)
+        #                       and token signing.
+        #   DATABASE_URL      — both roles open PostgreSQL connections.
+        #   MEILI_MASTER_KEY  — app/core/search/meilisearch.py builds the admin client
+        #                       at import time; workers index documents (writes).
+        #   S3 credentials    — both roles read/write object storage.
         _jwt_placeholders = {
             "change-this-to-a-secure-random-string-with-at-least-32-bytes",
         }
@@ -318,39 +330,50 @@ class Settings(BaseSettings):
         if self.meili_master_key in {"change-me", "change-me-to-a-random-key"}:
             raise ValueError("MEILI_MASTER_KEY must be set to a secure value in production.")
 
-        _known_placeholders = {
-            "change-me-eurooffice-jwt-secret",
-            "insecure-dev-only-eurooffice-secret",
-        }
-        if self.eurooffice_jwt_secret in _known_placeholders:
-            raise ValueError("EUROOFFICE_JWT_SECRET must be set to a secure value in production.")
-        if len(self.eurooffice_jwt_secret.encode()) < 32:
-            raise ValueError("EUROOFFICE_JWT_SECRET must contain at least 32 bytes in production.")
-
-        _file_token_placeholders = {
-            "change-me-eurooffice-file-token-secret",
-            "insecure-dev-only-eurooffice-file-token-secret",
-        }
-        if self.eurooffice_file_token_secret in _file_token_placeholders:
-            raise ValueError(
-                "EUROOFFICE_FILE_TOKEN_SECRET must be set to a secure value in production."
-            )
-        if len(self.eurooffice_file_token_secret.encode()) < 32:
-            raise ValueError(
-                "EUROOFFICE_FILE_TOKEN_SECRET must contain at least 32 bytes in production."
-            )
-
-        if self.eurooffice_file_token_secret == self.eurooffice_jwt_secret:
-            raise ValueError("EUROOFFICE_FILE_TOKEN_SECRET must differ from EUROOFFICE_JWT_SECRET.")
-
         if self.s3_access_key == "minioadmin" or self.s3_secret_key == "minioadmin":
             raise ValueError("Default MinIO development credentials are forbidden in production.")
 
-        if self.worker_zip_url and len(self.worker_zip_hmac_secret.encode()) < 32:
-            raise ValueError(
-                "WORKER_ZIP_HMAC_SECRET must contain at least 32 bytes when worker delivery "
-                "is enabled in production."
-            )
+        # API-only secrets. The background workers never import the EuroOffice router
+        # (app/routers/eurooffice.py) nor generate delivery (presigned-GET) URLs
+        # (app/core/storage/delivery.py, reached only through generate_presigned_get),
+        # so these are meaningless on worker paths and are enforced only for the API.
+        if self.app_role == "api":
+            _known_placeholders = {
+                "change-me-eurooffice-jwt-secret",
+                "insecure-dev-only-eurooffice-secret",
+            }
+            if self.eurooffice_jwt_secret in _known_placeholders:
+                raise ValueError(
+                    "EUROOFFICE_JWT_SECRET must be set to a secure value in production."
+                )
+            if len(self.eurooffice_jwt_secret.encode()) < 32:
+                raise ValueError(
+                    "EUROOFFICE_JWT_SECRET must contain at least 32 bytes in production."
+                )
+
+            _file_token_placeholders = {
+                "change-me-eurooffice-file-token-secret",
+                "insecure-dev-only-eurooffice-file-token-secret",
+            }
+            if self.eurooffice_file_token_secret in _file_token_placeholders:
+                raise ValueError(
+                    "EUROOFFICE_FILE_TOKEN_SECRET must be set to a secure value in production."
+                )
+            if len(self.eurooffice_file_token_secret.encode()) < 32:
+                raise ValueError(
+                    "EUROOFFICE_FILE_TOKEN_SECRET must contain at least 32 bytes in production."
+                )
+
+            if self.eurooffice_file_token_secret == self.eurooffice_jwt_secret:
+                raise ValueError(
+                    "EUROOFFICE_FILE_TOKEN_SECRET must differ from EUROOFFICE_JWT_SECRET."
+                )
+
+            if self.worker_zip_url and len(self.worker_zip_hmac_secret.encode()) < 32:
+                raise ValueError(
+                    "WORKER_ZIP_HMAC_SECRET must contain at least 32 bytes when worker delivery "
+                    "is enabled in production."
+                )
 
         return self
 

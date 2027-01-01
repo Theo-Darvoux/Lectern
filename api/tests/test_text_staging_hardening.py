@@ -1,3 +1,5 @@
+from types import SimpleNamespace
+from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -10,6 +12,14 @@ from app.models.material import Material, MaterialVersion
 from app.routers.materials import save_material_text_content
 from app.services.material_text import TEXT_EDIT_MAX_BYTES
 from tests.test_materials import _auth_headers, _create_directory, _create_user
+
+
+def _request_with_scanner() -> Any:
+    """Stub the Request FastAPI injects, carrying a clean-verdict spy scanner."""
+    scanner = AsyncMock()
+    scanner.scan_file_path = AsyncMock(return_value=None)
+    scanner.check_malwarebazaar = AsyncMock(return_value=None)
+    return SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(scanner=scanner)))
 
 
 @pytest.mark.asyncio
@@ -173,7 +183,14 @@ async def test_text_staging_reserves_pending_quota(
         patch("app.services.material_text.check_pending_cap", check_pending),
         patch("app.services.material_text.reserve_storage_limit", reserve_storage),
     ):
-        await save_material_text_content(str(material.id), user, db_session, "new text", mock_redis)
+        await save_material_text_content(
+            str(material.id),
+            user,
+            db_session,
+            "new text",
+            mock_redis,
+            request=_request_with_scanner(),
+        )
 
     check_pending.assert_awaited_once()
     call_kwargs = check_pending.call_args
@@ -220,7 +237,9 @@ async def test_text_staging_reserves_global_capacity(
         patch("app.services.material_text.check_pending_cap", check_pending),
         patch("app.services.material_text.reserve_storage_limit", reserve_storage),
     ):
-        await save_material_text_content(str(material.id), user, db_session, text, mock_redis)
+        await save_material_text_content(
+            str(material.id), user, db_session, text, mock_redis, request=_request_with_scanner()
+        )
 
     reserve_storage.assert_awaited_once()
     # First positional arg is size_bytes
@@ -269,7 +288,12 @@ async def test_text_staging_failure_releases_all_external_state(
         patch("app.services.material_text.release_storage_reservation", release_reservation),
     ):
         result = await save_material_text_content(
-            str(material.id), user, db_session, "new text", mock_redis
+            str(material.id),
+            user,
+            db_session,
+            "new text",
+            mock_redis,
+            request=_request_with_scanner(),
         )
 
         # Simulate transaction rollback
@@ -375,7 +399,12 @@ async def test_text_diff_is_truncated_at_bound(
         patch("app.services.material_text.reserve_storage_limit", new_callable=AsyncMock),
     ):
         result = await save_material_text_content(
-            str(material.id), user, db_session, new_text, mock_redis
+            str(material.id),
+            user,
+            db_session,
+            new_text,
+            mock_redis,
+            request=_request_with_scanner(),
         )
 
     assert "... diff truncated ..." in result["diff"]
@@ -462,7 +491,12 @@ async def test_text_staging_lost_success_deletes_object_on_rollback(
     ):
         with pytest.raises(OSError, match="upload acknowledgement lost"):
             await save_material_text_content(
-                str(material.id), user, db_session, "new text", mock_redis
+                str(material.id),
+                user,
+                db_session,
+                "new text",
+                mock_redis,
+                request=_request_with_scanner(),
             )
 
         # Simulate transaction rollback

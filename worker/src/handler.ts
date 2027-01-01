@@ -22,7 +22,7 @@ const FILE_EXPOSED_HEADERS = "Accept-Ranges, Content-Range, Content-Length, Cont
 
 export interface TokenPayload {
   exp: number;
-  r2_key?: string;
+  r2_key: string;
   force_download?: boolean;
   filename?: string;
   content_type?: string;
@@ -157,7 +157,7 @@ export async function verifyToken(
   );
   if (!valid) return null;
 
-  let payload: TokenPayload;
+  let payload: unknown;
   try {
     // b64urlDecode re-adds stripped padding and returns raw bytes.
     // TextDecoder handles non-ASCII dir_name values (e.g. French accents).
@@ -167,8 +167,24 @@ export async function verifyToken(
     return null;
   }
 
-  if (payload.exp < Date.now() / 1000) return null;
-  return payload;
+  // A valid HMAC only proves the API signed these bytes; the payload must
+  // still match the contract app/core/security/worker_token.py emits.
+  if (typeof payload !== "object" || payload === null || Array.isArray(payload)) {
+    return null;
+  }
+  const claims = payload as Record<string, unknown>;
+
+  // JSON.parse maps 1e999 to Infinity, so finiteness needs an explicit check.
+  const exp = claims.exp;
+  if (typeof exp !== "number" || !Number.isFinite(exp) || exp <= Date.now() / 1000) {
+    return null;
+  }
+
+  if (typeof claims.r2_key !== "string" || claims.r2_key.length === 0) {
+    return null;
+  }
+
+  return payload as TokenPayload;
 }
 
 export async function handleRequest(

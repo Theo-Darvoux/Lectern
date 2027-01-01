@@ -2,6 +2,8 @@ import gzip
 import uuid
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from types import SimpleNamespace
+from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -12,6 +14,14 @@ from app.core.database.post_commit import PostCommitKey, rollback_transaction_ca
 from app.models.material import Material, MaterialVersion
 from app.routers.materials import save_material_text_content
 from tests.test_materials import _auth_headers, _create_directory, _create_user
+
+
+def _request_with_scanner() -> Any:
+    """Stub the Request FastAPI injects, carrying a clean-verdict spy scanner."""
+    scanner = AsyncMock()
+    scanner.scan_file_path = AsyncMock(return_value=None)
+    scanner.check_malwarebazaar = AsyncMock(return_value=None)
+    return SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(scanner=scanner)))
 
 
 class _FakeBody:
@@ -120,7 +130,12 @@ async def test_save_text_content_removes_object_when_transaction_rolls_back(
         patch("app.services.material_text.delete_object", new_callable=AsyncMock) as delete_object,
     ):
         result = await save_material_text_content(
-            str(material.id), user, db_session, "new contents", redis=mock_redis
+            str(material.id),
+            user,
+            db_session,
+            "new contents",
+            redis=mock_redis,
+            request=_request_with_scanner(),
         )
         await db_session.rollback()
         await rollback_transaction_callbacks(db_session)

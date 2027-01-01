@@ -36,8 +36,13 @@ Two mechanisms handle environment differences:
 ## Option A : Full stack development environment with docker compose
 
 ```bash
-# 1. Copy the env file (single file at project root). It works as is for development.
+# 1. Copy the env file (single file at project root), then generate the S3
+#    storage credentials: Compose refuses to start while S3_ACCESS_KEY /
+#    S3_SECRET_KEY are unset or empty (no weak default is shipped). Run the
+#    command twice and paste each result into .env as S3_ACCESS_KEY and
+#    S3_SECRET_KEY.
 cp .env.example .env
+openssl rand -hex 32
 
 # 2. Start all services — COMPOSE_PROFILES=postgres,seaweedfs-dev,eurooffice is the default
 docker compose up
@@ -45,7 +50,9 @@ docker compose up
 
 What the default dev configuration provides:
 - **SeaweedFS** (`seaweedfs-dev` profile): local S3-compatible storage, bucket
-  auto-created by the one-shot `seaweedfs-setup` container.
+  auto-created by the one-shot `seaweedfs-setup` container. Its S3 identities are
+  rendered by Compose from `S3_ACCESS_KEY`/`S3_SECRET_KEY` (top-level `configs`
+  in `compose.yaml`) — no credential file is stored in the repository.
 - **uvicorn `--reload`** for the API, **`next dev --turbopack`** for the frontend.
 - Source bind-mount on `./web` so the Next.js dev server reads live source.
 - **Hot-reload via file-sync** (Docker Compose v2.22+): `docker compose up --watch`
@@ -64,7 +71,7 @@ Services available after `docker compose up`:
 | postgres | 5432 (this machine only) | PostgreSQL 16 |
 | redis | — | Cache, rate limiting, ARQ queues |
 | meilisearch | — | Full-text search |
-| seaweedfs | 8333 / 8888 / 9333 | Local S3 storage / filer UI / master UI |
+| seaweedfs | 8333 (this machine only) | Local S3 storage; the filer (8888) and master (9333) admin interfaces stay on the internal Docker network |
 | eurooffice | — | EuroOffice document server (internal only, `eurooffice` profile) |
 | worker | — | ARQ worker (indexing, cleanup, scheduled jobs, thumbnails) |
 | worker-fast | — | ARQ worker for small uploads (text, images) |
@@ -81,36 +88,41 @@ Without an SMTP server, no sign-in code reaches you. Set `DEV_LOGIN_CODE_ENABLED
 ## Option B : Production deployment
 
 Every push to `main` runs CI, then builds the `api`, `worker`, `web` and
-`selfhost-worker` images (linux/amd64) and pushes them to GHCR as
-`ghcr.io/theo-darvoux/lectern/<image>:latest` and `:sha-<commit>`. Pushing an
-`alpha-*` tag also publishes `:<tag>`.
+`selfhost-worker` images (linux/amd64) and pushes them to GHCR under one immutable
+tag: `ghcr.io/theo-darvoux/lectern/<image>:sha-<commit>`. No mutable tag (`latest`,
+`alpha-*`) is ever moved onto the images, so a failed build cannot leave the
+registry on two versions. The workflow summary carries the deployment manifest
+(`IMAGE_TAG=sha-<commit>`); pushing an `alpha-*` tag also publishes a GitHub
+Release whose notes give the same immutable tag.
 
-On the server, check out the repository, fill in `.env` from `.env.example`, then:
+On the server, check out the repository, fill in `.env` from `.env.example`, copy
+the `IMAGE_TAG=sha-<commit>` line from the workflow summary (or the Release notes)
+into `.env`, then:
 
 ```bash
 docker compose -f compose.yaml -f compose.prod.yaml pull
 docker compose -f compose.yaml -f compose.prod.yaml up -d
 ```
 
-`latest` moves only once the four images are built. The overlay needs Docker Compose
-2.24.4 or newer.
+`IMAGE_TAG` is required: the overlay refuses to render without it. The overlay
+needs Docker Compose 2.24.4 or newer.
 
-To deploy a specific build, set `IMAGE_TAG`, for example `IMAGE_TAG=sha-<commit>` or
-`IMAGE_TAG=alpha-3`, in `.env` or the shell. To go back to an older build, follow
-[Roll back](#roll-back): changing `IMAGE_TAG` alone fails once a migration has run.
+To deploy another build, set `IMAGE_TAG` to its `sha-<commit>` tag in `.env` or the
+shell. To go back to an older build, follow [Roll back](#roll-back): changing
+`IMAGE_TAG` alone fails once a migration has run.
 Optional `postgres`, `seaweedfs-prod`, `selfhost-worker` and `eurooffice` services
 are enabled through `COMPOSE_PROFILES` (or `--profile` flags on both commands).
 Include `eurooffice` in production, or Office files cannot be previewed.
 
 What production mode changes relative to the dev defaults:
-- App services use the pre-built GHCR images (`IMAGE_TAG`, default `latest`) instead of building locally
+- App services use the pre-built GHCR images (required `IMAGE_TAG`, an immutable `sha-<commit>` tag) instead of building locally
 - API runs under **gunicorn** with 4 uvicorn workers (defined in `compose.prod.yaml`)
 - Web runs the Next.js server from the standalone build (`node server.js`, 512 MB container, defined in `compose.prod.yaml`). It renders every page with the branding it reads from the API, so the image holds no instance settings and a rebrand needs no rebuild
 - The production overlay forces `ENVIRONMENT=production`, activating secret validation and hiding OpenAPI docs
 - Resource limits are set per service (defined in `compose.prod.yaml`)
 - `worker-fast` and `worker-slow` scale horizontally via `WORKER_FAST_REPLICAS` / `WORKER_SLOW_REPLICAS`
 - Nginx exposes port `9080` only, not port 80 (defined in `compose.prod.yaml`; put a reverse proxy or load balancer in front)
-- Behind a reverse proxy, set `TRUSTED_PROXY_HOSTS` to `127.0.0.1,::1`, the subnet of the Compose `frontend` network, and the address of your proxy if it runs on another machine. The default trusts every private address, which lets a visitor on your internal network choose the IP that rate limits see. Do not forget a proxy: all visitors would then share its limits
+- Compose assigns nginx the exact addresses `10.233.254.10` (backend) and `10.233.255.10` (frontend), and trusts only those addresses plus loopback by default. Behind an additional reverse proxy, append its exact address to `TRUSTED_PROXY_HOSTS`; do not trust a whole private subnet. If you override `LECTERN_NGINX_*_IP` or the two `LECTERN_*_SUBNET` values because of an address conflict, update `TRUSTED_PROXY_HOSTS` with the new exact nginx addresses. Do not forget the upstream proxy: all visitors would otherwise share its limits
 - The `postgres` service publishes no port; use `docker compose exec postgres psql` to reach it
 - No local storage container; `STORAGE_BACKEND` points at Cloudflare R2 or a self-hosted S3 backend
 
@@ -152,13 +164,13 @@ dc="docker compose -f compose.yaml -f compose.prod.yaml"
 $dc exec -T postgres sh -c 'pg_dump -Fc -U "$POSTGRES_USER" "$POSTGRES_DB"' > before-rollback.dump
 
 # 2. Ask the older image for its schema revision.
-IMAGE_TAG=<older tag> $dc run --rm --no-deps -e RUN_MIGRATIONS=false api alembic heads
+IMAGE_TAG=sha-<older-commit> $dc run --rm --no-deps -e RUN_MIGRATIONS=false api alembic heads
 
 # 3. Move the schema back to it, with the current image.
 $dc stop api worker worker-fast worker-slow
 $dc run --rm -e RUN_MIGRATIONS=false api alembic downgrade <revision>
 
-# 4. Set IMAGE_TAG=<older tag> in .env, then start it.
+# 4. Set IMAGE_TAG=sha-<older-commit> in .env, then start it.
 $dc pull
 $dc up -d
 ```

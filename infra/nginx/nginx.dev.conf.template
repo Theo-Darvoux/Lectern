@@ -39,6 +39,25 @@ http {
     keepalive_timeout 65;
     client_max_body_size 500m;
 
+    # Compress editor bundles in transit: the EuroOffice JS/CSS assets are
+    # several MB uncompressed and shrink ~10x with gzip. Critical on mobile.
+    gzip on;
+    gzip_vary on;
+    gzip_proxied any;
+    gzip_comp_level 6;
+    gzip_min_length 1024;
+    gzip_types text/plain text/css text/xml application/json application/javascript application/rss+xml application/atom+xml image/svg+xml;
+
+    # Cache for versioned EuroOffice editor assets (URLs containing the build
+    # hash). Immutable content, safe to keep. Non-versioned asset URLs are
+    # deliberately not cached: they would go stale after a DS upgrade.
+    proxy_cache_path /tmp/nginx-eurooffice-cache
+        levels=1:2
+        keys_zone=eurooffice_versioned:32m
+        max_size=256m
+        inactive=7d
+        use_temp_path=off;
+
     # Lets optional services (the `eurooffice` profile) resolve per request,
     # so nginx starts even when they are not running.
     resolver 127.0.0.11 valid=10s ipv6=off;
@@ -109,6 +128,7 @@ http {
         }
 
         # A. Global catch-all for versioned paths (handles redirects that strip /eurooffice/)
+        # Version hash is in the URL: immutable assets, safe to cache in nginx.
         location ~* ^/(\d+\.\d+\.\d+[\.-][a-zA-Z0-9]+)/ {
             set $eurooffice_upstream http://eurooffice;
             proxy_pass $eurooffice_upstream;
@@ -120,8 +140,11 @@ http {
             proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
             proxy_set_header X-Forwarded-Proto $scheme;
             proxy_set_header X-Forwarded-Host $host;
-            proxy_buffering off;
             proxy_read_timeout 3600s;
+            proxy_cache eurooffice_versioned;
+            proxy_cache_valid 200 7d;
+            proxy_cache_lock on;
+            proxy_cache_use_stale error timeout updating;
             # Errors are never cached (see the $eurooffice_cache_control map).
             proxy_hide_header Cache-Control;
             add_header Cache-Control $eurooffice_cache_control always;
@@ -138,11 +161,14 @@ http {
             add_header Cache-Control $eurooffice_cache_control always;
         }
 
-        # C. Main EuroOffice block with prefix
+        # C. Main EuroOffice block with prefix.
+        # Gzip and buffering stay enabled (http-level): the editor bundles are
+        # multi-MB JS/CSS. No proxy_cache — api.js changes between DS versions
+        # and this URL carries no version hash.
         location /eurooffice/ {
             set $eurooffice_upstream http://eurooffice;
             rewrite ^/eurooffice/(.*)$ /$1 break;
-            
+
             proxy_pass $eurooffice_upstream;
             proxy_http_version 1.1;
             proxy_set_header Upgrade $http_upgrade;
@@ -152,12 +178,7 @@ http {
             proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
             proxy_set_header X-Forwarded-Proto $scheme;
             proxy_set_header X-Forwarded-Host $host;
-            
-            # WebSocket and performance optimizations
-            proxy_buffering off;
-            proxy_request_buffering off;
-            proxy_cache off;
-            gzip off;
+
             proxy_read_timeout 3600s;
             proxy_send_timeout 3600s;
             proxy_connect_timeout 60s;
@@ -174,7 +195,8 @@ http {
             error_page 404 = @nextjs_fallback;
         }
 
-        # D. Non-versioned EuroOffice asset and cache paths
+        # D. Non-versioned EuroOffice asset and cache paths.
+        # Buffering enabled; no proxy_cache (URLs carry no version hash).
         location ~* ^/(cache|web-apps|sdkjs|sdkjs-plugins|fonts|dictionaries|meta|printfile)/ {
             set $eurooffice_upstream http://eurooffice;
             proxy_pass $eurooffice_upstream;
@@ -183,7 +205,6 @@ http {
             proxy_set_header X-Real-IP $remote_addr;
             proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
             proxy_set_header X-Forwarded-Proto $scheme;
-            proxy_buffering off;
             proxy_read_timeout 3600s;
             proxy_intercept_errors on;
             error_page 404 = @nextjs_fallback;

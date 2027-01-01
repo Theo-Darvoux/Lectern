@@ -13,6 +13,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.config import settings
 from app.core.common.exceptions import BadRequestError, NotFoundError, UnauthorizedError
 from app.core.database.database import get_db
+from app.core.storage.content_disposition import ascii_filename_fallback
 from app.core.storage.facade import stream_object
 from app.dependencies.auth import CurrentUser
 from app.services.material import get_material_file_info, get_material_with_version
@@ -242,13 +243,7 @@ async def serve_file_to_eurooffice(
     file_name: str = version.file_name or "document"
     mime_type: str = version.file_mime_type or "application/octet-stream"
 
-    ascii_safe = (
-        file_name.encode("ascii", errors="replace")
-        .decode("ascii")
-        .replace('"', "_")
-        .replace("\r", "")
-        .replace("\n", "")
-    )
+    ascii_safe = ascii_filename_fallback(file_name)
     encoded = quote(file_name, safe="")
 
     if request.method == "HEAD":

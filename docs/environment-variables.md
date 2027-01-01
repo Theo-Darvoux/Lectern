@@ -1,8 +1,12 @@
 # Environment Variables Reference
 
 Every setting the platform understands lives in a single `.env` file at the project
-root. There are no per-component env files — the API, the workers, the frontend
-build, and the Docker Compose stack all read the same file.
+root. There are no per-component env files — the API, the frontend build, and the
+Docker Compose stack all read the same file. The background workers are the
+exception: Compose passes them an explicit least-privilege subset of these
+variables (the `x-worker-env` anchor in `compose.yaml`) rather than the whole file,
+so secrets they never use never reach them. See *Worker runtime role* under
+*Scaling & worker concurrency*.
 
 Start by copying the template and editing it:
 
@@ -99,8 +103,8 @@ in `api/app/core/storage/backends/vendors.py`. Switching backends is env-only.
 | `STORAGE_BACKEND` | `r2` | One of `r2` (Cloudflare R2), `seaweedfs`, `garage`, `rustfs`. Dev compose ships `seaweedfs`. |
 | `S3_ENDPOINT` | `localhost:9000` | Internal S3 endpoint the API talks to (`seaweedfs:8333` in dev). |
 | `S3_PUBLIC_ENDPOINT` | *(unset)* | Endpoint the browser uses, when it differs from the internal one (e.g. `localhost/s3` in dev). |
-| `S3_ACCESS_KEY` | `minioadmin` | **Required.** Access key. |
-| `S3_SECRET_KEY` | `minioadmin` | **Required, secret.** Secret key. |
+| `S3_ACCESS_KEY` | *(none)* | **Required.** Access key. Compose refuses to start while it is unset or empty — no weak default is shipped. The dev SeaweedFS config (rendered by Compose), `seaweedfs-setup` and the self-hosted worker all read it. Generate with `openssl rand -hex 32`. |
+| `S3_SECRET_KEY` | *(none)* | **Required, secret.** Secret key, same rule as `S3_ACCESS_KEY`; generate an independent value with `openssl rand -hex 32`. The production startup validator also rejects the old `minioadmin` development credentials. |
 | `S3_BUCKET` | `lectern` | Bucket name. |
 | `S3_REGION` | `us-east-1` | Region. For R2 this is effectively `auto`/ignored. |
 | `S3_USE_SSL` | `false` | `true` when the endpoint is HTTPS. |
@@ -134,7 +138,7 @@ cacheable; authenticated file requests must reach the token verifier.
 | `EUROOFFICE_FILE_TOKEN_TTL` | `600` | Lifetime (seconds) of a file-access token. EuroOffice fetches the file only once its editor has loaded in the browser, so a short value breaks opening on slow connections (editor error `-4`). The token is also bound to the document-server JWT and to the material version. |
 | `EUROOFFICE_INTERNAL_API_BASE_URL` | `http://api:8000` | URL the EuroOffice container uses to fetch files from the API (internal network address). |
 | `EUROOFFICE_PUBLIC_URL` | *(unset)* | Browser-facing EuroOffice URL (can also be set as `NEXT_PUBLIC_EUROOFFICE_URL`). If unset, falls back to `/eurooffice/`. |
-| `EUROOFFICE_IMAGE` | `ghcr.io/euro-office/documentserver:v9.3.4` | Document server image (Compose, `eurooffice` profile). Pinned so upgrades are deliberate; change the tag to upgrade. v9.3.5 to v9.3.7 need a CPU above baseline x86-64 ([Euro-Office/DocumentServer#415](https://github.com/Euro-Office/DocumentServer/issues/415)): on a VM with a generic CPU model, the log shows `CPU ISA level is lower than required` and no document opens. |
+| `EUROOFFICE_IMAGE` | `ghcr.io/euro-office/documentserver:v9.3.4` | Document server image (Compose, `eurooffice` profile). Pinned so upgrades are deliberate; change the tag to upgrade. **Do not upgrade past v9.3.4 yet**: v9.3.5 through v9.3.10 need a CPU above baseline x86-64 ([Euro-Office/DocumentServer#415](https://github.com/Euro-Office/DocumentServer/issues/415)) — on a VM with a generic CPU model the converter binaries fail with `CPU ISA level is lower than required` and no document opens. The issue is still open; a fix is planned for the next upstream release. |
 | `EUROOFFICE_CPU_LIMIT` | `2.0` | CPU cap for the document server container (Compose), so large conversions cannot starve the API and workers. |
 
 The document server only runs when the `eurooffice` profile is in `COMPOSE_PROFILES`.
@@ -311,7 +315,6 @@ export them when you run the API by hand.
 | `MALWAREBAZAAR_API_KEY` | *(unset)* | MalwareBazaar API key. When unset, the lookup is skipped with a startup warning; YARA and sanitization still run. |
 | `MALWAREBAZAAR_TIMEOUT` | `5` | Request timeout in seconds. |
 | `MALWAREBAZAAR_FAIL_CLOSED` | `false` | When `true`, a MalwareBazaar error/timeout fails the scan (rejects the upload). When `false`, YARA stays the authoritative gate on API failure. |
-| `BAZAAR_ASYNC_ENABLED` | `true` | Deprecated, no effect. The MalwareBazaar check always runs before publication. |
 
 ---
 
@@ -332,9 +335,9 @@ export them when you run the API by hand.
 
 | Variable | Default | Description |
 |---|---|---|
-| `IMAGE_TAG` | `latest` | Production only (`compose.prod.yaml`): tag of the `api`, `worker`, `web` and `selfhost-worker` images pulled from `ghcr.io/theo-darvoux/lectern/`. CI publishes `latest`, `sha-<commit>` and `alpha-*` tags. |
+| `IMAGE_TAG` | *(required; no default)* | Production only (`compose.prod.yaml`): immutable `sha-<commit>` tag of the `api`, `worker`, `web` and `selfhost-worker` images pulled from `ghcr.io/theo-darvoux/lectern/`. Copy it from the release workflow summary or GitHub Release notes. The overlay refuses to render without it; CI no longer publishes mutable `latest` or `alpha-*` image tags. |
 | `COMPOSE_PROFILES` | *(empty)* | Optional services to start, comma-separated: `postgres`, `seaweedfs-dev`, `seaweedfs-prod`, `selfhost-worker`, `eurooffice`. `.env.example` sets `postgres,seaweedfs-dev,eurooffice`. |
-| `RUNTIME_ENV_FILE` | `.env` | File whose variables Compose passes to the API and worker containers. |
+| `RUNTIME_ENV_FILE` | `.env` | File whose variables Compose passes to the **API** container (`env_file`). The workers no longer read this file: now that `api/app/config.py` validates production secrets per runtime role, Compose gives them an explicit least-privilege set via the `x-worker-env` anchor instead (see *Worker runtime role* below). |
 | `API_HOST_PORT` | `8000` | Port of the API on this machine (`127.0.0.1` only). |
 | `WEB_CPU_LIMIT`, `WEB_MEMORY_LIMIT` | `4.0`, `4G` | Development only: limits of the `web` container. Production sets its own in `compose.prod.yaml`. |
 | `WEB_CPU_RESERVATION`, `WEB_MEMORY_RESERVATION` | `1.0`, `1G` | Development only: reservations of the `web` container. |
@@ -360,6 +363,41 @@ The default in `compose.yaml` is 1 replica for dev; set these to 2+ in productio
 | `GLOBAL_MAX_SUBPROCESSES` | `4` | Cap on heavy sandboxed subprocesses. In production it applies across all worker replicas (Redis semaphore), so adding replicas does not raise it. |
 | `MAX_CONCURRENT_IMAGE_OPS` | `3` | Cap on image, PDF and Office sanitizing and thumbnails. In production it applies across all worker replicas (Redis semaphore), so adding replicas does not raise it. Set it to at most the CPUs available to the workers. |
 
+### Worker runtime role
+
+The background workers (`worker`, `worker-fast`, `worker-slow`) run with an
+explicit, minimal environment defined by the `x-worker-env` anchor in
+`compose.yaml` — they no longer receive the whole `RUNTIME_ENV_FILE`. Compose sets
+`APP_ROLE=worker` for them (and `APP_ROLE=api` for the API), and
+`api/app/config.py` validates production secrets **per role**: the API keeps every
+current requirement, while a worker only needs the secrets on the paths it actually
+executes. `APP_ROLE` defaults to `api`, so a missing value fails safe (full
+validation); do not set it in `.env`, Compose sets it per service.
+
+Workers receive: `DATABASE_URL`, `REDIS_URL`, `SECRET_KEY`, `CAS_HKDF_SALT` /
+`CAS_HKDF_INFO` (these must match the API or CAS digests diverge), `MEILI_URL` /
+`MEILI_MASTER_KEY` (workers index documents through the admin client), the storage
+backend and every `S3_*` variable, `MAX_STORAGE_GB`, the upload size limits
+(`MAX_FILE_SIZE_MB`, `MAX_*_SIZE_MB`, `ALLOWED_EXTENSIONS`, `ALLOWED_MIME_TYPES`,
+`ALLOW_EXTERNAL_DOCUMENT_LINKS`), the pipeline deadline and tus/multipart settings
+(`UPLOAD_PIPELINE_MAX_SECONDS`, `TUS_*`, `ENABLE_PRESIGNED_MULTIPART`,
+`DIRECT_UPLOAD_THRESHOLD_MB`), the pull-request retention/limits (`PR_*`), the
+thumbnail settings (`THUMBNAIL_*`), the malware-scanning settings (`MALWARE_*`,
+`YARA_*`), the sandbox/processing limits and `OTEL_ENDPOINT` / `OTEL_INSECURE`.
+Behaviour fields are passed through with their `config.py` default, so a
+customised deployment keeps its values instead of silently reverting.
+
+Workers do **not** receive the following, because no worker path reads them
+(verified against the worker import graph): the EuroOffice secrets
+(`EUROOFFICE_JWT_SECRET`, `EUROOFFICE_FILE_TOKEN_SECRET`,
+`EUROOFFICE_INTERNAL_API_BASE_URL` — only `app/routers/eurooffice.py` reads them);
+the delivery pair `WORKER_ZIP_URL` / `WORKER_ZIP_HMAC_SECRET` (only
+`generate_presigned_get` reaches the delivery signer, and no worker job calls it);
+`BOOTSTRAP_TOKEN` (HTTP first-run bootstrap); the SMTP credentials; `MEILI_SEARCH_KEY`
+(read only during the API startup search `configure()`); and the web/branding/auth-only
+settings (`TRUSTED_PROXY_HOSTS`, `FRONTEND_URL`, `CORS_ALLOWED_HEADERS`, branding,
+legal, login toggles, JWT expiry days, `METRICS_TOKEN`, `BACKUP_DIR`).
+
 ---
 
 ## Observability
@@ -377,7 +415,7 @@ The default in `compose.yaml` is 1 replica for dev; set these to 2+ in productio
 | Variable | Default | Description |
 |---|---|---|
 | `CORS_ALLOWED_HEADERS` | *(the headers the site sends)* | Headers the API accepts from a site on another origin. Comma-separated. Keep `X-Upload-Group-ID` in a custom list, or uploads of several files fail from another origin. |
-| `TRUSTED_PROXY_HOSTS` | loopback + RFC 1918 CIDRs in Compose | Proxy IPs/CIDRs whose forwarded client IP and scheme headers the API may trust. Include every trusted hop, including an external load balancer in front of the checked-in nginx, or client-IP limits will resolve to the first omitted proxy. The Compose default trusts every private address, so a visitor whose own address is private (campus or company network) can choose the IP that rate limits see: in production, list the exact proxies (see [setup.md](setup.md#option-b--production-deployment)). For a bare-metal API, prefer loopback only; never use `*` on an Internet-reachable port. |
+| `TRUSTED_PROXY_HOSTS` | loopback + exact nginx IPs `10.233.254.10` and `10.233.255.10` in Compose | Proxy IPs/CIDRs whose forwarded client IP and scheme headers the API may trust. Other private peers are not trusted by default. Include every trusted hop, including an external load balancer in front of the checked-in nginx, or client-IP limits will resolve to the first omitted proxy. If you override `LECTERN_NGINX_*_IP`, update this list with the exact new addresses (see [setup.md](setup.md#option-b--production-deployment)). For a bare-metal API, prefer loopback only; never use `*` on an Internet-reachable port. |
 
 ---
 

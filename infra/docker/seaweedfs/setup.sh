@@ -3,13 +3,18 @@ set -e
 
 # Bootstrap the SeaweedFS S3 store for local dev (analogue of the old MinIO
 # setup.sh). Creates the `lectern` bucket via the S3 API. Anonymous read for
-# branding/ assets is granted by the `anonymous` identity in s3.json, so no
-# bucket policy step is needed here.
+# branding/ assets is granted by the `anonymous` identity in the S3 config
+# Compose renders for the dev gateway (top-level `configs` in compose.yaml),
+# so no bucket policy step is needed here.
 
 ENDPOINT="http://seaweedfs:8333"
 BUCKET="${S3_BUCKET:-lectern}"
-export AWS_ACCESS_KEY_ID="${S3_ACCESS_KEY:-minioadmin}"
-export AWS_SECRET_ACCESS_KEY="${S3_SECRET_KEY:-minioadmin}"
+# Compose requires both (no weak default is shipped); fail loudly if this
+# script is ever run outside Compose without them.
+: "${S3_ACCESS_KEY:?S3_ACCESS_KEY must be set (see .env.example)}"
+: "${S3_SECRET_KEY:?S3_SECRET_KEY must be set (see .env.example)}"
+export AWS_ACCESS_KEY_ID="$S3_ACCESS_KEY"
+export AWS_SECRET_ACCESS_KEY="$S3_SECRET_KEY"
 export AWS_DEFAULT_REGION="${S3_REGION:-us-east-1}"
 
 # Wait for the S3 gateway to accept requests.

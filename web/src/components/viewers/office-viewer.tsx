@@ -322,22 +322,29 @@ export function OfficeViewer({ materialId, fileName, fileKey }: OfficeViewerProp
             downloadMaterialId={materialId}
             className="h-full"
         >
-            <div className="relative w-full h-full bg-muted/5">
+            <div className="relative w-full h-full">
                 {/*
                   We use a ref-based container and manual innerHTML to isolate OnlyOffice
                   from React's DOM reconciliation, preventing 'Node.removeChild' crashes.
+                  CSS containment (layout + paint) keeps the editor iframe's rendering
+                  isolated from the rest of the page, avoiding costly full-page
+                  recomposition on every frame the editor draws.
                 */}
-                <div ref={containerRef} className="w-full h-full" />
+                <div
+                    ref={containerRef}
+                    className="w-full h-full"
+                    style={{ contain: "layout paint" }}
+                />
 
                 {loading && (
-                    <div className="absolute inset-0 z-50 flex flex-col items-center justify-center bg-background/85 backdrop-blur-sm">
-                        <div className="flex flex-col items-center gap-4 rounded-2xl border bg-background/90 p-8 shadow-lg">
+                    <div className="absolute inset-0 z-50 flex flex-col items-center justify-center bg-background">
+                        <div className="flex flex-col items-center gap-4 rounded-2xl border bg-background p-8 shadow-lg">
                             <Loader2 className="h-12 w-12 animate-spin text-primary motion-reduce:animate-none" />
                             <div className="flex flex-col items-center">
-                                <p className="text-lg font-semibold bg-gradient-to-br from-foreground to-foreground/70 bg-clip-text text-transparent">
+                                <p className="text-lg font-semibold text-foreground">
                                     {t("initializing")}
                                 </p>
-                                <p className="mt-1 animate-pulse text-xs text-muted-foreground motion-reduce:animate-none">
+                                <p className="mt-1 text-xs text-muted-foreground">
                                     {t("preparing")}
                                 </p>
                             </div>

@@ -28,6 +28,7 @@ logger = logging.getLogger(__name__)
 
 _LUA_DIR = Path(__file__).parents[1] / "database" / "lua"
 _STORAGE_RESERVE_SCRIPT = (_LUA_DIR / "storage_reserve.lua").read_text(encoding="utf-8")
+_STORAGE_RENEW_SCRIPT = (_LUA_DIR / "storage_renew.lua").read_text(encoding="utf-8")
 _STORAGE_RELEASE_SCRIPT = (_LUA_DIR / "storage_release.lua").read_text(encoding="utf-8")
 _STORAGE_RESERVATION_EXPIRIES = "storage:upload_reservations:expiries"
 _STORAGE_RESERVATION_SIZES = "storage:upload_reservations:sizes"
@@ -98,20 +99,15 @@ async def _recent_storage_usage(db: AsyncSession) -> int:
     return _cached_usage[1]
 
 
-async def reserve_storage_limit(
+async def _run_reservation_script(
+    script: str,
     size_bytes: int,
     reservation_id: str,
     redis: RedisClient,
     db: AsyncSession,
-    *,
-    ttl_seconds: int = _STORAGE_RESERVATION_TTL,
+    ttl_seconds: int,
 ) -> None:
-    """Atomically reserve global capacity for an in-flight upload.
-
-    Each process reuses its sum for a few seconds. Uploads that commit and release
-    their reservation meanwhile are missed, so the limit can be slightly exceeded.
-    The next sum counts them, so the overshoot never accumulates.
-    """
+    """Run a capacity script; raise STORAGE_FULL when it refuses the reservation."""
     if ttl_seconds <= 0:
         raise ValueError("reservation TTL must be positive")
     if not settings.max_storage_gb:
@@ -121,9 +117,9 @@ async def reserve_storage_limit(
     max_bytes = int(settings.max_storage_gb * 1024 * 1024 * 1024)
     now = int(time.time())
     try:
-        reserve = redis.register_script(_STORAGE_RESERVE_SCRIPT)
+        run = redis.register_script(script)
         accepted = int(
-            await reserve(
+            await run(
                 keys=_STORAGE_RESERVATION_KEYS,
                 args=[reservation_id, size_bytes, now + ttl_seconds, now, max_bytes, usage],
                 client=redis,
@@ -147,6 +143,39 @@ async def reserve_storage_limit(
             "Please contact an administrator.",
             code=UploadErrorCode.STORAGE_FULL,
         )
+
+
+async def reserve_storage_limit(
+    size_bytes: int,
+    reservation_id: str,
+    redis: RedisClient,
+    db: AsyncSession,
+    *,
+    ttl_seconds: int = _STORAGE_RESERVATION_TTL,
+) -> None:
+    """Atomically reserve global capacity for an in-flight upload.
+
+    Each process reuses its sum for a few seconds. Uploads that commit and release
+    their reservation meanwhile are missed, so the limit can be slightly exceeded.
+    The next sum counts them, so the overshoot never accumulates.
+    """
+    await _run_reservation_script(
+        _STORAGE_RESERVE_SCRIPT, size_bytes, reservation_id, redis, db, ttl_seconds
+    )
+
+
+async def renew_storage_reservation(
+    size_bytes: int,
+    reservation_id: str,
+    redis: RedisClient,
+    db: AsyncSession,
+    *,
+    ttl_seconds: int = _STORAGE_RESERVATION_TTL,
+) -> None:
+    """Atomically renew an in-flight upload's capacity reservation."""
+    await _run_reservation_script(
+        _STORAGE_RENEW_SCRIPT, size_bytes, reservation_id, redis, db, ttl_seconds
+    )
 
 
 async def release_storage_reservation(reservation_id: str, redis: Any) -> None:

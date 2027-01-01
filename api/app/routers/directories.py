@@ -20,6 +20,7 @@ from app.core.database.database import get_db
 from app.core.database.post_commit import add_post_commit_sse
 from app.core.database.redis import RedisClient, get_redis, redis_client
 from app.core.events.limiter import limiter
+from app.core.storage.content_disposition import ascii_filename_fallback
 from app.core.storage.facade import stream_object
 from app.dependencies.auth import ReadUser, get_current_user
 from app.dependencies.database import CommittedDb
@@ -255,7 +256,7 @@ async def download_directory_zip(
     else:
         dir_name, entries = await _download_entries(db, id)
 
-    safe_name = dir_name.encode("ascii", "replace").decode("ascii").replace("/", "_") or "directory"
+    safe_name = ascii_filename_fallback(dir_name).replace("/", "_") or "directory"
     encoded_name = quote(dir_name)
     disposition = f"attachment; filename=\"{safe_name}.zip\"; filename*=UTF-8''{encoded_name}.zip"
 

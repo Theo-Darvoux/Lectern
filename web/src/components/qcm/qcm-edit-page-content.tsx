@@ -11,6 +11,7 @@ import { QCMAutosavedEditor } from "@/components/qcm/qcm-autosaved-editor";
 import { applyStagedEdits } from "@/hooks/use-augmented-listing";
 import { getMaterialFileUrl, apiFetch, invalidateMaterialFileUrl } from "@/lib/api-client";
 import { MIME_QCM } from "@/lib/file-utils";
+import { fetchQcmLimits } from "@/lib/qcm-limits";
 import { submitDirectOperations } from "@/lib/pr-client";
 import { fetchStagedQcm, stageQcmFile } from "@/lib/qcm-draft";
 import type { QCMFile, QCMMeta } from "@/lib/qcm-types";
@@ -29,7 +30,7 @@ async function fetchLiveQcm(materialId: string): Promise<QCMFile> {
   const res = await fetch(await getMaterialFileUrl(materialId));
   if (!res.ok) throw new Error(`HTTP ${res.status}`);
   const json = await res.json();
-  if (!validateQCMFile(json)) throw new Error("Invalid QCM file format");
+  if (!validateQCMFile(json, await fetchQcmLimits())) throw new Error("Invalid QCM file format");
   return json;
 }
 

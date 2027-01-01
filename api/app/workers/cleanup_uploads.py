@@ -31,6 +31,7 @@ from app.models.dead_letter import DeadLetterJob
 from app.models.material import MaterialVersion
 from app.models.pull_request import PRFileClaim, PRStatus, PullRequest
 from app.models.upload import Upload
+from app.services.upload import TUS_ACTIVE_SESSIONS, TUS_STATE_PREFIX
 
 logger = logging.getLogger(__name__)
 
@@ -86,18 +87,47 @@ async def _reap_expired_legacy_material_key(
     return True
 
 
+async def _live_tus_sessions(redis) -> tuple[set[str], set[str]]:
+    """Return the S3 upload ids and upload ids referenced by live TUS session state."""
+    s3_upload_ids: set[str] = set()
+    upload_ids: set[str] = set()
+    members = await redis.smembers(TUS_ACTIVE_SESSIONS)
+    for raw_tid in list(members):
+        tid = raw_tid.decode() if isinstance(raw_tid, bytes) else raw_tid
+        state = await redis.hgetall(f"{TUS_STATE_PREFIX}{tid}")
+        if not state:
+            await redis.srem(TUS_ACTIVE_SESSIONS, tid)
+            continue
+        decoded = {
+            (k.decode() if isinstance(k, bytes) else k): (v.decode() if isinstance(v, bytes) else v)
+            for k, v in state.items()
+        }
+        if decoded.get("s3_upload_id"):
+            s3_upload_ids.add(decoded["s3_upload_id"])
+        if decoded.get("upload_id"):
+            upload_ids.add(decoded["upload_id"])
+    return s3_upload_ids, upload_ids
+
+
 async def _expire_pending_uploads(redis) -> None:
     # Resumable sessions may stay pending for 24 hours, so the cutoff must exceed that.
     cutoff = datetime.now(UTC) - timedelta(hours=25)
+    # An upload with a live TUS session is still active: its state key is refreshed
+    # by every PATCH and only expires after TUS_STATE_TTL of inactivity, so it must
+    # not be failed on created_at alone.
+    _, live_tus_upload_ids = await _live_tus_sessions(redis)
     async with async_session_factory() as db:
+        statement = (
+            update(Upload).where(Upload.status == "pending").where(Upload.created_at < cutoff)
+        )
+        if live_tus_upload_ids:
+            statement = statement.where(Upload.upload_id.notin_(sorted(live_tus_upload_ids)))
         rows = list(
             (
                 await db.execute(
-                    update(Upload)
-                    .where(Upload.status == "pending")
-                    .where(Upload.created_at < cutoff)
-                    .values(status="failed", error_detail="Upload never completed (timed out)")
-                    .returning(Upload.upload_id, Upload.user_id, Upload.quarantine_key)
+                    statement.values(
+                        status="failed", error_detail="Upload never completed (timed out)"
+                    ).returning(Upload.upload_id, Upload.user_id, Upload.quarantine_key)
                 )
             ).all()
         )
@@ -162,14 +192,39 @@ async def _expire_stale_pull_requests(redis) -> None:
         )
 
 
-async def _abort_stale_multipart_uploads() -> None:
+async def _abort_stale_multipart_uploads(redis) -> None:
     cutoff = datetime.now(UTC) - timedelta(hours=24)
+    active_s3_ids, _ = await _live_tus_sessions(redis)
+    # The DB is authoritative for live ownership. Never abort blindly when that
+    # protection set cannot be loaded (same fail-closed rule as reconcile_multipart).
+    try:
+        async with async_session_factory() as db:
+            rows = await db.scalars(
+                select(Upload.upload_id).where(Upload.status.in_(("pending", "processing")))
+            )
+            live_upload_ids = {str(row) for row in rows}
+    except Exception as exc:
+        logger.error("cleanup: cannot load live uploads; skipping multipart abort: %s", exc)
+        return
     aborted = 0
     async for mp in list_multipart_uploads():
         initiated = mp["Initiated"]
-        if isinstance(initiated, datetime) and initiated < cutoff:
-            await abort_multipart_upload(cast(str, mp["Key"]), cast(str, mp["UploadId"]))
-            aborted += 1
+        if not isinstance(initiated, datetime) or initiated >= cutoff:
+            continue
+        s3_upload_id = cast(str, mp["UploadId"])
+        key = cast(str, mp["Key"])
+        # A live TUS session still references this multipart upload: its state key
+        # is refreshed by every PATCH, so Initiated alone must not abort it.
+        if s3_upload_id in active_s3_ids:
+            continue
+        # quarantine/{user_id}/{upload_id}/{filename}
+        parts = key.split("/")
+        upload_id = parts[2] if len(parts) >= 4 and parts[0] == "quarantine" else None
+        # Skip if the DB shows this upload is still pending or processing.
+        if upload_id and upload_id in live_upload_ids:
+            continue
+        await abort_multipart_upload(key, s3_upload_id)
+        aborted += 1
     if aborted:
         logger.info("Aborted %d stale S3 multipart uploads (older than 24h)", aborted)
 
@@ -194,9 +249,6 @@ async def _collect_protected_keys() -> set[str]:
             )
         )
         protected.update(key for key in unfinished if key)
-
-        # Rerunning a dead-lettered upload needs its original bytes. Once an operator asks
-        # for the rerun, keep them until the new job has had time to start.
         rerunnable = await db.scalars(
             select(DeadLetterJob.payload).where(
                 DeadLetterJob.job_name == "process_upload",
@@ -212,6 +264,27 @@ async def _collect_protected_keys() -> set[str]:
             for payload in rerunnable
             if payload.get("quarantine_key")
         )
+        long_resolved = await db.scalars(
+            select(DeadLetterJob.payload).where(
+                DeadLetterJob.job_name == "process_upload",
+                DeadLetterJob.created_at > now - DEAD_LETTER_RETENTION,
+                DeadLetterJob.resolved_at.is_not(None),
+                DeadLetterJob.resolved_at <= now - _RERUN_START_MARGIN,
+            )
+        )
+        stale_keys = [
+            str(payload["quarantine_key"])
+            for payload in long_resolved
+            if payload.get("quarantine_key")
+        ]
+        if stale_keys:
+            still_failed = await db.scalars(
+                select(Upload.quarantine_key).where(
+                    Upload.status == "failed",
+                    Upload.quarantine_key.in_(stale_keys),
+                )
+            )
+            protected.update(key for key in still_failed if key)
     return protected
 
 
@@ -434,7 +507,7 @@ async def cleanup_uploads(ctx: dict) -> None:  # type: ignore[type-arg]
     await step("expire pending uploads", _expire_pending_uploads(redis))
     await step("expire CAS staging claims", _expire_cas_staging_claims())
     await step("expire pull requests", _expire_stale_pull_requests(redis))
-    await step("abort multipart uploads", _abort_stale_multipart_uploads())
+    await step("abort multipart uploads", _abort_stale_multipart_uploads(redis))
 
     # Without this set, the deletions below could remove files that are still needed.
     protected_keys = await step("collect protected keys", _collect_protected_keys())

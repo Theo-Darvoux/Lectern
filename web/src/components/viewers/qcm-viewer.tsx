@@ -24,6 +24,7 @@ import { Button } from "@/components/ui/button";
 import { Progress } from "@/components/ui/progress";
 import { cn } from "@/lib/utils";
 import { validateQCMFile } from "@/lib/qcm-utils";
+import { fetchQcmLimits } from "@/lib/qcm-limits";
 import type { QCMFile, QCMQuestion } from "@/lib/qcm-types";
 import { getMaterialFileUrl } from "@/lib/api-client";
 import { useTranslations } from "next-intl";
@@ -575,7 +576,7 @@ export function QCMViewer({
         const res = await fetch(url);
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
         const json = await res.json();
-        if (!validateQCMFile(json)) throw new Error("Invalid QCM file format");
+        if (!validateQCMFile(json, await fetchQcmLimits())) throw new Error("Invalid QCM file format");
         if (!cancelled) {
           setQcm(json);
           const states: Record<string, QuestionState> = {};

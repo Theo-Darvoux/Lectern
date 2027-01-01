@@ -144,6 +144,28 @@ def validate_backup_archive(
                     raise ValueError("Backup exceeds the total database row-count limit")
                 db_data[table] = rows
 
+            if version == "2.0":
+                missing = [t for t in tables if t != "installation_state" and t not in db_data]
+                if missing:
+                    raise ValueError(f"Backup is missing declared tables: {missing[:3]!r}")
+                row_counts = manifest.get("db_row_counts")
+                if row_counts is not None:
+                    if not isinstance(row_counts, dict):
+                        raise ValueError("Backup row-count manifest is invalid")
+                    for table, count in row_counts.items():
+                        if (
+                            not isinstance(table, str)
+                            or table not in tables
+                            or not isinstance(count, int)
+                            or isinstance(count, bool)
+                            or count < 0
+                        ):
+                            raise ValueError("Backup row-count manifest is invalid")
+                        if table in db_data and len(db_data[table]) != count:
+                            raise ValueError(
+                                f"Backup table {table!r} row count does not match its manifest"
+                            )
+
             metadata_info = by_name.get("s3_metadata.json")
             raw_metadata = (
                 json.loads(_read_zip_entry_bounded(zf, metadata_info, BACKUP_METADATA_MAX_BYTES))

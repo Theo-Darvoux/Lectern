@@ -299,7 +299,6 @@ async def test_pipeline_enqueues_post_scan_job_after_scan() -> None:
             AsyncMock(return_value=finalize_result),
         ),
         patch("app.workers.upload.pipeline.UploadWorkerRepository") as mock_repo,
-        patch("app.config.settings.bazaar_async_enabled", False),
     ):
         repo_instance = mock_repo.return_value
         repo_instance.is_upload_cancelled = AsyncMock(return_value=False)
@@ -373,7 +372,6 @@ async def test_pipeline_emits_clean_status_after_scan() -> None:
         ),
         patch("app.workers.upload.pipeline.UploadWorkerRepository") as mock_repo,
         patch("app.core.database.redis.arq_pool", AsyncMock()),
-        patch("app.config.settings.bazaar_async_enabled", False),
     ):
         repo_instance = mock_repo.return_value
         repo_instance.is_upload_cancelled = AsyncMock(return_value=False)
@@ -435,7 +433,6 @@ async def test_pipeline_does_not_thumbnail_in_job1() -> None:
         ),
         patch("app.workers.upload.pipeline.UploadWorkerRepository") as mock_repo,
         patch("app.core.database.redis.arq_pool", AsyncMock()),
-        patch("app.config.settings.bazaar_async_enabled", False),
         # These must NOT be imported or called in pipeline.py anymore
         patch("app.workers.upload.stages.thumbnail.run_thumbnail_stage", mock_thumbnail),
     ):
@@ -493,7 +490,6 @@ async def test_pipeline_sets_processing_status_pending_in_db() -> None:
         ),
         patch("app.workers.upload.pipeline.UploadWorkerRepository") as mock_repo,
         patch("app.core.database.redis.arq_pool", AsyncMock()),
-        patch("app.config.settings.bazaar_async_enabled", False),
     ):
         repo_instance = mock_repo.return_value
         repo_instance.is_upload_cancelled = AsyncMock(return_value=False)

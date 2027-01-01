@@ -46,7 +46,7 @@ export function AudioPlayer({ materialId, fileKey }: AudioPlayerProps) {
     // The file whose metadata announced a recording short enough to decode.
     const [waveformUrl, setWaveformUrl] = useState<string | null>(null);
  
-    const streamUrl = `${API_BASE}/materials/${materialId}/file?v=${fileKey}`;
+    const streamUrl = `${API_BASE}/materials/${materialId}/file?file_key=${encodeURIComponent(fileKey)}`;
  
     const audioRef = useRef<HTMLAudioElement>(null);
     const canvasRef = useRef<HTMLCanvasElement>(null);
@@ -61,7 +61,7 @@ export function AudioPlayer({ materialId, fileKey }: AudioPlayerProps) {
 
         const loadWaveform = async () => {
             try {
-                const blob = await fetchMaterialBlob(materialId);
+                const blob = await fetchMaterialBlob(materialId, fileKey);
                 if (cancelled) return;
                 const data = await blob.arrayBuffer();
                 if (cancelled) return;
@@ -75,7 +75,7 @@ export function AudioPlayer({ materialId, fileKey }: AudioPlayerProps) {
         void loadWaveform();
 
         return () => { cancelled = true; };
-    }, [materialId, streamUrl, waveformUrl]);
+    }, [fileKey, materialId, streamUrl, waveformUrl]);
 
     const drawWaveform = useCallback((buffer: AudioBuffer, color: string, canvasEl: HTMLCanvasElement) => {
         const ctx = canvasEl.getContext("2d");
@@ -247,8 +247,15 @@ export function AudioPlayer({ materialId, fileKey }: AudioPlayerProps) {
                                     </div>
                                 )}
                                 <div className="absolute inset-y-0 w-px bg-foreground/20 dark:bg-white/20 opacity-0 group-hover:opacity-100 pointer-events-none transition-opacity" id="hover-line" />
-                                <div 
-                                    className="absolute inset-0 z-10"
+                                <div
+                                    className="absolute inset-0 z-10 rounded-xl focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary"
+                                    role="slider"
+                                    tabIndex={0}
+                                    aria-label={t("seek")}
+                                    aria-valuemin={0}
+                                    aria-valuemax={duration}
+                                    aria-valuenow={currentTime}
+                                    aria-valuetext={`${formatTime(currentTime)} / ${formatTime(duration)}`}
                                     onClick={(e) => {
                                         const rect = e.currentTarget.getBoundingClientRect();
                                         const x = e.clientX - rect.left;
@@ -260,6 +267,23 @@ export function AudioPlayer({ materialId, fileKey }: AudioPlayerProps) {
                                             const rect = e.currentTarget.getBoundingClientRect();
                                             const x = e.clientX - rect.left;
                                             line.style.left = `${x}px`;
+                                        }
+                                    }}
+                                    onKeyDown={(e) => {
+                                        // Même pas de 10 s que les boutons skip existants.
+                                        const step = 10;
+                                        if (e.key === "ArrowLeft" || e.key === "ArrowDown") {
+                                            e.preventDefault();
+                                            handleSeek(Math.max(0, currentTime - step));
+                                        } else if (e.key === "ArrowRight" || e.key === "ArrowUp") {
+                                            e.preventDefault();
+                                            handleSeek(Math.min(duration, currentTime + step));
+                                        } else if (e.key === "Home") {
+                                            e.preventDefault();
+                                            handleSeek(0);
+                                        } else if (e.key === "End") {
+                                            e.preventDefault();
+                                            handleSeek(duration);
                                         }
                                     }}
                                 />
@@ -293,20 +317,20 @@ export function AudioPlayer({ materialId, fileKey }: AudioPlayerProps) {
                             </div>
 
                             <div className="flex items-center gap-8">
-                                <Button variant="ghost" size="icon" className="h-12 w-12 text-muted-foreground hover:text-foreground hover:bg-muted rounded-full transition-all active:scale-90" onClick={() => skip(-10)}>
+                                <Button variant="ghost" size="icon" className="h-12 w-12 text-muted-foreground hover:text-foreground hover:bg-muted rounded-full transition-all active:scale-90" onClick={() => skip(-10)} aria-label={t("skipBack")}>
                                     <RotateCcw className="h-6 w-6" />
                                 </Button>
-                                <Button size="icon" className="h-20 w-20 rounded-full shadow-lg bg-foreground hover:bg-foreground text-background hover:scale-105 active:scale-95 transition-all duration-300 group relative border-4 border-background dark:border-transparent" onClick={togglePlay}>
+                                <Button size="icon" className="h-20 w-20 rounded-full shadow-lg bg-foreground hover:bg-foreground text-background hover:scale-105 active:scale-95 transition-all duration-300 group relative border-4 border-background dark:border-transparent" onClick={togglePlay} aria-label={isPlaying ? t("pause") : t("play")}>
                                     <div className="absolute inset-0 rounded-full bg-primary opacity-0 group-hover:opacity-10 transition-opacity" />
                                     {isPlaying ? <Pause className="h-8 w-8 fill-current" /> : <Play className="h-8 w-8 fill-current ml-1" />}
                                 </Button>
-                                <Button variant="ghost" size="icon" className="h-12 w-12 text-muted-foreground hover:text-foreground hover:bg-muted rounded-full transition-all active:scale-90" onClick={() => skip(10)}>
+                                <Button variant="ghost" size="icon" className="h-12 w-12 text-muted-foreground hover:text-foreground hover:bg-muted rounded-full transition-all active:scale-90" onClick={() => skip(10)} aria-label={t("skipForward")}>
                                     <RotateCw className="h-6 w-6" />
                                 </Button>
                             </div>
 
                             <div className="flex items-center gap-4 min-w-[140px] justify-end group/volume">
-                                <Button variant="ghost" size="icon" className="h-10 w-10 text-muted-foreground hover:text-foreground rounded-full transition-colors" onClick={toggleMute}>
+                                <Button variant="ghost" size="icon" className="h-10 w-10 text-muted-foreground hover:text-foreground rounded-full transition-colors" onClick={toggleMute} aria-label={isMuted || volume === 0 ? t("unmute") : t("mute")}>
                                     {isMuted || volume === 0 ? <VolumeX className="h-5 w-5" /> : <Volume2 className="h-5 w-5" />}
                                 </Button>
                                 <div className="relative w-24 h-1.5 flex items-center">
@@ -314,6 +338,7 @@ export function AudioPlayer({ materialId, fileKey }: AudioPlayerProps) {
                                         type="range" min={0} max={1} step={0.01}
                                         value={isMuted ? 0 : volume}
                                         onChange={(e) => handleVolumeChange(parseFloat(e.target.value))}
+                                        aria-label={t("volume")}
                                         className="w-full h-full bg-muted-foreground/20 dark:bg-muted rounded-full appearance-none cursor-pointer accent-foreground transition-all group-hover/volume:h-2"
                                     />
                                 </div>

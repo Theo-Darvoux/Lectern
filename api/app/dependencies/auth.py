@@ -5,6 +5,7 @@ from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from jwt import InvalidTokenError
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.config import settings
 from app.core.common.exceptions import ForbiddenError, UnauthorizedError
 from app.core.database.database import get_db
 from app.core.database.redis import RedisClient, get_redis
@@ -61,6 +62,8 @@ async def _validate_token_payload(
         raise UnauthorizedError("User not found")
     if not token_matches_auth_generation(payload, user):
         raise UnauthorizedError("Credentials require reauthentication")
+    if user.role == UserRole.GUEST and not settings.guest_access_enabled:
+        raise UnauthorizedError("Guest access is disabled", code="GUEST_ACCESS_DISABLED")
     if user.role == UserRole.PENDING:
         raise ForbiddenError("Account pending admin approval", code="USER_PENDING")
     return user

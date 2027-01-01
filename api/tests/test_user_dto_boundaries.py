@@ -1,4 +1,7 @@
 import uuid
+from collections.abc import Iterator
+from contextlib import contextmanager
+from unittest.mock import patch
 
 from httpx import AsyncClient
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -37,6 +40,15 @@ def _auth_headers(user: User) -> dict[str, str]:
 
     token, _ = create_access_token(str(user.id), user.role.value, user.email)
     return {"Authorization": f"Bearer {token}"}
+
+
+@contextmanager
+def _enable_guest_access() -> Iterator[None]:
+    """Guest credentials are only honored while guest access is enabled."""
+    from app.config import settings
+
+    with patch.object(settings, "guest_access_enabled", True):
+        yield
 
 
 async def test_self_profile_keeps_private_account_state(
@@ -235,7 +247,8 @@ async def test_guest_browse_projects_public_version_metadata(
     db_session.add(version)
     await db_session.commit()
 
-    guest_resp = await client.get("/api/browse", headers=_auth_headers(guest))
+    with _enable_guest_access():
+        guest_resp = await client.get("/api/browse", headers=_auth_headers(guest))
     assert guest_resp.status_code == 200
     public_item = next(
         item for item in guest_resp.json()["materials"] if item["id"] == str(material.id)
@@ -281,9 +294,10 @@ async def test_guest_browse_projects_public_version_metadata(
         guest.email,
         session_id="public-browse-guest",
     )
-    guest_response = await client.get(
-        "/api/browse", headers={"Authorization": f"Bearer {guest_token}"}
-    )
+    with _enable_guest_access():
+        guest_response = await client.get(
+            "/api/browse", headers={"Authorization": f"Bearer {guest_token}"}
+        )
     assert guest_response.status_code == 200
     guest_item = next(
         item for item in guest_response.json()["materials"] if item["id"] == str(material.id)
@@ -324,9 +338,15 @@ async def test_pr_comment_author_is_minimal_for_other_users(
 
 
 async def test_guest_material_detail_popular_and_home_use_public_projection(
-    client: AsyncClient, db_session: AsyncSession
+    client: AsyncClient, db_session: AsyncSession, monkeypatch
 ) -> None:
     """A freely mintable guest identity must not recover member-only DTO fields."""
+    from app.config import settings
+
+    # Guest credentials are only honored while guest access is enabled; this
+    # test exercises the public projection of an activated guest.
+    monkeypatch.setattr(settings, "guest_access_enabled", True)
+
     author = await _create_user(db_session, name="Guest Boundary Author")
     guest = User(
         id=uuid.uuid4(),

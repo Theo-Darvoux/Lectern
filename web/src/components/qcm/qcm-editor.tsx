@@ -63,7 +63,6 @@ import {
   createEmptyAnswer,
   countQCMQuestions,
 } from "@/lib/qcm-utils";
-import { MAX_IMAGES_PER_QCM } from "@/lib/qcm-types";
 import {
   processQcmImageFile,
   QcmImageError,
@@ -104,6 +103,7 @@ function useImageInsert(
   textareaRef: React.RefObject<HTMLTextAreaElement | null>,
 ) {
   const { addImages } = useQCMImages();
+  const { max_images_per_qcm: maxImagesPerQcm, max_image_chars: maxImageChars } = useQcmLimits();
   const t = useTranslations("QCM.editor");
   const [busy, setBusy] = useState(false);
 
@@ -121,7 +121,7 @@ function useImageInsert(
       const dataUrls: string[] = [];
       for (const file of images) {
         try {
-          dataUrls.push(await processQcmImageFile(file));
+          dataUrls.push(await processQcmImageFile(file, maxImageChars));
         } catch (err) {
           toast.error(
             err instanceof QcmImageError && err.code === "too-large"
@@ -135,7 +135,7 @@ function useImageInsert(
 
       const { value, onChange, addImages } = current.current;
       const ids = addImages(dataUrls);
-      if (ids.length < dataUrls.length) toast.error(t("imageTooMany", { max: MAX_IMAGES_PER_QCM }));
+      if (ids.length < dataUrls.length) toast.error(t("imageTooMany", { max: maxImagesPerQcm }));
       if (ids.length === 0) return;
 
       const snippet = ids.map((id) => `\n![](${qcmImageRef(id)})\n`).join("");
@@ -150,7 +150,7 @@ function useImageInsert(
         ta.setSelectionRange(caret, caret);
       });
     },
-    [t, textareaRef],
+    [t, textareaRef, maxImageChars, maxImagesPerQcm],
   );
 
   const onPaste = useCallback(
@@ -766,15 +766,16 @@ export function QCMEditor({
     initialData ?? { version: 1, chapters: [createEmptyChapter(t("defaultChapter", { number: 1 }))] },
   );
 
+  const { max_images_per_qcm: maxImagesPerQcm, max_image_chars: maxImageChars } = useQcmLimits();
   const images = qcm.images;
   const addImages = useCallback(
     (dataUrls: string[]): string[] => {
-      const free = Math.max(0, MAX_IMAGES_PER_QCM - Object.keys(images ?? {}).length);
+      const free = Math.max(0, maxImagesPerQcm - Object.keys(images ?? {}).length);
       const added = dataUrls.slice(0, free).map((url) => [generateQcmImageId(), url] as const);
       setQcm((prev) => ({ ...prev, images: { ...prev.images, ...Object.fromEntries(added) } }));
       return added.map(([id]) => id);
     },
-    [images],
+    [images, maxImagesPerQcm],
   );
 
   const imagesContextValue = useMemo<QCMImagesContextValue>(
@@ -849,7 +850,7 @@ export function QCMEditor({
     if (!file) return;
     setIsImporting(true);
     try {
-      const { qcm: result, skippedQuestions, skippedImages } = await importMoodleQcm(file);
+      const { qcm: result, skippedQuestions, skippedImages } = await importMoodleQcm(file, maxImageChars);
       if (skippedQuestions > 0 || skippedImages > 0) {
         toast.warning(
           t("moodleSkipped", { questions: skippedQuestions, images: skippedImages }),

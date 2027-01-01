@@ -7587,7 +7587,9 @@ export interface operations {
     };
     inline_material_api_materials__material_id__inline_get: {
         parameters: {
-            query?: never;
+            query?: {
+                file_key?: string | null;
+            };
             header?: never;
             path: {
                 material_id: string;
@@ -7686,7 +7688,9 @@ export interface operations {
     };
     stream_material_file_api_materials__material_id__file_get: {
         parameters: {
-            query?: never;
+            query?: {
+                file_key?: string | null;
+            };
             header?: never;
             path: {
                 material_id: string;
@@ -7979,7 +7983,9 @@ export interface operations {
     };
     get_material_text_content_api_materials__material_id__text_content_get: {
         parameters: {
-            query?: never;
+            query?: {
+                file_key?: string | null;
+            };
             header?: never;
             path: {
                 material_id: string;

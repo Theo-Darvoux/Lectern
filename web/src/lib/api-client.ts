@@ -1,6 +1,7 @@
 import { clearAccessToken, getAccessToken, setAccessToken, decodeToken } from "./auth-tokens";
 import type { UserBrief } from "./guest";
 import { ResourceCache } from "./resource-cache";
+import { useAuthStore } from "./stores";
 
 /** Result of a token refresh. `user` is present when the server folds the
  *  caller's profile into the refresh response (reload bootstrap fast-path),
@@ -339,7 +340,8 @@ const _urlCache = new ResourceCache<string, string>({
  *  new version never reuses the previous one's URL even if its live-update
  *  event was missed. Callers that do not know it share the per-material entry. */
 function fileUrlCacheKey(materialId: string, fileKey?: string): string {
-    return fileKey ? `${materialId}:${fileKey}` : materialId;
+    const ownerId = useAuthStore.getState().user?.id ?? "anonymous";
+    return JSON.stringify([ownerId, materialId, fileKey ?? null]);
 }
 
 export async function getMaterialFileUrl(
@@ -350,7 +352,8 @@ export async function getMaterialFileUrl(
     const key = fileUrlCacheKey(materialId, fileKey);
     const cached = _urlCache.get(key);
     if (cached) return cached;
-    const { url } = await apiFetch<{ url: string }>(`/materials/${materialId}/inline`, {
+    const query = fileKey ? `?file_key=${encodeURIComponent(fileKey)}` : "";
+    const { url } = await apiFetch<{ url: string }>(`/materials/${materialId}/inline${query}`, {
         signal,
         timeoutMs: 15_000,
     });
@@ -363,6 +366,11 @@ export async function getMaterialFileUrl(
  *  otherwise the stale URL keeps pointing at the previous version's file_key. */
 export function invalidateMaterialFileUrl(materialId: string): void {
     _urlCache.invalidateTag(`material:${materialId}`);
+}
+
+/** Drop every signed URL when the authenticated owner changes. */
+export function clearMaterialFileUrlCache(): void {
+    _urlCache.clear();
 }
 
 export async function fetchMaterialFile(
@@ -382,8 +390,8 @@ export async function fetchMaterialFile(
 }
 
 
-export async function fetchMaterialBlob(materialId: string): Promise<Blob> {
-    const res = await fetchMaterialFile(materialId);
+export async function fetchMaterialBlob(materialId: string, fileKey?: string): Promise<Blob> {
+    const res = await fetchMaterialFile(materialId, undefined, fileKey);
     return res.blob();
 }
 

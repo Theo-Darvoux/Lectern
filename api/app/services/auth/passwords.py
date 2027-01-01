@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import dataclass
+from typing import Any
 
 from passlib.context import CryptContext
 from sqlalchemy import select
@@ -22,7 +23,26 @@ class PasswordResetDelivery:
     reset_link: str
 
 
-pwd_context = CryptContext(schemes=["bcrypt"], deprecated="auto")
+_BCRYPT_TRUNCATE_BYTES = 72
+
+
+class _PasswordContext(CryptContext):
+    """CryptContext keeping the wrapped scheme's cost in sync with bcrypt's.
+
+    Operators and the test suite tune ``bcrypt__rounds``; without this cascade
+    ``bcrypt_sha256`` would silently keep its own default cost.
+    """
+
+    def update(self, **kwds: Any) -> None:
+        if "bcrypt__rounds" in kwds and "bcrypt_sha256__rounds" not in kwds:
+            kwds["bcrypt_sha256__rounds"] = kwds["bcrypt__rounds"]
+        super().update(**kwds)
+
+
+pwd_context = _PasswordContext(
+    schemes=["bcrypt_sha256", "bcrypt"],
+    deprecated=["bcrypt"],
+)
 
 
 def verify_password(plain_password: str, hashed_password: str) -> bool:
@@ -59,6 +79,15 @@ async def authenticate_user(db: AsyncSession, email: str, password: str) -> User
     is_valid = await _verify_password_bounded(password, password_hash)
     if user is None or not user.password_hash or not is_valid:
         return None
+    if password_hash.startswith("$2") and len(password.encode("utf-8")) > _BCRYPT_TRUNCATE_BYTES:
+        raise UnauthorizedError(
+            "This account's password uses a legacy hash that truncated passwords "
+            "longer than 72 bytes. Please reset your password to sign in.",
+            code="PASSWORD_RESET_REQUIRED",
+        )
+    if pwd_context.needs_update(password_hash):
+        user.password_hash = await _hash_password_bounded(password)
+        await db.flush()
     return user
 
 

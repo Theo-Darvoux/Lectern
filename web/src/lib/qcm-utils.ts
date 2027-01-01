@@ -3,6 +3,7 @@ import {
   MAX_ANSWERS_PER_QUESTION,
   MAX_QUESTIONS_PER_QCM,
   MAX_IMAGES_PER_QCM,
+  QCM_IMAGE_MAX_CHARS,
 } from "./qcm-types";
 import type { QcmLimits } from "./qcm-limits";
 
@@ -43,10 +44,16 @@ export function countQCMQuestions(qcm: QCMFile): number {
   return qcm.chapters.reduce((sum, ch) => sum + ch.questions.length, 0);
 }
 
-/** Runtime validation — returns true if the unknown value is a valid QCMFile. */
+/** Runtime validation — returns true if the unknown value is a valid QCMFile.
+ *
+ * `limits` is the DTO served by GET /api/qcm/limits; when omitted, the documented
+ * fallbacks matching the API defaults are used. Mirrors the API's stage validation.
+ */
 export function validateQCMFile(qcm: unknown, limits?: QcmLimits): qcm is QCMFile {
   const maxAnswers = limits?.max_answers_per_question ?? MAX_ANSWERS_PER_QUESTION;
   const maxQuestions = limits?.max_questions_per_qcm ?? MAX_QUESTIONS_PER_QCM;
+  const maxImages = limits?.max_images_per_qcm ?? MAX_IMAGES_PER_QCM;
+  const maxImageChars = limits?.max_image_chars ?? QCM_IMAGE_MAX_CHARS;
   if (typeof qcm !== "object" || qcm === null) return false;
   const obj = qcm as Record<string, unknown>;
   if (obj.version !== 1) return false;
@@ -57,9 +64,10 @@ export function validateQCMFile(qcm: unknown, limits?: QcmLimits): qcm is QCMFil
     if (typeof obj.images !== "object" || obj.images === null || Array.isArray(obj.images))
       return false;
     const entries = Object.entries(obj.images as Record<string, unknown>);
-    if (entries.length > MAX_IMAGES_PER_QCM) return false;
+    if (entries.length > maxImages) return false;
     for (const [key, val] of entries) {
       if (!key || typeof val !== "string" || !val.startsWith("data:image/")) return false;
+      if (val.length > maxImageChars) return false;
     }
   }
 

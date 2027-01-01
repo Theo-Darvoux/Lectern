@@ -169,12 +169,21 @@ export function MaterialViewer({
     string,
     unknown
   > | null;
-  const fileName = String(versionInfo?.file_name ?? "");
-  const fileSize = Number(versionInfo?.file_size ?? 0);
+  // A staged edit that replaces the file: non-QCM viewers must read the draft
+  // file (metadata + fileKey), not the live version. QCM keeps its dedicated
+  // staged loading above, and a title-only edit leaves the live file in place.
+  const stagedFile =
+    stagedEdit && hasFileKey(stagedEdit) && stagedEdit.file_mime_type !== MIME_QCM
+      ? stagedEdit
+      : null;
+  const fileName = String(stagedFile?.file_name ?? versionInfo?.file_name ?? "");
+  const fileSize = Number(stagedFile?.file_size ?? versionInfo?.file_size ?? 0);
   const mimeType = String(
-    versionInfo?.file_mime_type ?? "application/octet-stream",
+    stagedFile?.file_mime_type ??
+      versionInfo?.file_mime_type ??
+      "application/octet-stream",
   );
-  const fileKey = String(versionInfo?.file_key ?? "");
+  const fileKey = String(stagedFile?.file_key ?? versionInfo?.file_key ?? "");
 
   // A global drop while a document is open should follow the same mental
   // model as the visible "Add attachment" action. Without this context the
@@ -313,7 +322,7 @@ export function MaterialViewer({
       <div className="relative flex h-full w-full overflow-hidden gap-0">
         <div className="flex-1 flex flex-col min-w-0 min-h-0 relative">
           <div
-            className="z-20 flex shrink-0 items-center justify-between gap-3 border-b bg-background/95 p-2 backdrop-blur-sm sm:px-4 sm:py-2.5 md:px-6"
+            className="z-20 flex shrink-0 items-center justify-between gap-3 border-b bg-background p-2 sm:px-4 sm:py-2.5 md:px-6"
           >
             <div className="flex items-center gap-2 min-w-0 flex-1">
               <Button
@@ -538,7 +547,7 @@ export function MaterialViewer({
               <MarkdownViewer
                 fileKey={fileKey}
                 materialId={materialId}
-                material={material}
+                material={displayMaterial}
                 annotations={threads}
                 targetAnnotationId={targetAnnotationId}
               />

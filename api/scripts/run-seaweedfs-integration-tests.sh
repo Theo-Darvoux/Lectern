@@ -14,6 +14,26 @@ REDIS_TEST_IMAGE=${SEAWEEDFS_REDIS_IMAGE:-docker.io/library/redis:7.4-alpine@sha
 REDIS_CONTAINER_NAME=${SEAWEEDFS_REDIS_CONTAINER_NAME:-lectern-redis-seaweedfs-integration}
 STARTED_REDIS=0
 
+# Ephemeral per-run S3 credentials: generated fresh, rendered into a temporary
+# config mounted into the disposable container, and passed to pytest below.
+# No credential is stored in the repository.
+S3_ACCESS_KEY=$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')
+S3_SECRET_KEY=$(od -An -N32 -tx1 /dev/urandom | tr -d ' \n')
+S3_CONFIG=$(mktemp)
+cat > "$S3_CONFIG" <<EOF
+{
+  "identities": [
+    {
+      "name": "lectern-it",
+      "credentials": [
+        { "accessKey": "$S3_ACCESS_KEY", "secretKey": "$S3_SECRET_KEY" }
+      ],
+      "actions": ["Admin", "Read", "Write", "List", "Tagging"]
+    }
+  ]
+}
+EOF
+
 cleanup() {
     status=$?
     trap - EXIT INT TERM
@@ -27,6 +47,7 @@ cleanup() {
     if [ "$STARTED_REDIS" -eq 1 ]; then
         docker rm -f "$REDIS_CONTAINER_NAME" >/dev/null 2>&1 || true
     fi
+    [ -z "${S3_CONFIG:-}" ] || rm -f "$S3_CONFIG"
     exit "$status"
 }
 trap cleanup EXIT INT TERM
@@ -125,7 +146,7 @@ docker run --detach \
     --name "$CONTAINER_NAME" \
     --publish "127.0.0.1:${SEAWEEDFS_TEST_PORT}:8333" \
     --publish "127.0.0.1:${SEAWEEDFS_MASTER_PORT}:9333" \
-    --volume "$REPO_ROOT/infra/docker/seaweedfs/s3.json:/etc/seaweedfs/s3.json:ro,Z" \
+    --volume "$S3_CONFIG:/etc/seaweedfs/s3.json:ro,Z" \
     "$SEAWEEDFS_IMAGE" \
     server \
     -dir=/data \
@@ -148,7 +169,7 @@ done
 cd "$API_DIR"
 SEAWEEDFS_INTEGRATION=1 \
 SEAWEEDFS_TEST_ENDPOINT="127.0.0.1:${SEAWEEDFS_TEST_PORT}" \
-SEAWEEDFS_TEST_ACCESS_KEY=minioadmin \
-SEAWEEDFS_TEST_SECRET_KEY=minioadmin \
+SEAWEEDFS_TEST_ACCESS_KEY="$S3_ACCESS_KEY" \
+SEAWEEDFS_TEST_SECRET_KEY="$S3_SECRET_KEY" \
 REDIS_URL="$REDIS_URL" \
 uv run pytest -m integration tests/integration/storage -ra "$@"

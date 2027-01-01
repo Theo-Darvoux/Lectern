@@ -19,6 +19,26 @@ S3="${PREFIX}-s3"
 MASTER_DATA_VOLUME="${PREFIX}-master-data"
 MASTER_BACKUP_VOLUME="${PREFIX}-master-backup"
 
+# Ephemeral per-run S3 credentials: generated fresh, rendered into a temporary
+# config mounted into the disposable S3 gateway, and passed to pytest below.
+# No credential is stored in the repository.
+S3_ACCESS_KEY=$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')
+S3_SECRET_KEY=$(od -An -N32 -tx1 /dev/urandom | tr -d ' \n')
+S3_CONFIG=$(mktemp)
+cat > "$S3_CONFIG" <<EOF
+{
+  "identities": [
+    {
+      "name": "lectern-it",
+      "credentials": [
+        { "accessKey": "$S3_ACCESS_KEY", "secretKey": "$S3_SECRET_KEY" }
+      ],
+      "actions": ["Admin", "Read", "Write", "List", "Tagging"]
+    }
+  ]
+}
+EOF
+
 cleanup() {
     status=$?
     trap - EXIT INT TERM
@@ -31,6 +51,7 @@ cleanup() {
     docker rm -f "$S3" "$FILER" "$VOLUME2" "$VOLUME1" "$MASTER" >/dev/null 2>&1 || true
     docker network rm "$NETWORK" >/dev/null 2>&1 || true
     docker volume rm "$MASTER_BACKUP_VOLUME" "$MASTER_DATA_VOLUME" >/dev/null 2>&1 || true
+    [ -z "${S3_CONFIG:-}" ] || rm -f "$S3_CONFIG"
     exit "$status"
 }
 trap cleanup EXIT INT TERM
@@ -316,7 +337,7 @@ done
 
 docker run -d --name "$S3" --network "$NETWORK" \
     -p "127.0.0.1:${S3_PORT}:8333" \
-    -v "$REPO_ROOT/infra/docker/seaweedfs/s3.json:/etc/seaweedfs/s3.json:ro,Z" \
+    -v "$S3_CONFIG:/etc/seaweedfs/s3.json:ro,Z" \
     "$SEAWEEDFS_IMAGE" \
     s3 -ip.bind=0.0.0.0 -port=8333 -filer="$FILER:8888" \
     -config=/etc/seaweedfs/s3.json >/dev/null
@@ -327,8 +348,8 @@ SEAWEEDFS_TOPOLOGY=production \
 SEAWEEDFS_TOPOLOGY_VOLUME1="$VOLUME1" \
 SEAWEEDFS_TOPOLOGY_VOLUME2="$VOLUME2" \
 SEAWEEDFS_TEST_ENDPOINT="127.0.0.1:${S3_PORT}" \
-SEAWEEDFS_TEST_ACCESS_KEY=minioadmin \
-SEAWEEDFS_TEST_SECRET_KEY=minioadmin \
+SEAWEEDFS_TEST_ACCESS_KEY="$S3_ACCESS_KEY" \
+SEAWEEDFS_TEST_SECRET_KEY="$S3_SECRET_KEY" \
 uv run pytest -m integration \
     tests/integration/storage/test_zz_seaweedfs_topology_failover.py \
     -ra "$@"

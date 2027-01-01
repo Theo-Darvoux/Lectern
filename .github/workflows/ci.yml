@@ -85,6 +85,158 @@ jobs:
           tests/integration/test_auth_redis_atomicity.py
           tests/integration/test_storage_redis_atomicity.py
 
+  # Real SeaweedFS (S3) + Redis, started by the repo runner with ephemeral
+  # credentials and the documented opt-in (SEAWEEDFS_INTEGRATION=1,
+  # SEAWEEDFS_TEST_*, REDIS_URL). Without the opt-in every test skips and
+  # pytest still exits 0, so the JUnit gate below fails the job on any skip
+  # or empty collection — a missing service can never go green silently.
+  api-integration-storage:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: api
+    env:
+      JUNIT_REPORT: junit-storage.xml
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: astral-sh/setup-uv@c18668ad3cf93ea998bef934396af7bb5c839dc7 # v10.2.0
+        with:
+          enable-cache: true
+          cache-dependency-glob: api/uv.lock
+      - run: uv sync --frozen --extra dev
+      # The cross-rack failover test requires a multi-node topology and runs
+      # in api-integration-storage-topology; it is excluded here so this job
+      # can require zero skips.
+      - name: Run SeaweedFS storage integration tests (real S3 + Redis)
+        run: >-
+          ./scripts/run-seaweedfs-integration-tests.sh
+          --junitxml="$JUNIT_REPORT"
+          --ignore=tests/integration/storage/test_zz_seaweedfs_topology_failover.py
+      - name: Fail on skipped or uncollected tests (no silent green)
+        run: |
+          python3 - <<'PY'
+          import os
+          import sys
+          import xml.etree.ElementTree as ET
+
+          path = os.environ["JUNIT_REPORT"]
+          root = ET.parse(path).getroot()
+          suites = [root] if root.tag == "testsuite" else list(root.iter("testsuite"))
+          tests = sum(int(s.get("tests", 0)) for s in suites)
+          skipped = sum(int(s.get("skipped", 0)) for s in suites)
+          failures = sum(int(s.get("failures", 0)) for s in suites)
+          errors = sum(int(s.get("errors", 0)) for s in suites)
+          print(f"{path}: tests={tests} skipped={skipped} failures={failures} errors={errors}")
+          if tests == 0:
+              sys.exit("no test collected: the opt-in suite did not actually run")
+          if skipped:
+              sys.exit(f"{skipped} test(s) skipped: missing opt-in config or service must fail the job")
+          if failures or errors:
+              sys.exit("failures or errors present in the JUnit report")
+          PY
+
+  # Real multi-node SeaweedFS topology (master + 2 racks + filer + S3 gateway)
+  # started by the repo runner; runs the cross-rack failover test with
+  # SEAWEEDFS_TOPOLOGY=production, its documented opt-in.
+  api-integration-storage-topology:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: api
+    env:
+      JUNIT_REPORT: junit-topology.xml
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: astral-sh/setup-uv@c18668ad3cf93ea998bef934396af7bb5c839dc7 # v10.2.0
+        with:
+          enable-cache: true
+          cache-dependency-glob: api/uv.lock
+      - run: uv sync --frozen --extra dev
+      - name: Run SeaweedFS production-topology failover test (real cluster)
+        run: ./scripts/run-seaweedfs-topology-tests.sh --junitxml="$JUNIT_REPORT"
+      - name: Fail on skipped or uncollected tests (no silent green)
+        run: |
+          python3 - <<'PY'
+          import os
+          import sys
+          import xml.etree.ElementTree as ET
+
+          path = os.environ["JUNIT_REPORT"]
+          root = ET.parse(path).getroot()
+          suites = [root] if root.tag == "testsuite" else list(root.iter("testsuite"))
+          tests = sum(int(s.get("tests", 0)) for s in suites)
+          skipped = sum(int(s.get("skipped", 0)) for s in suites)
+          failures = sum(int(s.get("failures", 0)) for s in suites)
+          errors = sum(int(s.get("errors", 0)) for s in suites)
+          print(f"{path}: tests={tests} skipped={skipped} failures={failures} errors={errors}")
+          if tests == 0:
+              sys.exit("no test collected: the opt-in suite did not actually run")
+          if skipped:
+              sys.exit(f"{skipped} test(s) skipped: missing opt-in config or service must fail the job")
+          if failures or errors:
+              sys.exit("failures or errors present in the JUnit report")
+          PY
+
+  # Real Meilisearch service; the deindex tests opt in via
+  # SEARCH_DEINDEX_MEILI_URL / SEARCH_DEINDEX_MEILI_MASTER_KEY and skip
+  # silently when the URL is absent, hence the same JUnit gate.
+  api-integration-search:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: api
+    services:
+      meilisearch:
+        image: getmeili/meilisearch:v1.12
+        env:
+          MEILI_MASTER_KEY: ci-meilisearch-master-key
+          MEILI_LOG_LEVEL: warn
+        ports:
+          - 7700:7700
+        options: >-
+          --health-cmd "curl -f http://localhost:7700/health"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+    env:
+      JUNIT_REPORT: junit-search.xml
+      SEARCH_DEINDEX_MEILI_URL: http://127.0.0.1:7700
+      SEARCH_DEINDEX_MEILI_MASTER_KEY: ci-meilisearch-master-key
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: astral-sh/setup-uv@c18668ad3cf93ea998bef934396af7bb5c839dc7 # v10.2.0
+        with:
+          enable-cache: true
+          cache-dependency-glob: api/uv.lock
+      - run: uv sync --frozen --extra dev
+      - name: Run Meilisearch deindex integration tests (real service)
+        run: >-
+          uv run pytest -m integration
+          tests/integration/test_search_deindex_meili.py
+          --junitxml="$JUNIT_REPORT" -ra
+      - name: Fail on skipped or uncollected tests (no silent green)
+        run: |
+          python3 - <<'PY'
+          import os
+          import sys
+          import xml.etree.ElementTree as ET
+
+          path = os.environ["JUNIT_REPORT"]
+          root = ET.parse(path).getroot()
+          suites = [root] if root.tag == "testsuite" else list(root.iter("testsuite"))
+          tests = sum(int(s.get("tests", 0)) for s in suites)
+          skipped = sum(int(s.get("skipped", 0)) for s in suites)
+          failures = sum(int(s.get("failures", 0)) for s in suites)
+          errors = sum(int(s.get("errors", 0)) for s in suites)
+          print(f"{path}: tests={tests} skipped={skipped} failures={failures} errors={errors}")
+          if tests == 0:
+              sys.exit("no test collected: the opt-in suite did not actually run")
+          if skipped:
+              sys.exit(f"{skipped} test(s) skipped: missing opt-in config or service must fail the job")
+          if failures or errors:
+              sys.exit("failures or errors present in the JUnit report")
+          PY
+
   web:
     runs-on: ubuntu-latest
     defaults:
@@ -125,3 +277,4 @@ jobs:
       - run: npm test
       - run: npm run test:node
       - run: npm run typecheck:node
+      - run: npm run typecheck:cloudflare

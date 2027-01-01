@@ -137,7 +137,9 @@ async def test_guest_session_never_opens_a_persons_account(
 
 async def test_guest_can_read(client: AsyncClient, db_session: AsyncSession):
     guest = await _create_guest_user(db_session)
-    resp = await client.get("/api/users/me", headers=_guest_headers(guest))
+    # Guest credentials are only honored while guest access is enabled.
+    with _enable_guest_access():
+        resp = await client.get("/api/users/me", headers=_guest_headers(guest))
     assert resp.status_code == 200
     assert resp.json()["role"] == "guest"
 
@@ -146,33 +148,38 @@ async def test_guest_write_blocked_on_like(client: AsyncClient, db_session: Asyn
     guest = await _create_guest_user(db_session)
     # The material need not exist: the guest read-only guard fires in the auth
     # dependency, before the endpoint body runs.
-    resp = await client.post(f"/api/materials/{uuid.uuid4()}/like", headers=_guest_headers(guest))
+    with _enable_guest_access():
+        resp = await client.post(
+            f"/api/materials/{uuid.uuid4()}/like", headers=_guest_headers(guest)
+        )
     assert resp.status_code == 403
     assert resp.json().get("error_code") == "GUEST_READ_ONLY"
 
 
 async def test_guest_write_blocked_on_comment(client: AsyncClient, db_session: AsyncSession):
     guest = await _create_guest_user(db_session)
-    resp = await client.post(
-        "/api/comments",
-        headers=_guest_headers(guest),
-        json={
-            "target_type": "material",
-            "target_id": str(uuid.uuid4()),
-            "body": "hello",
-        },
-    )
+    with _enable_guest_access():
+        resp = await client.post(
+            "/api/comments",
+            headers=_guest_headers(guest),
+            json={
+                "target_type": "material",
+                "target_id": str(uuid.uuid4()),
+                "body": "hello",
+            },
+        )
     assert resp.status_code == 403
     assert resp.json().get("error_code") == "GUEST_READ_ONLY"
 
 
 async def test_guest_write_blocked_on_profile_update(client: AsyncClient, db_session: AsyncSession):
     guest = await _create_guest_user(db_session)
-    resp = await client.patch(
-        "/api/users/me",
-        headers=_guest_headers(guest),
-        json={"display_name": "Hacker"},
-    )
+    with _enable_guest_access():
+        resp = await client.patch(
+            "/api/users/me",
+            headers=_guest_headers(guest),
+            json={"display_name": "Hacker"},
+        )
     assert resp.status_code == 403
     assert resp.json().get("error_code") == "GUEST_READ_ONLY"
 
@@ -198,7 +205,8 @@ async def test_student_self_write_succeeds(client: AsyncClient, db_session: Asyn
 
 async def test_guest_forbidden_from_pr_list(client: AsyncClient, db_session: AsyncSession):
     guest = await _create_guest_user(db_session)
-    resp = await client.get("/api/pull-requests", headers=_guest_headers(guest))
+    with _enable_guest_access():
+        resp = await client.get("/api/pull-requests", headers=_guest_headers(guest))
     assert resp.status_code == 403
     assert resp.json().get("error_code") == "GUEST_FORBIDDEN"
 

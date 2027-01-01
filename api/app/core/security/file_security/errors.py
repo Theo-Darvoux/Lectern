@@ -13,6 +13,10 @@ class UnreadableFileError(SanitizationError):
     """Raised when a file is too damaged to parse, without any sign of hostile content."""
 
 
+class TooManyPagesError(SanitizationError):
+    """Raised when a document exceeds a parser's page limit, without any sign of hostile content."""
+
+
 EXIT_UNREADABLE_FILE = 3
 """Exit status by which the sandboxed parser child reports UnreadableFileError."""
 

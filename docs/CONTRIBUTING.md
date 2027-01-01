@@ -139,6 +139,30 @@ it, move the code or write a contract instead.
 
 See [ADR 001](adr/001-cas-deduplication.md) for the reasons.
 
+## Memory: one heavy suite at a time
+
+systemd-oomd killed 21 processes in a Vibe session scope after five agents and
+parallel checks ran at once; the application slice peaked around 13.5 GiB on a
+14 GiB machine with 4 GiB of swap. This is a correlation, not an exact
+attribution, and the mitigations below have not been validated against that
+original load.
+
+- Run only one heavy suite (Vitest, pytest, a build) at a time. Do not launch
+  several test-running agents in parallel on the same machine.
+- `web/vitest.config.ts` sets `maxWorkers: 2`. The bound applies per Vitest
+  process: two Vitest runs side by side still spawn up to four workers, so the
+  rule above still applies. Vitest 4 has no `minWorkers` option; workers spawn
+  on demand and the minimum is already 1.
+- Measure before and after a run: `ps -eo pid,rss,comm --sort=-rss | head -15`
+  lists the heaviest processes by RSS; `systemd-cgls` locates the session scope
+  and `cat /sys/fs/cgroup/<scope-path>/memory.peak` reads that cgroup's peak
+  memory.
+- To contain a runaway suite, run it inside a cgroup scope with a memory
+  ceiling, for example `systemd-run --user --scope -p MemoryMax=6G pnpm test`.
+  This containment, like the worker cap, has not been validated on the original
+  load.
+- Never disable systemd-oomd: it is what kept the machine responsive.
+
 ## Before you submit
 
 Run these commands from `api/`:

@@ -60,6 +60,16 @@ http {
     gzip_comp_level 6;
     gzip_types text/plain text/css text/xml application/json application/javascript application/rss+xml application/atom+xml image/svg+xml;
 
+    # Cache for versioned EuroOffice editor assets (URLs containing the build
+    # hash, e.g. /9.3.4-abc123/web-apps/...). Immutable content, safe to keep
+    # for a week. 256 MB is enough for the heaviest editor bundles.
+    proxy_cache_path /tmp/nginx-eurooffice-cache
+        levels=1:2
+        keys_zone=eurooffice_versioned:32m
+        max_size=256m
+        inactive=7d
+        use_temp_path=off;
+
     resolver 127.0.0.11 valid=10s ipv6=off;
 
     upstream api {

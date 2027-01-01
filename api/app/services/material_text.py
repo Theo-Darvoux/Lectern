@@ -2,26 +2,33 @@
 
 import difflib
 import gzip
+import hashlib
+import logging
 import mimetypes as _mimetypes
 import uuid
 import zlib
 from io import BytesIO
 from typing import Any
 
+import httpx
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import settings
-from app.core.common.exceptions import BadRequestError
+from app.core.common.exceptions import BadRequestError, ServiceUnavailableError
 from app.core.common.upload_errors import UploadErrorCode
 from app.core.common.upload_keys import UPLOAD_QUOTA_PREFIX
 from app.core.common.upload_limits import enforce_upload_size_limit
 from app.core.database.post_commit import register_transaction_callbacks
 from app.core.database.redis import RedisClient
+from app.core.security.contracts.malware_scanner import MalwareScannerContract
+from app.core.security.processing_paths import make_processing_temp_path
 from app.core.storage.capacity import release_storage_reservation, reserve_storage_limit
 from app.core.storage.facade import delete_object, read_full_object, upload_file
 from app.models.upload import Upload
 from app.models.user import MODERATOR_ROLES, UserRole
 from app.services.upload import check_pending_cap
+
+logger = logging.getLogger(__name__)
 
 # Text MIME types that can be fetched / edited as plain text
 _TEXT_MIME_PREFIXES = ("text/",)
@@ -152,6 +159,43 @@ def _build_bounded_text_diff(
     return "```diff\n" + "\n".join(diff_lines) + "\n```" if diff_lines else ""
 
 
+async def _scan_text_before_clean(
+    scanner: MalwareScannerContract | None,
+    raw_bytes: bytes,
+    filename: str,
+) -> None:
+    """Apply the upload-pipeline malware policy before any clean exposure."""
+    if not settings.malware_scan_enabled:
+        logger.warning(
+            "MALWARE_SCAN_ENABLED=false: text edit %r stored WITHOUT malware scan",
+            filename,
+        )
+        return
+    if scanner is None:
+        raise ServiceUnavailableError(
+            "Malware scan is temporarily unavailable. Please retry in a few moments."
+        )
+    # Bounded: the raw body already passed the 10 MiB editor cap above.
+    tmp_path = make_processing_temp_path(suffix=".txt", prefix="text-edit-")
+    try:
+        tmp_path.write_bytes(raw_bytes)
+        await scanner.scan_file_path(tmp_path, filename)
+        # Like the worker's bazaar stage: unconfigured without an API key.
+        if settings.malwarebazaar_api_key:
+            sha256 = hashlib.sha256(raw_bytes).hexdigest()
+            try:
+                threat = await scanner.check_malwarebazaar(sha256, filename)
+            except httpx.HTTPError as exc:
+                # Fail-closed transport error: refuse rather than expose.
+                raise ServiceUnavailableError(
+                    "Malware scan is temporarily unavailable. Please retry in a few moments."
+                ) from exc
+            if threat is not None:
+                raise BadRequestError(f"ERR_MALWARE_DETECTED: {threat}")
+    finally:
+        tmp_path.unlink(missing_ok=True)
+
+
 async def save_text_content(
     version: Any,
     body: str,
@@ -160,6 +204,7 @@ async def save_text_content(
     user_role: UserRole,
     redis: RedisClient,
     db: AsyncSession,
+    scanner: MalwareScannerContract | None = None,
 ) -> dict[str, Any]:
     """Store ``body`` as a clean staged upload that replaces ``version`` in a contribution."""
     user_id_str = str(user_id)
@@ -192,6 +237,8 @@ async def save_text_content(
         )
 
     enforce_upload_size_limit(check_mime, file_size)
+
+    await _scan_text_before_clean(scanner, raw_bytes, logical_name)
 
     # Compute text diff. Detailed diffing has a smaller resource budget than
     # the editor itself; preflight byte/line bounds before splitlines()/difflib.

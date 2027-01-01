@@ -2,11 +2,13 @@ from __future__ import annotations
 
 import uuid
 import zlib
+from types import SimpleNamespace
 from typing import Annotated, Any
 
 from fastapi import APIRouter, Body, Depends, Request
 from fastapi.responses import PlainTextResponse, RedirectResponse, Response
 from redis.asyncio import Redis
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.common.exceptions import BadRequestError, NotFoundError
@@ -19,11 +21,13 @@ from app.core.storage.facade import (
     stream_object,
 )
 from app.dependencies.auth import CurrentUser, ReadUser, require_moderator
+from app.dependencies.database import CommittedDb
 from app.dependencies.rate_limit import (
     rate_limit_downloads,
     rate_limit_uploads,
     rate_limit_views,
 )
+from app.models.upload import Upload
 from app.models.user import User, UserRole
 from app.schemas.material import (
     MaterialDetailResponse,
@@ -88,8 +92,15 @@ async def _presigned_url(
     )
 
 
-async def _current_file(db: AsyncSession, material_id: str, missing: str) -> Any:
-    """The material's current version, loaded with one JOIN query.
+async def _current_file(
+    db: AsyncSession,
+    material_id: str,
+    missing: str,
+    *,
+    requested_file_key: str | None = None,
+    user_id: uuid.UUID | None = None,
+) -> Any:
+    """The current version, or an owned clean upload explicitly requested for preview.
 
     File endpoints only need the version row; the full material detail (counts,
     likes, thumbnail signing) is not worth its half-dozen queries here.
@@ -100,7 +111,26 @@ async def _current_file(db: AsyncSession, material_id: str, missing: str) -> Any
         raise NotFoundError(missing) from None
     if not version.file_key:
         raise NotFoundError(missing)
-    return version
+    if requested_file_key is None or requested_file_key == version.file_key:
+        return version
+    if user_id is None:
+        raise NotFoundError(missing)
+
+    upload = await db.scalar(
+        select(Upload).where(
+            Upload.user_id == user_id,
+            Upload.final_key == requested_file_key,
+            Upload.status == "clean",
+        )
+    )
+    if upload is None or upload.final_key is None:
+        raise NotFoundError(missing)
+    return SimpleNamespace(
+        file_key=upload.final_key,
+        file_name=upload.filename,
+        file_mime_type=upload.mime_type,
+        file_size=upload.size_bytes,
+    )
 
 
 @router.get("/{material_id}", response_model=MaterialDetailResponse)
@@ -155,9 +185,16 @@ async def inline_material(
     material_id: str,
     user: CurrentUser,
     db: Annotated[AsyncSession, Depends(get_db)],
+    file_key: str | None = None,
     redis: Annotated[Redis | None, Depends(get_redis)] = None,
 ) -> dict[str, Any]:
-    version = await _current_file(db, material_id, "No file available for preview")
+    version = await _current_file(
+        db,
+        material_id,
+        "No file available for preview",
+        requested_file_key=file_key,
+        user_id=user.id,
+    )
 
     # Images, PDFs, and Videos are safe to render inline; all other types are forced
     # to download so the browser never executes or parses unknown content.
@@ -261,6 +298,7 @@ async def stream_material_file(
     material_id: str,
     user: ReadUser,
     db: Annotated[AsyncSession, Depends(get_db)],
+    file_key: str | None = None,
     redis: Annotated[RedisClient | None, Depends(get_redis)] = None,
 ) -> Any:
     """Redirect a read-authenticated client to an immutable presigned object URL.
@@ -272,7 +310,13 @@ async def stream_material_file(
     if redis is None:
         redis = redis_client
 
-    version = await _current_file(db, material_id, "No file available")
+    version = await _current_file(
+        db,
+        material_id,
+        "No file available",
+        requested_file_key=file_key,
+        user_id=user.id,
+    )
 
     # S3/MinIO handles Range requests (206), which native media players require.
     file_mime = version.file_mime_type or ""
@@ -426,6 +470,7 @@ async def get_material_text_content(
     request: Request,
     user: CurrentUser,
     db: Annotated[AsyncSession, Depends(get_db)],
+    file_key: str | None = None,
 ) -> Response:
     """Return the UTF-8 text of the material's current version.
 
@@ -435,7 +480,13 @@ async def get_material_text_content(
     carries ``X-Content-Truncated: 1``. The ETag is the version's file key, so
     reopening an unchanged file is a 304.
     """
-    version = await _current_file(db, material_id, "No file available")
+    version = await _current_file(
+        db,
+        material_id,
+        "No file available",
+        requested_file_key=file_key,
+        user_id=user.id,
+    )
 
     mime = (version.file_mime_type or "").lower()
     filename = (version.file_name or "").lower()
@@ -523,13 +574,17 @@ def _decode_text(raw_bytes: bytes, *, truncated: bool) -> str:
 async def save_material_text_content(
     material_id: str,
     user: CurrentUser,
-    db: Annotated[AsyncSession, Depends(get_db)],
+    db: CommittedDb,
     body: Annotated[str, Body(media_type="text/plain", max_length=TEXT_EDIT_MAX_BYTES)],
     redis: Annotated[Redis | None, Depends(get_redis)] = None,
     _: Annotated[None, Depends(rate_limit_uploads)] = None,
+    *,
+    request: Request,
 ) -> dict[str, Any]:
     """Accept raw UTF-8 text, gzip-compress it server-side, store to object storage.
 
+    The body goes through the configured malware policy (YARA + MalwareBazaar)
+    before any clean Upload row is created; a refusal leaves no row or object.
     Creates a clean Upload row so the returned file_key passes PR validation.
     Returns ``{ file_key, file_name, file_size, file_mime_type }`` ready
     to be included in an ``edit_material`` PR operation.
@@ -538,5 +593,11 @@ async def save_material_text_content(
     version = await _current_file(db, material_id, "No version found for this material")
 
     return await save_text_content(
-        version, body, user_id=user.id, user_role=user.role, redis=redis_inst, db=db
+        version,
+        body,
+        user_id=user.id,
+        user_role=user.role,
+        redis=redis_inst,
+        db=db,
+        scanner=getattr(request.app.state, "scanner", None),
     )

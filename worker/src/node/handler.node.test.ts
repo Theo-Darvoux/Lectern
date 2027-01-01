@@ -16,17 +16,27 @@ import {
   ObjectSource,
   RangeNotSatisfiableError,
   StoredObject,
+  verifyToken,
 } from "../handler.js";
 
 const SECRET = "node-test-secret-at-least-32-bytes";
 
-function signToken(payload: Record<string, unknown>, expOffsetSeconds = 3600): string {
-  const full = { ...payload, exp: Math.floor(Date.now() / 1000) + expOffsetSeconds };
+function signPayloadJson(json: string): string {
   const b64 = (b: Buffer) =>
     b.toString("base64").replace(/\+/g, "-").replace(/\//g, "_").replace(/=/g, "");
-  const payloadB64 = b64(Buffer.from(JSON.stringify(full)));
+  const payloadB64 = b64(Buffer.from(json));
   const sig = createHmac("sha256", SECRET).update(payloadB64).digest();
   return `${payloadB64}.${b64(sig)}`;
+}
+
+function signToken(payload: Record<string, unknown>, expOffsetSeconds = 3600): string {
+  const full = { ...payload, exp: Math.floor(Date.now() / 1000) + expOffsetSeconds };
+  return signPayloadJson(JSON.stringify(full));
+}
+
+/** Signs a payload as-is — no exp added — for malformed-payload contract tests. */
+function signTokenRaw(payload: unknown): string {
+  return signPayloadJson(JSON.stringify(payload));
 }
 
 interface FakeObject {
@@ -292,5 +302,43 @@ describe("self-hosted handler — file response headers", () => {
     };
     expect(await policy("image/svg+xml")).toBe("sandbox");
     expect(await policy()).toBeNull();
+  });
+});
+
+describe("verifyToken — payload contract", () => {
+  const futureExp = () => Math.floor(Date.now() / 1000) + 3600;
+
+  it("accepts a well-formed payload (future exp, non-empty r2_key)", async () => {
+    const payload = await verifyToken(signTokenRaw({ r2_key: "k", exp: futureExp() }), SECRET);
+    expect(payload).not.toBeNull();
+    expect(payload?.r2_key).toBe("k");
+    expect(payload?.exp).toBeGreaterThan(Date.now() / 1000);
+  });
+
+  const rejected: Array<[string, unknown]> = [
+    ["exp absent", { r2_key: "k" }],
+    ["exp non-numeric string", { r2_key: "k", exp: "abc" }],
+    ["exp numeric string", { r2_key: "k", exp: String(futureExp()) }],
+    ["exp null", { r2_key: "k", exp: null }],
+    ["exp boolean", { r2_key: "k", exp: true }],
+    ["exp in the past", { r2_key: "k", exp: Math.floor(Date.now() / 1000) - 10 }],
+    ["exp array", { r2_key: "k", exp: [futureExp()] }],
+    ["exp object", { r2_key: "k", exp: { value: futureExp() } }],
+    ["r2_key absent", { exp: futureExp() }],
+    ["r2_key non-string", { r2_key: 42, exp: futureExp() }],
+    ["r2_key empty string", { r2_key: "", exp: futureExp() }],
+    ["payload null", null],
+    ["payload array", [{ r2_key: "k", exp: futureExp() }]],
+    ["payload string", "not-an-object"],
+  ];
+
+  it.each(rejected)("rejects %s", async (_label, payload) => {
+    await expect(verifyToken(signTokenRaw(payload), SECRET)).resolves.toBeNull();
+  });
+
+  it("rejects a non-finite exp (JSON 1e999 parses to Infinity)", async () => {
+    await expect(
+      verifyToken(signPayloadJson('{"r2_key":"k","exp":1e999}'), SECRET),
+    ).resolves.toBeNull();
   });
 });

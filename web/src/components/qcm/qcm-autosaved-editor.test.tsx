@@ -14,7 +14,12 @@ vi.mock("next-intl", () => {
 });
 vi.mock("@/components/viewers/qcm-viewer", () => ({ QCMViewer: () => null }));
 vi.mock("@/lib/qcm-limits", () => ({
-  useQcmLimits: () => ({ max_answers_per_question: 10, max_questions_per_qcm: 100 }),
+  useQcmLimits: () => ({
+    max_answers_per_question: 10,
+    max_questions_per_qcm: 100,
+    max_images_per_qcm: 30,
+    max_image_chars: 500_000,
+  }),
 }));
 vi.mock("@/lib/qcm-autosave", () => ({
   readQcmAutosave: vi.fn(),

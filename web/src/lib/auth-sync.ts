@@ -1,8 +1,15 @@
-import { lockedRefresh, registerTokenRefreshCallback, apiFetch, isRetriableError } from "./api-client";
+import {
+    apiFetch,
+    clearMaterialFileUrlCache,
+    isRetriableError,
+    lockedRefresh,
+    registerTokenRefreshCallback,
+} from "./api-client";
 import { clearAccessToken, decodeToken, getAccessToken, hasAuthHint, setAccessToken } from "./auth-tokens";
 import { useAuthStore } from "./stores";
 import type { UserBrief } from "./guest";
 import { useUploadQueue } from "./upload-queue";
+import { clearMaterialImageCache } from "./material-image-cache";
 
 type AuthMessage =
     | { type: "TOKEN_REFRESHED"; token: string }
@@ -71,6 +78,8 @@ async function handleMessage(event: MessageEvent<AuthMessage>) {
             clearAccessToken();
             clearRefreshTimer();
             clearUploadQueue();
+            clearMaterialImageCache();
+            clearMaterialFileUrlCache();
             useAuthStore.getState().logout();
             break;
     }
@@ -192,6 +201,9 @@ export function performLogout() {
     clearAccessToken();
     clearRefreshTimer();
     clearUploadQueue();
+    // Signed image URLs fetched for the outgoing account must not outlive it.
+    clearMaterialImageCache();
+    clearMaterialFileUrlCache();
     useAuthStore.getState().logout();
     broadcastLogout();
 }

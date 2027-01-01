@@ -82,6 +82,24 @@ filterwarnings = [
     "ignore::pytest.PytestRemovedIn10Warning",
     "ignore::DeprecationWarning",
     "ignore::RuntimeWarning",
+    # Targeted gate for un-awaited coroutines. CPython emits that RuntimeWarning
+    # from inside the coroutine's dealloc, so an "error" filter cannot propagate:
+    # the exception is routed to sys.unraisablehook and pytest re-emits it as
+    # PytestUnraisableExceptionWarning at the next test-phase boundary. Both
+    # entries below are required — the message-targeted one makes the warning
+    # raise inside dealloc (becoming unraisable), the category one fails the
+    # test on re-emission. Later entries take precedence over earlier ones.
+    #
+    # Explicit suppression: AsyncMock coroutines are excluded. redis-py stages
+    # pipeline commands synchronously (verified on redis 5.3.1: pipe.incr()
+    # returns the pipe, which is itself awaitable), so app code legitimately
+    # calls pipe methods with or without await; the shared AsyncMock pipe in
+    # tests/conftest.py turns the non-awaited calls into never-awaited coroutine
+    # warnings. That known mock artifact stays silenced, as it was under
+    # "ignore::RuntimeWarning"; genuine un-awaited coroutines in app or test
+    # code still fail the test.
+    "error:coroutine '(?!AsyncMockMixin\\.)[^']*' was never awaited:RuntimeWarning",
+    "error::pytest.PytestUnraisableExceptionWarning",
 ]
 
 [tool.hatch.build.targets.wheel]
