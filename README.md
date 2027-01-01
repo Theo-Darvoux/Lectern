@@ -48,7 +48,8 @@ For a full local dev setup (running components individually, seeding the databas
 | Doc | What it covers |
 |---|---|
 | [docs/setup.md](docs/setup.md) | Installation & deployment — dev, production, and bare-metal |
-| [docs/mcp.md](docs/mcp.md) | Hosted MCP endpoint — client configuration, PR proposals, files, and security |
+| [docs/mcp.md](docs/mcp.md) | End-user guide — connect Claude, Vibe, and other MCP clients |
+| [docs/mcp-technical.md](docs/mcp-technical.md) | MCP administrator/contributor reference — OAuth, tools, PR proposals, files, and security |
 | [docs/configuration.md](docs/configuration.md) | How to configure the app: auth, storage, branding, limits, scaling |
 | [docs/environment-variables.md](docs/environment-variables.md) | Complete `.env` reference with defaults |
 | [docs/upload-pipeline.md](docs/upload-pipeline.md) | File upload flow: tus → CAS → scanner → ARQ |

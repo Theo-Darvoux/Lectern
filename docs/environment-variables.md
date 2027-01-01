@@ -432,8 +432,9 @@ legal, login toggles, JWT expiry days, `METRICS_TOKEN`, `BACKUP_DIR`).
 | `MCP_OAUTH_REFRESH_TOKEN_EXPIRE_SECONDS` | `2592000` | Maximum OAuth refresh-token lifetime in seconds (3600–7776000), also capped by the first-party refresh session. |
 
 The endpoint is stateless Streamable HTTP with JSON responses, so no sticky
-session is required between API workers. See [mcp.md](mcp.md) for authentication,
-tools, PR submissions, and file staging.
+session is required between API workers. See [mcp-technical.md](mcp-technical.md)
+for authentication, tools, PR submissions, and file staging. End users should
+follow [the client guide](mcp.md).
 
 ---
 

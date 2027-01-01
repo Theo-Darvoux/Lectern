@@ -119,8 +119,9 @@ submissions, so they remain open for review.
 Files are uploaded and scanned through the existing HTTP upload/TUS/text/QCM
 pipelines before their final `file_key` is referenced by an MCP operation. The
 MCP does not accept base64 file bodies or bypass ownership, malware-scan, quota,
-file-claim, or `version_lock` checks. See [the MCP guide](mcp.md) for the complete
-staging and client workflow.
+file-claim, or `version_lock` checks. See
+[the MCP technical reference](mcp-technical.md) for the complete staging workflow
+and [the client guide](mcp.md) for connection instructions.
 
 ### Reverting
 

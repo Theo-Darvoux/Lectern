@@ -326,8 +326,9 @@ additionally requires `MCP_PUBLIC_ORIGIN` as the canonical HTTPS API origin; the
 checked-in Nginx templates route its root `/.well-known/oauth-*` metadata to the
 API.
 
-Client configuration, read and PR tools, file staging, and security limits are
-documented in [the MCP guide](mcp.md).
+Client setup is documented in [the MCP user guide](mcp.md). Authentication,
+read and PR tools, file staging, and security limits are documented in the
+[MCP technical reference](mcp-technical.md).
 
 ---
 
