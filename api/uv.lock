@@ -1,5 +1,5 @@
 version = 1
-revision = 3
+revision = 5
 requires-python = "==3.12.*"
 
 [[package]]
@@ -1229,17 +1229,16 @@ wheels = [
 
 [[package]]
 name = "meilisearch-python-sdk"
-version = "7.4.1"
+version = "8.1.6"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
-    { name = "aiofiles" },
     { name = "camel-converter", extra = ["pydantic"] },
     { name = "httpx2", extra = ["http2"] },
     { name = "pydantic" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/1b/67/b9654fcc2d78312c4b0dd0560d33a2348ad3b8a8f28ecb1e18c96446cc4b/meilisearch_python_sdk-7.4.1.tar.gz", hash = "sha256:71caeb3689ca26afad76e97c43f0bf7cd01f7a38318f1b2a86aa4fef692979e7", size = 243094, upload-time = "2026-07-30T00:11:19.592Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/92/e5/5c4058eba11d8f1107fc95654b6acdcd47ea26247b0250a04e32eca0a66d/meilisearch_python_sdk-8.1.6.tar.gz", hash = "sha256:c7a13c7f3694f96e7c3b34d79c3482ada49edd9ac9be88db26d837f0d55483eb", size = 253972, upload-time = "2026-11-12T00:25:41.395Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/9c/fb/0e699f9b2e3f70727e1d4b5413c4d47a87543b0037bce876f5074af4c07f/meilisearch_python_sdk-7.4.1-py3-none-any.whl", hash = "sha256:ec87566b9acbb6b086153ae5c34635d5e17868b4a4e828cb2c76dad6ff69cdaf", size = 80401, upload-time = "2026-07-30T00:11:18.413Z" },
+    { url = "https://files.pythonhosted.org/packages/ef/ba/b36d0f0938599d14e2c18b9e0d4fc58e2fb4e76187d02968b016c7d24cee/meilisearch_python_sdk-8.1.6-py3-none-any.whl", hash = "sha256:9303907e50baaf4002e6a695e519ce9200fc727a82d95a7921783520358b941c", size = 76778, upload-time = "2026-11-12T00:25:40.018Z" },
 ]
 
 [[package]]
