@@ -1,70 +1,47 @@
 """Per-user INTellect authentication for the hosted MCP transport."""
 
-import logging
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
-from jwt import InvalidTokenError
 from mcp.server.auth.middleware.auth_context import AuthContextMiddleware, get_access_token
 from mcp.server.auth.middleware.bearer_auth import BearerAuthBackend, RequireAuthMiddleware
 from mcp.server.auth.provider import AccessToken, TokenVerifier
+from pydantic import AnyHttpUrl
 from sqlalchemy.ext.asyncio import AsyncSession
 from starlette.middleware.authentication import AuthenticationMiddleware
 from starlette.types import ASGIApp
 
 from app.config import settings
-from app.core.common.exceptions import AppError, ForbiddenError, UnauthorizedError
-from app.core.database import database as database_core
-from app.core.database import redis as redis_core
-from app.core.security.security import decode_token
+from app.core.common.exceptions import ForbiddenError, UnauthorizedError
 from app.dependencies.auth import (
-    _validate_token_payload,
     ensure_guest_write_allowed,
     ensure_pr_access,
     ensure_user_onboarded,
 )
+from app.mcp.oauth import MCP_SCOPE, verify_mcp_access_token
 from app.mcp.runtime import db_session
 from app.models.user import User, UserRole
 from app.services.user import get_user_by_id
 
-logger = logging.getLogger(__name__)
-
 
 class IntellectTokenVerifier(TokenVerifier):
-    """Validate the same access JWTs as the HTTP API, never a shared MCP token."""
+    """Validate legacy INTellect JWTs and dedicated MCP OAuth tokens."""
 
     async def verify_token(self, token: str) -> AccessToken | None:
-        try:
-            payload = decode_token(token, expected_type="access")
-            async with database_core.async_session_factory() as db:
-                # Keep token type, JTI, session, user, generation, guest and pending
-                # checks identical to get_current_user/get_read_user.
-                user = await _validate_token_payload(
-                    payload,
-                    db,
-                    redis_core.redis_client,
-                    expected_type="access",
-                )
-        except InvalidTokenError:
-            return None
-        except AppError as exc:
-            logger.info("MCP access token rejected (%s)", exc.code or exc.status_code)
-            return None
-
-        expires_at = payload.get("exp")
-        return AccessToken(
-            token=token,
-            client_id=f"intellect-user:{user.id}",
-            scopes=[],
-            subject=str(user.id),
-            expires_at=int(expires_at) if isinstance(expires_at, (int, float)) else None,
-            claims={"sid": payload.get("sid"), "role": user.role.value},
-        )
+        return await verify_mcp_access_token(token)
 
 
 def require_authentication(app: ASGIApp) -> ASGIApp:
     """Require a bearer token and expose it through the SDK's request context."""
-    required = RequireAuthMiddleware(app, required_scopes=[], resource_metadata_url=None)
+    oauth_enabled = settings.mcp_oauth_enabled
+    required = RequireAuthMiddleware(
+        app,
+        required_scopes=[MCP_SCOPE] if oauth_enabled else [],
+        resource_metadata_url=(
+            AnyHttpUrl(settings.mcp_oauth_resource_metadata_url) if oauth_enabled else None
+        ),
+        scopes_supported=[MCP_SCOPE] if oauth_enabled else None,
+    )
     contextual = AuthContextMiddleware(required)
     return AuthenticationMiddleware(
         contextual,

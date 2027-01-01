@@ -426,6 +426,10 @@ legal, login toggles, JWT expiry days, `METRICS_TOKEN`, `BACKUP_DIR`).
 | `MCP_ENABLED` | `true` | Mount `/api/mcp/` and run the official SDK manager in the API lifespan. |
 | `MCP_ALLOWED_HOSTS` | frontend host + loopback in development/test | Comma-separated `Host` allowlist for DNS-rebinding protection. Explicit values replace the derived list. Set the public API host in production; unmatched hosts receive `421`. |
 | `MCP_ALLOWED_ORIGINS` | `FRONTEND_URL` + loopback in development/test | Comma-separated `Origin` allowlist. Explicit values replace the derived list. Native clients may omit `Origin`; browser clients need their exact origin or receive `403`. |
+| `MCP_OAUTH_ENABLED` | `false` | Enable OAuth 2.0 authorization-code + PKCE discovery, dynamic public-client registration, consent, token, refresh and revocation routes. |
+| `MCP_PUBLIC_ORIGIN` | derived from `FRONTEND_URL` in development | Canonical API origin used in OAuth metadata, such as `https://intellect.example.org`. Required as an explicit HTTPS origin without a path when OAuth is enabled outside development. |
+| `MCP_OAUTH_ACCESS_TOKEN_EXPIRE_SECONDS` | `3600` | OAuth access-token lifetime in seconds (300–86400), always capped by the grant expiry. |
+| `MCP_OAUTH_REFRESH_TOKEN_EXPIRE_SECONDS` | `2592000` | Maximum OAuth refresh-token lifetime in seconds (3600–7776000), also capped by the first-party refresh session. |
 
 The endpoint is stateless Streamable HTTP with JSON responses, so no sticky
 session is required between API workers. See [mcp.md](mcp.md) for authentication,

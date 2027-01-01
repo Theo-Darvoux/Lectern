@@ -5,6 +5,7 @@ const SHELL_FREE_ROUTES = new Set([
     "/login",
     "/login/verify",
     "/login/reset-password",
+    "/mcp/authorize",
 ]);
 
 /** Routes whose first interaction does not need navigation or contribution UI. */

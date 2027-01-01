@@ -29,9 +29,10 @@ http {
         default 1;
     }
 
-    log_format main '$remote_addr - $remote_user [$time_local] "$request" '
-                    '$status $body_bytes_sent "$http_referer" '
-                    '"$http_user_agent" "$http_x_forwarded_for"';
+    # Keep OAuth state, authorization codes and capability URLs out of logs.
+    log_format main '$remote_addr - $remote_user [$time_local] '
+                    '"$request_method $uri $server_protocol" '
+                    '$status $body_bytes_sent "$http_user_agent" "$http_x_forwarded_for"';
 
     access_log /var/log/nginx/access.log main if=$loggable;
 
@@ -99,6 +100,17 @@ http {
             proxy_connect_timeout 3s;
             proxy_read_timeout 3600s;
             proxy_send_timeout 3600s;
+        }
+
+        # OAuth discovery is served by FastAPI, not the Next frontend.
+        location ~ ^/\.well-known/oauth-(protected-resource|authorization-server)/ {
+            proxy_pass http://api;
+            proxy_set_header Host $host;
+            proxy_set_header X-Real-IP $remote_addr;
+            proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+            proxy_set_header X-Forwarded-Proto $scheme;
+            proxy_http_version 1.1;
+            proxy_connect_timeout 3s;
         }
 
         # API requests

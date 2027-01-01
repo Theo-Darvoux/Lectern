@@ -41,6 +41,7 @@ from app.routers.flags import router as flags_router
 from app.routers.home import router as home_router
 from app.routers.leaderboard import router as leaderboard_router
 from app.routers.materials import router as materials_router
+from app.routers.mcp_oauth import router as mcp_oauth_router
 from app.routers.moderator import router as moderator_router
 from app.routers.notifications import router as notifications_router
 from app.routers.og import router as og_router
@@ -384,6 +385,7 @@ app.include_router(admin_storage_router)
 app.include_router(moderator_router)
 app.include_router(annotations_router)
 app.include_router(auth_router)
+app.include_router(mcp_oauth_router)
 app.include_router(browse_router)
 app.include_router(comments_router)
 app.include_router(collections_router)

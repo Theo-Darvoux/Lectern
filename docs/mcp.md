@@ -34,8 +34,40 @@ capabilities in `params._meta` and mirror the method/name in `MCP-Method` and
 
 ## Connect a client
 
-Configure the client with the endpoint URL and an INTellect access token. A
-typical remote-server entry looks like this; field names vary between MCP hosts:
+The MCP resource URL is `https://intellect.example.org/api/mcp/` (use the real
+public origin). Interactive clients can use OAuth 2.0 authorization code with
+PKCE when `MCP_OAUTH_ENABLED=true`; the existing static bearer-token setup also
+remains supported.
+
+### OAuth 2.0 authorization code + PKCE
+
+The client discovers the protected-resource metadata at
+`/.well-known/oauth-protected-resource/api/mcp/`, then the authorization-server
+metadata at `/.well-known/oauth-authorization-server/api/auth/mcp`. It registers
+a public client, opens the authorization endpoint, and approves or denies the
+request on the INTellect consent page at `/mcp/authorize`.
+
+```text
+MCP client -> metadata -> dynamic registration -> /api/auth/mcp/authorize
+           -> INTellect login/consent -> loopback callback with code + state
+           -> /api/auth/mcp/token with the PKCE verifier -> /api/mcp/
+```
+
+Only public clients (`token_endpoint_auth_method=none`) are accepted. PKCE S256
+is mandatory, the only scope is `mcp`, and redirect URIs must use HTTPS or an
+HTTP loopback address (`localhost`, `127.0.0.1` or `::1`). Authorization
+transactions last 10 minutes and authorization codes last 5 minutes; both are
+single-use. The normal INTellect JWT is sent only in the consent request's
+`Authorization` header, never in a URL.
+
+OAuth access and refresh tokens have dedicated `mcp_oauth_access` and
+`mcp_oauth_refresh` types. They are valid for this MCP resource only and are
+rejected by the ordinary INTellect API authentication dependencies.
+
+### Static bearer token
+
+A typical static remote-server entry looks like this; field names vary between
+MCP hosts:
 
 ```json
 {
@@ -62,18 +94,29 @@ client configuration.
 
 ## Authentication and identity
 
-- The bearer credential is the **current user's normal INTellect access JWT**.
-  There is no shared server token and no caller-supplied author identity.
 - Every HTTP request is validated independently: token type, expiry, JTI
   blacklist, session revocation, user existence, credential generation, guest
-  policy, and pending-account status.
+  policy, and pending-account status. There is no shared server token and no
+  caller-supplied author identity.
+- OAuth grants are bound to the registered client, exact redirect URI, PKCE
+  challenge, `mcp` scope, canonical resource, INTellect user, session ID and
+  credential generation. Access tokens default to one hour. Refresh tokens
+  rotate atomically, cannot expand scopes, and never outlive the first-party
+  refresh session or the configured maximum lifetime.
+- Reusing a consumed refresh token revokes the whole OAuth grant. The
+  `/api/auth/mcp/revoke` endpoint also revokes the grant, and first-party logout,
+  session revocation or credential-generation changes invalidate its tokens.
+- OAuth consent requires an authenticated, onboarded, non-guest INTellect user
+  and proof that the access and refresh credentials belong to the same session.
+  Guests keep their read-only permissions with a static JWT but cannot approve
+  an OAuth grant. Unonboarded accounts cannot write, and pending accounts are
+  rejected during authentication.
 - The transport is stateless and returns no `Mcp-Session-Id`. A client does not
   need session affinity, but it must send a valid token on every request.
-- INTellect does not become an OAuth authorization server through this endpoint.
-  Login, token issuance, and refresh remain in the normal authentication flow.
-- Guests keep the read permissions of the corresponding HTTP endpoints. They
-  cannot use PR tools or any write tool. Unonboarded accounts cannot write, and
-  pending accounts are rejected during authentication.
+- Redis holds dynamic clients, short-lived transactions/codes and revocation
+  markers so multiple API workers share the same state. Production Redis must
+  be persistent and must not be flushed while tokens are live: flushing it can
+  remove replay and revocation evidence until those tokens expire.
 
 ## Tools
 
@@ -167,6 +210,10 @@ files retain their existing roughly 48-hour lifetime.
 | `MCP_ENABLED` | `true` | Mount the endpoint and run its SDK manager |
 | `MCP_ALLOWED_HOSTS` | derived | Comma-separated allowed `Host` values; explicit values replace the derived list |
 | `MCP_ALLOWED_ORIGINS` | derived | Comma-separated allowed `Origin` values; explicit values replace the derived list |
+| `MCP_OAUTH_ENABLED` | `false` | Enable OAuth discovery, dynamic public clients, consent, token, refresh and revocation routes |
+| `MCP_PUBLIC_ORIGIN` | derived in development | Canonical HTTPS API origin used in metadata; required and path-free when OAuth is enabled outside development |
+| `MCP_OAUTH_ACCESS_TOKEN_EXPIRE_SECONDS` | `3600` | OAuth access-token lifetime, bounded by the grant expiry (300–86400) |
+| `MCP_OAUTH_REFRESH_TOKEN_EXPIRE_SECONDS` | `2592000` | Maximum OAuth refresh lifetime, also bounded by the first-party session (3600–7776000) |
 
 Development defaults allow loopback and the configured frontend. Production
 fails closed when the public host is not allowed. Set the public API host and,
@@ -175,7 +222,14 @@ for browser clients, the exact frontend origin, for example:
 ```bash
 MCP_ALLOWED_HOSTS=intellect.example.org
 MCP_ALLOWED_ORIGINS=https://app.example.org
+MCP_OAUTH_ENABLED=true
+MCP_PUBLIC_ORIGIN=https://intellect.example.org
 ```
+
+The checked-in Nginx templates proxy both root `/.well-known/oauth-*` families
+to FastAPI and omit query strings from access logs. A custom reverse proxy must
+do the same; otherwise discovery reaches the frontend or OAuth `state`, codes
+and transaction identifiers can leak into logs.
 
 Native clients commonly omit `Origin`. Browser clients need both the transport
 allowlist and CORS permission. If `CORS_ALLOWED_HEADERS` is customized, retain
@@ -198,16 +252,17 @@ Additional boundaries:
 
 ## Development and verification
 
-The adapter is split into authentication (`auth.py`), transaction/request
+The adapter is split into authentication (`auth.py`), OAuth provider
+(`oauth.py`), HTTP OAuth routes (`routers/mcp_oauth.py`), transaction/request
 helpers (`runtime.py`), the tool catalog (`tools.py`), strict argument validation
 (`validation.py`), and server construction (`server.py`). Shared domain behavior
 remains in the existing services and schemas.
 
 ```bash
 cd api
-uv run ruff check app/mcp tests/test_mcp.py
-uv run mypy app/mcp
-uv run pytest tests/test_mcp.py
+uv run ruff check app/mcp app/routers/mcp_oauth.py tests/test_mcp.py tests/test_mcp_oauth.py
+uv run mypy app/mcp app/routers/mcp_oauth.py
+uv run pytest tests/test_mcp.py tests/test_mcp_oauth.py
 ```
 
 `tests/test_mcp.py` exercises real JSON-RPC requests over ASGI with isolated
@@ -217,3 +272,8 @@ author-only cancellation, guest/onboarding/pending restrictions, file ownership
 and version locks, Host/Origin rejection, stateless requests, guest projections,
 text reading, resources, search rate limiting, unknown-argument rejection, and
 modern `2026-07-28` tool calls.
+
+`tests/test_mcp_oauth.py` covers metadata, client registration restrictions,
+consent approval/denial, PKCE and single-use codes, token-type isolation,
+refresh rotation and replay revocation, grant revocation, legacy JWT
+compatibility, and a complete flow driven by the MCP SDK's own OAuth client.

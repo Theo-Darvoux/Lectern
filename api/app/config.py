@@ -249,6 +249,14 @@ class Settings(BaseSettings):
     mcp_enabled: bool = True
     mcp_allowed_hosts: str = ""
     mcp_allowed_origins: str = ""
+    mcp_oauth_enabled: bool = False
+    # Public API origin used in OAuth metadata, for example https://intellect.example.org.
+    # Development derives it from FRONTEND_URL; production requires it explicitly.
+    mcp_public_origin: str = ""
+    mcp_oauth_access_token_expire_seconds: int = Field(default=3600, ge=300, le=86400)
+    mcp_oauth_refresh_token_expire_seconds: int = Field(
+        default=30 * 24 * 3600, ge=3600, le=90 * 24 * 3600
+    )
 
     # Stored as a comma-separated string so pydantic-settings never attempts JSON
     # parsing on it. Use the `cors_headers_list` property in application code.
@@ -319,6 +327,27 @@ class Settings(BaseSettings):
             origins.extend(["http://test", "http://testserver"])
         return list(dict.fromkeys(origins))
 
+    @property
+    def mcp_origin(self) -> str:
+        parsed = urlparse(self.mcp_public_origin.strip() or self.frontend_url)
+        return f"{parsed.scheme}://{parsed.netloc}".rstrip("/")
+
+    @property
+    def mcp_resource_url(self) -> str:
+        return f"{self.mcp_origin}/api/mcp/"
+
+    @property
+    def mcp_oauth_issuer_url(self) -> str:
+        return f"{self.mcp_origin}/api/auth/mcp"
+
+    @property
+    def mcp_oauth_resource_metadata_url(self) -> str:
+        return f"{self.mcp_origin}/.well-known/oauth-protected-resource/api/mcp/"
+
+    @property
+    def mcp_oauth_consent_url(self) -> str:
+        return f"{self.frontend_url.rstrip('/')}/mcp/authorize"
+
     # EuroOffice Document Server
     eurooffice_internal_api_base_url: str = "http://api:8000"
     eurooffice_jwt_secret: str = "change-me-eurooffice-jwt-secret"
@@ -348,6 +377,21 @@ class Settings(BaseSettings):
 
         if self.is_dev:
             return self
+
+        if self.mcp_oauth_enabled:
+            origin = urlparse(self.mcp_public_origin)
+            if (
+                not self.mcp_public_origin
+                or origin.scheme != "https"
+                or not origin.netloc
+                or origin.path not in {"", "/"}
+                or origin.query
+                or origin.fragment
+            ):
+                raise ValueError(
+                    "MCP_PUBLIC_ORIGIN must be an explicit HTTPS origin without a path, "
+                    "query or fragment when MCP_OAUTH_ENABLED is enabled."
+                )
 
         if self.environment == "production" and self.dev_login_code_enabled:
             raise ValueError("DEV_LOGIN_CODE_ENABLED is forbidden in production.")

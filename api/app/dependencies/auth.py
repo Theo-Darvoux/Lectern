@@ -57,12 +57,13 @@ async def _validate_token_payload(
     redis: RedisClient,
     *,
     expected_type: str,
+    check_jti_blacklist: bool = True,
 ) -> User:
     if payload.get("type") != expected_type:
         raise UnauthorizedError("Invalid token type")
 
     jti = payload.get("jti")
-    if jti and await is_token_blacklisted(redis, jti):
+    if check_jti_blacklist and jti and await is_token_blacklisted(redis, jti):
         raise UnauthorizedError("Token has been revoked")
 
     session_id = payload.get("sid")

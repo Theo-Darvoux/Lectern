@@ -46,6 +46,15 @@ export default function LoginPage() {
     const router = useRouter();
     const inputRef = useRef<HTMLInputElement>(null);
 
+    const navigateAfterAuth = useCallback((fallback: string) => {
+        const next = getNext();
+        if (next?.startsWith("/mcp/authorize")) {
+            router.replace(next);
+            return;
+        }
+        router.push(next ?? fallback);
+    }, [router]);
+
     useEffect(() => {
         if (isAuthenticated && user?.onboarded) {
             router.replace(getNext() ?? "/browse");
@@ -121,14 +130,14 @@ export default function LoginPage() {
             if (data.is_new_user || !data.user.onboarded) {
                 router.push("/onboarding");
             } else {
-                router.push(getNext() ?? "/");
+                navigateAfterAuth("/");
             }
         } catch (err) {
             toast.error(err instanceof Error ? err.message : t("invalidCode"));
         } finally {
             setLoading(false);
         }
-    }, [email, router, t, verifyCode]);
+    }, [email, router, t, verifyCode, navigateAfterAuth]);
 
     const handleVerifyCodeSubmit = async (e: FormEvent) => {
         e.preventDefault();
@@ -164,7 +173,7 @@ export default function LoginPage() {
             if (data.is_new_user || !data.user.onboarded) {
                 router.push("/onboarding");
             } else {
-                router.push(getNext() ?? "/");
+                navigateAfterAuth("/");
             }
         } catch (err) {
             toast.error(err instanceof Error ? err.message : t("invalidCredentials"));
@@ -177,7 +186,7 @@ export default function LoginPage() {
         setLoading(true);
         try {
             await continueAsGuest();
-            router.push(getNext() ?? "/browse");
+            navigateAfterAuth("/browse");
         } catch (err) {
             toast.error(err instanceof Error ? err.message : t("guestFailed"));
         } finally {
@@ -193,7 +202,7 @@ export default function LoginPage() {
             if (data.is_new_user || !data.user.onboarded) {
                 router.push("/onboarding");
             } else {
-                router.push(getNext() ?? "/");
+                navigateAfterAuth("/");
             }
         } catch (err) {
             toast.error(err instanceof Error ? err.message : t("googleFailed"));
