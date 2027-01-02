@@ -8,6 +8,7 @@ import pytest
 from httpx import AsyncClient
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.config import settings
 from app.models.material import Material, MaterialVersion
 from tests.test_materials import _auth_headers, _create_directory, _create_user
 
@@ -169,3 +170,47 @@ async def test_get_material_text_content_truncates_and_revalidates(
             headers={**_auth_headers(user), "If-None-Match": etag},
         )
         assert cached.status_code == 304
+
+
+@pytest.mark.asyncio
+async def test_generic_mime_html_is_text_and_exposes_truncation_header(
+    client: AsyncClient, db_session: AsyncSession
+) -> None:
+    user = await _create_user(db_session)
+    directory = await _create_directory(db_session, user)
+    material = Material(
+        directory_id=directory.id,
+        title="HTML cheatsheet",
+        slug="html-cheatsheet",
+        type="document",
+        author_id=user.id,
+    )
+    db_session.add(material)
+    db_session.add(
+        MaterialVersion(
+            material=material,
+            version_number=1,
+            file_key="materials/test/cheatsheet.html",
+            file_name="cheatsheet.html",
+            file_size=100,
+            file_mime_type="application/octet-stream",
+        )
+    )
+    await db_session.commit()
+
+    payload = "<!doctype html><script>window.__preview = true</script>"
+    with patch(
+        "app.services.material_text.stream_object",
+        new=fake_stream_object(payload.encode()),
+    ):
+        response = await client.get(
+            f"/api/materials/{material.id}/text-content",
+            headers={**_auth_headers(user), "Origin": settings.frontend_url},
+        )
+
+    assert response.status_code == 200
+    assert response.text == payload
+    assert response.headers["X-Content-Truncated"] == "0"
+    exposed_headers = response.headers["Access-Control-Expose-Headers"]
+    assert "X-Content-Truncated" in exposed_headers
+    assert "Content-Encoding" in exposed_headers

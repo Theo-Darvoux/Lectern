@@ -597,7 +597,7 @@ const MIME_TO_VIEWER: Record<string, string> = {
     "application/typescript": "code",
     "text/typescript": "code",
     "text/css": "code",
-    "text/html": "code",
+    "text/html": "html",
     "application/json": "code",
     "application/xml": "code",
     "text/xml": "code",
@@ -636,7 +636,7 @@ const MIME_TO_VIEWER: Record<string, string> = {
 const CODE_EXTENSIONS = new Set([
     // JavaScript / TypeScript / Web
     "js", "mjs", "cjs", "ts", "jsx", "tsx", "vue", "svelte",
-    "html", "htm", "css", "scss", "sass", "less",
+    "css", "scss", "sass", "less",
     // Python
     "py", "pyw", "pyi",
     // Java / JVM
@@ -710,6 +710,11 @@ export function getViewerType(mimeType: string, fileName: string): string {
     // Browsers report notebooks as generic JSON or plain text, so the extension
     // must win before those MIME types fall through to the code viewer.
     if (ext === "ipynb") return "notebook";
+    // Generic MIME types must not hide the HTML extension; specific types still win.
+    if ((ext === "html" || ext === "htm") &&
+        (!mimeType || mimeType === "text/plain" || mimeType === "application/octet-stream")) {
+        return "html";
+    }
 
     // 1. Exact MIME match
     if (MIME_TO_VIEWER[mimeType]) return MIME_TO_VIEWER[mimeType];

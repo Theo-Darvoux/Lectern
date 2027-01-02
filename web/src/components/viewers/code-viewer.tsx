@@ -1,6 +1,6 @@
 "use client";
 
-import { useMemo, useRef } from "react";
+import { useMemo, useRef, type ReactNode } from "react";
 import hljs from "highlight.js/lib/common";
 import { List, type RowComponentProps } from "react-window";
 import { usePinchZoom } from "@/hooks/use-pinch-zoom";
@@ -128,6 +128,7 @@ interface CodeViewerProps {
     fileKey: string;
     materialId: string;
     fileName: string;
+    toolbarAccessory?: ReactNode;
 }
 
 const EXT_TO_LANG: Record<string, string> = {
@@ -245,7 +246,7 @@ function CodeRow({
     );
 }
 
-export function CodeViewer({ materialId, fileKey, fileName }: CodeViewerProps) {
+export function CodeViewer({ materialId, fileKey, fileName, toolbarAccessory }: CodeViewerProps) {
     const t = useTranslations("Viewers");
     const scrollRef = useRef<HTMLDivElement>(null);
 
@@ -313,15 +314,18 @@ export function CodeViewer({ materialId, fileKey, fileName }: CodeViewerProps) {
                 )
             }
             toolbarRight={
-                <ZoomControls
-                    zoom={zoom}
-                    onZoomIn={zoomIn}
-                    onZoomOut={zoomOut}
-                    onReset={resetZoom}
-                    min={MIN_ZOOM}
-                    max={MAX_ZOOM}
-                    disabled={loading}
-                />
+                <>
+                    {toolbarAccessory}
+                    <ZoomControls
+                        zoom={zoom}
+                        onZoomIn={zoomIn}
+                        onZoomOut={zoomOut}
+                        onReset={resetZoom}
+                        min={MIN_ZOOM}
+                        max={MAX_ZOOM}
+                        disabled={loading}
+                    />
+                </>
             }
         >
             {!loading && !error && (

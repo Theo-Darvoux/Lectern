@@ -75,6 +75,7 @@ const SvgViewer = lazyViewer(() => viewerChunkLoaders.svg().then((m) => m.SvgVie
 const VideoPlayer = lazyViewer(() => viewerChunkLoaders.video().then((m) => m.VideoPlayer));
 const AudioPlayer = lazyViewer(() => viewerChunkLoaders.audio().then((m) => m.AudioPlayer));
 const CodeViewer = lazyViewer(() => viewerChunkLoaders.code().then((m) => m.CodeViewer));
+const HtmlViewer = lazyViewer(() => viewerChunkLoaders.html().then((m) => m.HtmlViewer));
 const NotebookViewer = lazyViewer(() => viewerChunkLoaders.notebook().then((m) => m.NotebookViewer));
 const CsvViewer = lazyViewer(() => viewerChunkLoaders.csv().then((m) => m.CsvViewer));
 const OfficeViewer = lazyViewer(() => viewerChunkLoaders.office().then((m) => m.OfficeViewer));
@@ -217,6 +218,9 @@ export function MaterialViewer({
     !!(material.metadata as Record<string, unknown> | undefined)?.url;
 
   const viewerType = isLink ? "link" : getViewerType(mimeType, fileName);
+  // Active HTML is limited to published root files. Staged replacements and
+  // attachments remain source-only until they have been reviewed and published.
+  const allowHtmlExecution = !isRestricted && !stagedFile && !parentMaterialId;
 
   useEffect(() => {
     setActiveViewerType(viewerType);
@@ -247,6 +251,7 @@ export function MaterialViewer({
   const { print, downloadPdf, isPrinting, canPrint } = usePrint({
     viewerType,
     materialId,
+    fileKey,
     fileName,
     mimeType,
   });
@@ -574,6 +579,15 @@ export function MaterialViewer({
             {viewerType === "audio" && (
               <AudioPlayer fileKey={fileKey} materialId={materialId} />
             )}
+            {viewerType === "html" && (
+              <HtmlViewer
+                key={JSON.stringify([materialId, fileKey, allowHtmlExecution])}
+                fileKey={fileKey}
+                materialId={materialId}
+                fileName={fileName}
+                allowExecution={allowHtmlExecution}
+              />
+            )}
             {viewerType === "code" && (
               <CodeViewer
                 fileKey={fileKey}
@@ -644,6 +658,7 @@ export function MaterialViewer({
             viewerType={viewerType}
             mimeType={mimeType}
             fileName={fileName}
+            fileKey={fileKey}
             open={materialActionsOpen}
             onOpenChange={setMaterialActionsOpen}
           />

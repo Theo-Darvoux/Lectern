@@ -467,8 +467,8 @@ async def get_material_text_content(
     Works for both plain-text files and gzip-compressed text files (.gz).
     Only available for text-based MIME types. At most ``TEXT_VIEW_MAX_BYTES``
     of (decompressed) text is returned; a longer file is cut and the response
-    carries ``X-Content-Truncated: 1``. The ETag is the version's file key, so
-    reopening an unchanged file is a 304.
+    carries ``X-Content-Truncated`` (``0`` or ``1``). The ETag is the version's
+    file key, so reopening an unchanged file is a 304.
     """
     version = await _current_file(
         db,
@@ -487,9 +487,10 @@ async def get_material_text_content(
         version,
         limit=TEXT_VIEW_MAX_BYTES,
     )
-    headers = dict(cache_headers)
-    if truncated:
-        headers["X-Content-Truncated"] = "1"
+    headers = {
+        **cache_headers,
+        "X-Content-Truncated": "1" if truncated else "0",
+    }
     return PlainTextResponse(content=text, media_type="text/plain; charset=utf-8", headers=headers)
 
 

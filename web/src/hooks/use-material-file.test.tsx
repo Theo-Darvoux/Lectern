@@ -43,6 +43,7 @@ describe("useMaterialFile", () => {
     afterEach(async () => {
         await act(async () => root.unmount());
         host.remove();
+        vi.useRealTimers();
     });
 
     it("demande et affiche la clé draft pour un contenu texte", async () => {
@@ -59,5 +60,26 @@ describe("useMaterialFile", () => {
         );
         expect(host.textContent).toBe("draft body");
         expect(host.querySelector("div")?.getAttribute("data-error")).toBeNull();
+    });
+
+    it("retries a text body shorter than its declared length", async () => {
+        vi.useFakeTimers();
+        apiRequest
+            .mockResolvedValueOnce(new Response("short", {
+                status: 200,
+                headers: { "content-length": "100" },
+            }))
+            .mockResolvedValueOnce(new Response("complete", {
+                status: 200,
+                headers: { "content-length": "8" },
+            }));
+
+        await act(async () => root.render(<TextProbe />));
+        await act(async () => {});
+        expect(apiRequest).toHaveBeenCalledTimes(1);
+
+        await act(async () => vi.advanceTimersByTimeAsync(400));
+        expect(apiRequest).toHaveBeenCalledTimes(2);
+        expect(host.textContent).toBe("complete");
     });
 });

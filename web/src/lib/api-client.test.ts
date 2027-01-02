@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
-import { apiRequest, apiFetchRetry, isRetriableError, getClientId, getMaterialFileUrl, invalidateMaterialFileUrl, clearMaterialFileUrlCache, ApiError } from "./api-client";
+import { apiRequest, apiFetchRetry, isRetriableError, getClientId, getMaterialFileUrl, getMaterialTextContentPath, invalidateMaterialFileUrl, clearMaterialFileUrlCache, ApiError } from "./api-client";
 import { getAccessToken, setAccessToken, clearAccessToken } from "./auth-tokens";
 import type { UserBrief } from "./guest";
 import { useAuthStore } from "./stores";
@@ -404,6 +404,15 @@ describe("api-client", () => {
         apiFetchRetry("/x", { retries: 3, retryBaseDelayMs: 0, signal: controller.signal }),
       ).rejects.toThrow();
       expect(fetch).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  describe("material text content path", () => {
+    it("pins the requested draft key", () => {
+      expect(getMaterialTextContentPath("mat", "cas/draft key")).toBe(
+        "/materials/mat/text-content?file_key=cas%2Fdraft%20key",
+      );
+      expect(getMaterialTextContentPath("mat")).toBe("/materials/mat/text-content");
     });
   });
 

@@ -1122,8 +1122,20 @@
   },
   "Viewers": {
     "downloadOriginal": "Télécharger l'original",
+    "loading": "Chargement…",
     "textTruncated": "Le fichier dépasse 10 Mo : seul le début est affiché.",
     "tooLargeToPreview": "Ce fichier dépasse 10 Mo et ne peut pas être prévisualisé.",
+    "html": {
+      "run": "Exécuter en isolation",
+      "runTitle": "N’exécutez que du contenu de confiance. Le JavaScript est isolé de l’application, mais peut rediriger sa propre iframe ou consommer des ressources du navigateur.",
+      "source": "Source",
+      "isolated": "Contenu non fiable · isolé de l’app",
+      "limitations": "La navigation de l’iframe elle-même n’est pas bloquée : du contenu externe peut remplacer cet aperçu.",
+      "iframeTitle": "Aperçu HTML interactif dans un bac à sable",
+      "truncated": "Ce fichier dépasse 10 Mo et ne peut pas être exécuté en toute sécurité.",
+      "completenessUnknown": "Le serveur ne peut pas confirmer que le fichier est complet. L’exécution a été bloquée.",
+      "loadFailed": "Impossible de démarrer l’aperçu interactif."
+    },
     "notebook": {
       "title": "Notebook Jupyter",
       "invalid": "Ce fichier n’est pas un notebook Jupyter valide.",

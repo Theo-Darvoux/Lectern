@@ -231,6 +231,7 @@ app.add_middleware(
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=settings.cors_headers_list,
+    expose_headers=["X-Content-Truncated", "Content-Encoding"],
 )
 
 # Honor forwarding headers only when the immediate peer is an explicitly

@@ -1,7 +1,12 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { printInIframe } from "./print-utils";
+import { isPrintable, printInIframe } from "./print-utils";
 
 describe("print-utils", () => {
+  it("keeps HTML source printing available", () => {
+    expect(isPrintable("html")).toBe(true);
+    expect(isPrintable("code")).toBe(true);
+  });
+
   afterEach(() => {
     document.querySelectorAll("iframe").forEach((iframe) => iframe.remove());
     document.querySelectorAll("[data-test-viewer-style]").forEach((style) => style.remove());

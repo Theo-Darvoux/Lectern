@@ -66,6 +66,14 @@ describe("file-utils", () => {
       expect(getViewerType("application/json", "analysis.ipynb")).toBe("notebook");
       expect(getViewerType("text/plain", "analysis.ipynb")).toBe("notebook");
     });
+
+    it("uses the interactive HTML viewer even when the MIME type is generic", () => {
+      expect(getViewerType("text/html", "cheatsheet.html")).toBe("html");
+      expect(getViewerType("text/plain", "cheatsheet.html")).toBe("html");
+      expect(getViewerType("application/octet-stream", "cheatsheet.htm")).toBe("html");
+      expect(getViewerType("text/html", "fragment")).toBe("html");
+      expect(getViewerType("image/png", "picture.html")).toBe("image");
+    });
   });
 
   describe("guessFileMime", () => {

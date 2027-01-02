@@ -12,6 +12,7 @@ const PRINTABLE_VIEWERS = new Set([
   "image",
   "svg",
   "code",
+  "html",
   "markdown",
   "office",
   "qcm",

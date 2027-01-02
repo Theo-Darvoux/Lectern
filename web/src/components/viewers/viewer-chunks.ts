@@ -12,6 +12,7 @@ export const viewerChunkLoaders = {
   video: () => import("@/components/viewers/video-player"),
   audio: () => import("@/components/viewers/audio-player"),
   code: () => import("@/components/viewers/code-viewer"),
+  html: () => import("@/components/viewers/html-viewer"),
   notebook: () => import("@/components/viewers/notebook-viewer"),
   csv: () => import("@/components/viewers/csv-viewer"),
   office: () => import("@/components/viewers/office-viewer"),

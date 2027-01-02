@@ -143,7 +143,7 @@ export function AttachmentPreviewDialog({
                     {viewerType === "markdown" && (
                         <MarkdownViewer fileKey={fileKey} materialId={materialId} material={material ?? {}} annotations={[]} />
                     )}
-                    {viewerType === "code" && (
+                    {(viewerType === "code" || viewerType === "html") && (
                         <CodeViewer fileKey={fileKey} materialId={materialId} fileName={fileName} />
                     )}
                     {viewerType === "notebook" && (

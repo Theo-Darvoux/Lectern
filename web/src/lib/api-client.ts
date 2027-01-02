@@ -344,6 +344,11 @@ function fileUrlCacheKey(materialId: string, fileKey?: string): string {
     return JSON.stringify([ownerId, materialId, fileKey ?? null]);
 }
 
+export function getMaterialTextContentPath(materialId: string, fileKey?: string): string {
+    const query = fileKey ? `?file_key=${encodeURIComponent(fileKey)}` : "";
+    return `/materials/${materialId}/text-content${query}`;
+}
+
 export async function getMaterialFileUrl(
     materialId: string,
     signal?: AbortSignal,

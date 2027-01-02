@@ -139,7 +139,17 @@ async def read_text_content(
     mime = (version.file_mime_type or "").lower()
     filename = (version.file_name or "").lower()
     is_gzip_wrapped = mime == "application/gzip" or filename.endswith(".gz")
-    if not is_gzip_wrapped and not is_text_mime(mime) and mime not in _TEXT_READABLE_EXACT:
+    # File pickers can strip the HTML MIME type. The extension is enough to
+    # read those files as inert text, but must not override a specific MIME.
+    is_generic_html = mime in {"", "application/octet-stream"} and filename.endswith(
+        (".html", ".htm")
+    )
+    if (
+        not is_gzip_wrapped
+        and not is_text_mime(mime)
+        and mime not in _TEXT_READABLE_EXACT
+        and not is_generic_html
+    ):
         raise BadRequestError("This file is not a text-based document and cannot be edited as text")
 
     raw_bytes, truncated = await _read_text_prefix(

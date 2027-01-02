@@ -103,6 +103,7 @@ interface ActionsContextValue {
 interface VersionInfo {
   file_name?: string;
   file_mime_type?: string;
+  file_key?: string;
 }
 
 const ActionsContext = createContext<ActionsContextValue | null>(null);
@@ -143,6 +144,7 @@ function useItemActions(item: ItemData, itemPath?: string) {
   let viewerType = String(item.data.type || "");
   let mimeType = String(item.data.mime_type || "");
   let fileName = "";
+  let fileKey = "";
 
   if (isMaterial) {
     // Check if we have current version info (typical for materials from API)
@@ -150,10 +152,12 @@ function useItemActions(item: ItemData, itemPath?: string) {
     if (vi) {
       mimeType = String(vi.file_mime_type || mimeType);
       fileName = String(vi.file_name || "");
+      fileKey = String(vi.file_key || "");
       viewerType = getViewerType(mimeType, fileName);
     } else {
       // Fallback: maybe it's passed directly or it's a creation draft
       fileName = String(item.data.file_name || "");
+      fileKey = String(item.data.file_key || "");
       if (mimeType || fileName) {
         viewerType = getViewerType(mimeType, fileName);
       }
@@ -243,6 +247,7 @@ function useItemActions(item: ItemData, itemPath?: string) {
   const { print, isPrinting, canPrint } = usePrint({
     viewerType,
     materialId: item.id,
+    fileKey,
     fileName: title,
     mimeType,
   });

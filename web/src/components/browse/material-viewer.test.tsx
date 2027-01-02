@@ -6,6 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 const viewerProps = vi.hoisted(() => ({
     markdown: null as Record<string, unknown> | null,
     image: null as Record<string, unknown> | null,
+    html: null as Record<string, unknown> | null,
     qcm: null as Record<string, unknown> | null,
 }));
 const fetchStagedQcm = vi.hoisted(() => vi.fn());
@@ -57,6 +58,12 @@ vi.mock("@/components/viewers/image-viewer", () => ({
     ImageViewer: (props: Record<string, unknown>) => {
         viewerProps.image = props;
         return <div data-testid="image-viewer" />;
+    },
+}));
+vi.mock("@/components/viewers/html-viewer", () => ({
+    HtmlViewer: (props: Record<string, unknown>) => {
+        viewerProps.html = props;
+        return <div data-testid="html-viewer" />;
     },
 }));
 vi.mock("@/components/viewers/qcm-viewer", () => ({
@@ -176,6 +183,7 @@ describe("MaterialViewer — source draft pour les viewers non-QCM", () => {
         root = createRoot(host);
         viewerProps.markdown = null;
         viewerProps.image = null;
+        viewerProps.html = null;
         viewerProps.qcm = null;
         fetchStagedQcm.mockReset();
         apiFetch.mockClear();
@@ -264,6 +272,77 @@ describe("MaterialViewer — source draft pour les viewers non-QCM", () => {
         expect(viewerProps.image).not.toBeNull();
         expect(viewerProps.image?.fileKey).toBe("draft-png-key");
         expect(viewerProps.image?.fileName).toBe("draft.png");
+    });
+
+    it("HTML racine publié : autorise l’exécution à la demande", async () => {
+        await renderViewer({
+            ...liveMarkdown,
+            current_version_info: {
+                file_name: "live.html",
+                file_size: 100,
+                file_mime_type: "text/html",
+                file_key: "live-html-key",
+            },
+        });
+
+        expect(viewerProps.html?.fileKey).toBe("live-html-key");
+        expect(viewerProps.html?.allowExecution).toBe(true);
+    });
+
+    it("HTML remplacé dans un brouillon : transmet le fichier mais interdit l’exécution", async () => {
+        const liveHtml = {
+            ...liveMarkdown,
+            current_version_info: {
+                file_name: "live.html",
+                file_size: 100,
+                file_mime_type: "text/html",
+                file_key: "live-html-key",
+            },
+        };
+        stageEdit({
+            op: "edit_material",
+            material_id: "mat-1",
+            file_key: "draft-html-key",
+            file_name: "draft.html",
+            file_size: 50,
+            file_mime_type: "text/html",
+        });
+        await renderViewer(liveHtml);
+
+        expect(viewerProps.html?.fileKey).toBe("draft-html-key");
+        expect(viewerProps.html?.fileName).toBe("draft.html");
+        expect(viewerProps.html?.materialId).toBe("mat-1");
+        expect(viewerProps.html?.allowExecution).toBe(false);
+    });
+
+    it("HTML restreint : conserve le viewer mais interdit l’exécution", async () => {
+        await renderViewer({
+            ...liveMarkdown,
+            id: "$draft-html",
+            current_version_info: {
+                file_name: "draft.html",
+                file_size: 100,
+                file_mime_type: "text/html",
+                file_key: "draft-html-key",
+            },
+        });
+
+        expect(viewerProps.html?.allowExecution).toBe(false);
+    });
+
+    it("HTML en pièce jointe : interdit l’exécution", async () => {
+        await renderViewer({
+            ...liveMarkdown,
+            parent_material_id: "parent-1",
+            current_version_info: {
+                file_name: "attachment.html",
+                file_size: 100,
+                file_mime_type: "text/html",
+                file_key: "attachment-html-key",
+            },
+        });
+
+        expect(viewerProps.html?.allowExecution).toBe(false);
     });
 
     it("QCM : traitement spécial inchangé (clé live + initialData du brouillon)", async () => {

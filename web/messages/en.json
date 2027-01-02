@@ -1122,8 +1122,20 @@
   },
   "Viewers": {
     "downloadOriginal": "Download original",
+    "loading": "Loading…",
     "textTruncated": "The file exceeds 10 MiB: only its beginning is shown.",
     "tooLargeToPreview": "This file exceeds 10 MiB and cannot be previewed.",
+    "html": {
+      "run": "Run isolated",
+      "runTitle": "Only run content you trust. JavaScript is isolated from the app, but it can redirect its own frame or consume browser resources.",
+      "source": "Source",
+      "isolated": "Untrusted · isolated from app",
+      "limitations": "Self-navigation is not blocked; external content can replace this frame.",
+      "iframeTitle": "Sandboxed interactive HTML preview",
+      "truncated": "This file exceeds 10 MiB and cannot be executed safely.",
+      "completenessUnknown": "The server could not confirm that the file is complete. Execution was blocked.",
+      "loadFailed": "The interactive preview could not be started."
+    },
     "notebook": {
       "title": "Jupyter notebook",
       "invalid": "This file is not a valid Jupyter notebook.",

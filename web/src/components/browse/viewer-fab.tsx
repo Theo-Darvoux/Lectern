@@ -129,6 +129,7 @@ interface ViewerFabProps {
   viewerType?: string;
   mimeType?: string;
   fileName?: string;
+  fileKey?: string;
   /** Controlled open state — owned by the parent (MaterialViewer). */
   open: boolean;
   onOpenChange: (open: boolean) => void;
@@ -143,6 +144,7 @@ export function ViewerFab({
   viewerType = "",
   mimeType = "",
   fileName = "",
+  fileKey = "",
   open,
   onOpenChange,
 }: ViewerFabProps) {
@@ -183,6 +185,7 @@ export function ViewerFab({
   const { print, downloadPdf, isPrinting, canPrint } = usePrint({
     viewerType,
     materialId,
+    fileKey,
     fileName,
     mimeType,
   });

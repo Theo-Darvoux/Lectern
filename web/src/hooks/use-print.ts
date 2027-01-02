@@ -1,7 +1,7 @@
 "use client";
 
 import { useState, useCallback } from "react";
-import { apiRequest, fetchMaterialBlob, fetchMaterialFile } from "@/lib/api-client";
+import { apiRequest, fetchMaterialBlob, fetchMaterialFile, getMaterialTextContentPath } from "@/lib/api-client";
 import { escHtml, isPrintable, printInIframe } from "@/lib/print-utils";
 import { getViewerPrint } from "@/lib/viewer-print-registry";
 import { getMarkdownPdfTitle, MARKDOWN_PDF_CSS } from "@/lib/markdown-print";
@@ -12,11 +12,12 @@ import { useTranslations } from "next-intl";
 interface UsePrintOptions {
   viewerType: string;
   materialId: string;
+  fileKey?: string;
   fileName: string;
   mimeType: string;
 }
 
-export function usePrint({ viewerType, materialId, fileName }: UsePrintOptions) {
+export function usePrint({ viewerType, materialId, fileKey, fileName }: UsePrintOptions) {
   const [isPrinting, setIsPrinting] = useState(false);
   const t = useTranslations("Feedback");
   const canPrint = isPrintable(viewerType);
@@ -28,7 +29,7 @@ export function usePrint({ viewerType, materialId, fileName }: UsePrintOptions) 
     try {
       switch (viewerType) {
         case "pdf": {
-          const blob = await fetchMaterialBlob(materialId);
+          const blob = await fetchMaterialBlob(materialId, fileKey);
           const blobUrl = URL.createObjectURL(blob);
           const win = window.open(blobUrl, "_blank");
           if (!win) {
@@ -46,7 +47,7 @@ export function usePrint({ viewerType, materialId, fileName }: UsePrintOptions) 
         }
 
         case "image": {
-          const blob = await fetchMaterialBlob(materialId);
+          const blob = await fetchMaterialBlob(materialId, fileKey);
           const blobUrl = URL.createObjectURL(blob);
           const html = `
             <div style="display:flex;align-items:center;justify-content:center;min-height:100vh;">
@@ -59,7 +60,7 @@ export function usePrint({ viewerType, materialId, fileName }: UsePrintOptions) 
         }
 
         case "svg": {
-          const response = await apiRequest(`/materials/${materialId}/text-content`);
+          const response = await apiRequest(getMaterialTextContentPath(materialId, fileKey));
           const text = await response.text();
           const blob = new Blob([text], { type: "image/svg+xml" });
           const blobUrl = URL.createObjectURL(blob);
@@ -73,8 +74,9 @@ export function usePrint({ viewerType, materialId, fileName }: UsePrintOptions) 
           break;
         }
 
-        case "code": {
-          const response = await fetchMaterialFile(materialId);
+        case "code":
+        case "html": {
+          const response = await apiRequest(getMaterialTextContentPath(materialId, fileKey));
           const text = await response.text();
           // Escape HTML in the source code
           const escaped = text
@@ -118,7 +120,7 @@ export function usePrint({ viewerType, materialId, fileName }: UsePrintOptions) 
         }
 
         case "qcm": {
-          const response = await fetchMaterialFile(materialId);
+          const response = await fetchMaterialFile(materialId, undefined, fileKey);
           const json = (await response.json()) as QCMFile;
           const { buildQcmPrintBody, QCM_PRINT_CSS } = await import("@/lib/qcm-print");
           printInIframe(buildQcmPrintBody(json, fileName), {
@@ -141,7 +143,7 @@ export function usePrint({ viewerType, materialId, fileName }: UsePrintOptions) 
     } finally {
       setIsPrinting(false);
     }
-  }, [viewerType, materialId, fileName, canPrint, t]);
+  }, [viewerType, materialId, fileKey, fileName, canPrint, t]);
 
   const downloadPdf = useCallback(() => print("pdf"), [print]);
 

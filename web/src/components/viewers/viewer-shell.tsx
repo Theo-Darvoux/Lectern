@@ -106,11 +106,12 @@ export function ViewerShell({
                 )}
 
                 {loading ? (
-                    <div className="flex h-full items-center justify-center p-8">
+                    <div className="flex h-full items-center justify-center p-8" role="status" aria-live="polite">
                         <Loader2 className="h-6 w-6 animate-spin text-muted-foreground" />
+                        <span className="sr-only">{t("loading")}</span>
                     </div>
                 ) : error ? (
-                    <div className="flex h-full flex-col items-center justify-center gap-3 p-8 text-center text-sm text-destructive">
+                    <div className="flex h-full flex-col items-center justify-center gap-3 p-8 text-center text-sm text-destructive" role="alert">
                         <span>{error}</span>
                         {downloadButton}
                         {onRetry && (

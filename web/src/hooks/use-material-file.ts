@@ -1,7 +1,8 @@
 "use client";
 
 import { useCallback, useEffect, useState } from "react";
-import { apiRequest, fetchMaterialFile, getMaterialFileUrl, ApiError } from "@/lib/api-client";
+import { apiRequest, fetchMaterialFile, getMaterialFileUrl, getMaterialTextContentPath, ApiError } from "@/lib/api-client";
+import { assertComplete, IncompleteDownloadError } from "@/lib/download-utils";
 
 interface UseMaterialFileOptions {
     materialId: string;
@@ -31,36 +32,6 @@ const RETRY_BASE_DELAY_MS = 400;
 // Per-attempt ceiling so a stalled body read can't hang the viewer forever.
 // Generous enough not to abort legitimately slow downloads on bad wifi.
 const REQUEST_TIMEOUT_MS = 60_000;
-
-class IncompleteDownloadError extends Error {
-    constructor(message: string) {
-        super(message);
-        this.name = "IncompleteDownloadError";
-    }
-}
-
-/** A response whose body is gzip/br-compressed reports a content-length that is
- *  smaller than the decoded size the browser hands us, so skip the length check. */
-function isContentEncoded(res: Response): boolean {
-    const enc = res.headers.get("content-encoding");
-    return !!enc && enc.toLowerCase() !== "identity";
-}
-
-/** Throw if the downloaded payload is empty or shorter than its declared length. */
-function assertComplete(actualBytes: number, res: Response): void {
-    if (actualBytes === 0) {
-        throw new IncompleteDownloadError("Downloaded file was empty");
-    }
-    const declared = res.headers.get("content-length");
-    if (declared && !isContentEncoded(res)) {
-        const expected = Number(declared);
-        if (Number.isFinite(expected) && expected > 0 && actualBytes < expected) {
-            throw new IncompleteDownloadError(
-                `Download truncated (${actualBytes}/${expected} bytes)`,
-            );
-        }
-    }
-}
 
 /** Transient errors are worth retrying; deterministic ones (4xx) are not.
  *  Real cancellations (unmount / new request) are filtered out by the caller
@@ -144,11 +115,11 @@ export function useMaterialFile({
                 // the body transparently while keeping the content-encoding header,
                 // causing double-decompression. The /text-content endpoint handles
                 // decompression correctly server-side and returns clean UTF-8 text.
-                const query = fileKey ? `?file_key=${encodeURIComponent(fileKey)}` : "";
-                const res = await apiRequest(`/materials/${materialId}/text-content${query}`, {
+                const res = await apiRequest(getMaterialTextContentPath(materialId, fileKey), {
                     signal,
                 });
                 let text = await res.text();
+                assertComplete(new TextEncoder().encode(text).byteLength, res);
                 let didTruncate = res.headers.get("x-content-truncated") === "1";
                 if (maxBytes && text.length > maxBytes) {
                     text = text.slice(0, maxBytes);
