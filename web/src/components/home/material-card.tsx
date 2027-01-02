@@ -1,6 +1,7 @@
 "use client";
 
 import Link from "next/link";
+import { useCallback } from "react";
 import { Eye, ThumbsUp, FolderOpen } from "lucide-react";
 import { cn } from "@/lib/utils";
 import {
@@ -15,6 +16,8 @@ import { useExternalLinkStore } from "@/lib/external-link-store";
 import { isExternalUrl } from "@/lib/url-utils";
 import { useRouter } from "next/navigation";
 import { useTranslations } from "next-intl";
+import { useHoverPrefetch } from "@/hooks/use-hover-prefetch";
+import { prefetchMaterialView } from "@/components/browse/material-prefetch";
 
 interface MaterialCardProps {
   material: MaterialDetail;
@@ -47,6 +50,14 @@ export function MaterialCard({ material, className }: MaterialCardProps) {
   }
   const browsePath = getMaterialBrowsePath(material);
 
+  // Hovering warms the browse data, the viewer chunks and the signed file URL
+  // so the click opens the material without a skeleton cascade. External links
+  // open a dialog instead of navigating: nothing to prefetch.
+  const prefetchPath =
+    isLink && !isInternal ? null : browsePath.replace(/^\/browse\/?/, "").replace(/\/$/, "");
+  const prefetchView = useCallback(() => prefetchMaterialView(material), [material]);
+  const { onPointerEnter, onPointerLeave } = useHoverPrefetch(prefetchPath, prefetchView);
+
   const handleClick = (e: React.MouseEvent) => {
     if (isLink && targetUrl) {
       e.preventDefault();
@@ -58,6 +69,8 @@ export function MaterialCard({ material, className }: MaterialCardProps) {
     <Link
       href={browsePath}
       onClick={handleClick}
+      onPointerEnter={onPointerEnter}
+      onPointerLeave={onPointerLeave}
       className={cn(
         "block w-full group focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 rounded-xl",
         className,

@@ -14,9 +14,11 @@ export function childBrowsePath(pathBase: string, slug: string): string {
 /**
  * Pointer handlers that prefetch a browse path after a short hover, so the
  * click that follows renders from cache. `browsePath` null disables it
- * (drafts, deleted items, PR preview pages…).
+ * (drafts, deleted items, PR preview pages…). `onPrefetch` runs in the same
+ * timer and warms whatever else the destination needs (viewer chunk, signed
+ * file URL…); it is skipped along with the browse prefetch when disabled.
  */
-export function useHoverPrefetch(browsePath: string | null) {
+export function useHoverPrefetch(browsePath: string | null, onPrefetch?: () => void) {
   const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const cancel = useCallback(() => {
@@ -34,8 +36,9 @@ export function useHoverPrefetch(browsePath: string | null) {
     timer.current = setTimeout(() => {
       timer.current = null;
       void prefetchBrowsePath(browsePath);
+      onPrefetch?.();
     }, HOVER_PREFETCH_DELAY_MS);
-  }, [browsePath, cancel]);
+  }, [browsePath, onPrefetch, cancel]);
 
   return { onPointerEnter, onPointerLeave: cancel };
 }

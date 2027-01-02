@@ -44,6 +44,7 @@ import { recalculateMaterialThumbnail } from "@/lib/material-preview-source";
 import { toast } from "sonner";
 import dynamic from "next/dynamic";
 import { Skeleton } from "@/components/ui/skeleton";
+import { viewerChunkLoaders } from "@/components/viewers/viewer-chunks";
 
 import { SharedSidebar } from "@/components/sidebar/shared-sidebar";
 import { ViewerFab } from "@/components/browse/viewer-fab";
@@ -58,7 +59,8 @@ import { useTranslations } from "next-intl";
 import { useDropZoneStore } from "@/lib/drop-zone-store";
 
 // Each viewer is its own chunk, so large libraries (pdf.js, mermaid,
-// highlight.js…) load only for the file type being opened.
+// highlight.js…) load only for the file type being opened. The loaders live in
+// viewer-chunks.ts, shared with the hover prefetches.
 function lazyViewer<P>(load: () => Promise<React.ComponentType<P>>) {
   return dynamic(load, {
     loading: () => <Skeleton className="h-full w-full rounded-none" />,
@@ -66,21 +68,21 @@ function lazyViewer<P>(load: () => Promise<React.ComponentType<P>>) {
   });
 }
 
-const PdfViewer = lazyViewer(() => import("@/components/viewers/pdf-viewer").then((m) => m.PdfViewer));
-const MarkdownViewer = lazyViewer(() => import("@/components/viewers/markdown-viewer").then((m) => m.MarkdownViewer));
-const ImageViewer = lazyViewer(() => import("@/components/viewers/image-viewer").then((m) => m.ImageViewer));
-const SvgViewer = lazyViewer(() => import("@/components/viewers/svg-viewer").then((m) => m.SvgViewer));
-const VideoPlayer = lazyViewer(() => import("@/components/viewers/video-player").then((m) => m.VideoPlayer));
-const AudioPlayer = lazyViewer(() => import("@/components/viewers/audio-player").then((m) => m.AudioPlayer));
-const CodeViewer = lazyViewer(() => import("@/components/viewers/code-viewer").then((m) => m.CodeViewer));
-const NotebookViewer = lazyViewer(() => import("@/components/viewers/notebook-viewer").then((m) => m.NotebookViewer));
-const CsvViewer = lazyViewer(() => import("@/components/viewers/csv-viewer").then((m) => m.CsvViewer));
-const OfficeViewer = lazyViewer(() => import("@/components/viewers/office-viewer").then((m) => m.OfficeViewer));
-const EpubViewer = lazyViewer(() => import("@/components/viewers/epub-viewer").then((m) => m.EpubViewer));
-const DjvuViewer = lazyViewer(() => import("@/components/viewers/djvu-viewer").then((m) => m.DjvuViewer));
-const GenericViewer = lazyViewer(() => import("@/components/viewers/generic-viewer").then((m) => m.GenericViewer));
-const QCMViewer = lazyViewer(() => import("@/components/viewers/qcm-viewer").then((m) => m.QCMViewer));
-const LinkViewer = lazyViewer(() => import("@/components/viewers/link-viewer").then((m) => m.LinkViewer));
+const PdfViewer = lazyViewer(() => viewerChunkLoaders.pdf().then((m) => m.PdfViewer));
+const MarkdownViewer = lazyViewer(() => viewerChunkLoaders.markdown().then((m) => m.MarkdownViewer));
+const ImageViewer = lazyViewer(() => viewerChunkLoaders.image().then((m) => m.ImageViewer));
+const SvgViewer = lazyViewer(() => viewerChunkLoaders.svg().then((m) => m.SvgViewer));
+const VideoPlayer = lazyViewer(() => viewerChunkLoaders.video().then((m) => m.VideoPlayer));
+const AudioPlayer = lazyViewer(() => viewerChunkLoaders.audio().then((m) => m.AudioPlayer));
+const CodeViewer = lazyViewer(() => viewerChunkLoaders.code().then((m) => m.CodeViewer));
+const NotebookViewer = lazyViewer(() => viewerChunkLoaders.notebook().then((m) => m.NotebookViewer));
+const CsvViewer = lazyViewer(() => viewerChunkLoaders.csv().then((m) => m.CsvViewer));
+const OfficeViewer = lazyViewer(() => viewerChunkLoaders.office().then((m) => m.OfficeViewer));
+const EpubViewer = lazyViewer(() => viewerChunkLoaders.epub().then((m) => m.EpubViewer));
+const DjvuViewer = lazyViewer(() => viewerChunkLoaders.djvu().then((m) => m.DjvuViewer));
+const GenericViewer = lazyViewer(() => viewerChunkLoaders.generic().then((m) => m.GenericViewer));
+const QCMViewer = lazyViewer(() => viewerChunkLoaders.qcm().then((m) => m.QCMViewer));
+const LinkViewer = lazyViewer(() => viewerChunkLoaders.link().then((m) => m.LinkViewer));
 
 interface MaterialViewerProps {
   material: Record<string, unknown>;

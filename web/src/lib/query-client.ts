@@ -10,8 +10,12 @@ function createQueryClient(): QueryClient {
                 // apiFetch already refreshes expired tokens, so only transient
                 // network and server failures are worth another attempt.
                 retry: (failureCount, error) => failureCount < MAX_RETRIES && isRetriableError(error),
-                // Data stays stale: each mount shows the cached copy at once and
-                // refreshes it, as the screens did before they shared a cache.
+                // A 30 s freshness window: revisiting a page within it renders
+                // the cached copy with no refetch at all; past it, the cached
+                // copy still shows at once and refreshes in the background.
+                // Live updates (SSE) invalidate the concerned queries whenever
+                // their content changes, so freshness does not depend on this.
+                staleTime: 30_000,
                 refetchOnWindowFocus: false,
             },
         },

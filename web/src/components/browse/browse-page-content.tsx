@@ -12,7 +12,9 @@ import { useTranslations } from "next-intl";
 import { AlertCircle, Eye, FileQuestion, X } from "lucide-react";
 import { useBrowseSSE } from "@/hooks/use-browse-sse";
 import type { Operation } from "@/lib/staging-store";
-import { browseQuery, isKnownMaterialPath } from "@/lib/browse-prefetch";
+import { browseQuery, isKnownMaterialPath, knownMaterialAtPath } from "@/lib/browse-prefetch";
+import { prefetchMaterialView } from "@/components/browse/material-prefetch";
+import { loadDirectoryListing, loadMaterialViewer } from "@/components/browse/browse-chunks";
 import { useQuery } from "@tanstack/react-query";
 import dynamic from "next/dynamic";
 import { useViewMode } from "@/hooks/use-view-mode";
@@ -112,12 +114,12 @@ function BrowseSkeleton({ isMaterial = false }: { isMaterial?: boolean }) {
   );
 }
 
-const DirectoryListing = dynamic(() => import("@/components/browse/directory-listing").then(mod => mod.DirectoryListing), {
+const DirectoryListing = dynamic(loadDirectoryListing, {
   loading: () => <BrowseSkeleton isMaterial={false} />,
   ssr: false
 });
 
-const MaterialViewer = dynamic(() => import("@/components/browse/material-viewer").then(mod => mod.MaterialViewer), {
+const MaterialViewer = dynamic(loadMaterialViewer, {
   loading: () => <BrowseSkeleton isMaterial={true} />,
   ssr: false
 });
@@ -153,6 +155,17 @@ function BrowseContent() {
   const browse = useQuery(browseQuery(path));
   const data = browse.data ?? null;
   const notFound = !data && browse.error instanceof ApiError && browse.error.status === 404;
+
+  // Warm both branch chunks while the browse fetch is in flight, so the
+  // response never waits on a chunk download. When the parent listing is
+  // cached (hover prefetch, back/forward), the material behind this path is
+  // already known: its viewer chunk and signed file URL warm in parallel too.
+  useEffect(() => {
+    void loadDirectoryListing().catch(() => {});
+    void loadMaterialViewer().catch(() => {});
+    const known = knownMaterialAtPath(path);
+    if (known) prefetchMaterialView(known);
+  }, [path]);
 
   const searchParams = useSearchParams();
   const previewPrId = searchParams.get("preview_pr");

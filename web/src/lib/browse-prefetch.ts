@@ -49,18 +49,27 @@ export function directoryTreeQuery(directoryId: string) {
 }
 
 /**
- * Whether a path is known to be a material, from the cached listing of its
- * parent (the listing the user clicked from, or a hover prefetch). Lets the
- * page pick the right skeleton before the response arrives.
+ * The material a path points to, when the cached listing of its parent (the
+ * listing the user clicked from, or a hover prefetch) already names it. Lets
+ * the page warm the viewer chunk and signed file URL before the response
+ * arrives, in parallel with the fetch.
  */
-export function isKnownMaterialPath(browsePath: string): boolean {
+export function knownMaterialAtPath(
+    browsePath: string,
+): BrowseListing["materials"][number] | null {
     const slash = browsePath.lastIndexOf("/");
     const parentPath = slash === -1 ? "" : browsePath.slice(0, slash);
     const slug = browsePath.slice(slash + 1);
-    if (!slug) return false;
+    if (!slug) return null;
     const parent = getQueryClient().getQueryData<BrowseResponse>(["browse", parentPath]);
-    if (parent?.type !== "directory_listing") return false;
-    return parent.materials.some((material) => material.slug === slug);
+    if (parent?.type !== "directory_listing") return null;
+    return parent.materials.find((material) => material.slug === slug) ?? null;
+}
+
+/** Whether a path is known to be a material, from the cached listing of its
+ *  parent. Lets the page pick the right skeleton before the response arrives. */
+export function isKnownMaterialPath(browsePath: string): boolean {
+    return knownMaterialAtPath(browsePath) !== null;
 }
 
 /** The directory and material entities a browse payload shows, as `kind:id` tags. */

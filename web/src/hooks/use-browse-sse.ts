@@ -91,7 +91,11 @@ export function useBrowseSSE(data: BrowseSSEData | null, path: string): void {
                 redirectTo(browsePath(breadcrumbSlugsRef.current));
             };
             listeners["material_updated"] = refreshMaterial;
-            onResync = refreshMaterial;
+            // Resync only revalidates the browse data: the signed-URL cache key
+            // pins the fileKey, so a version applied while away can never reuse
+            // a stale URL — invalidating here would needlessly defeat the cache
+            // (and any hover prefetch) on every material open.
+            onResync = refresh;
         }
 
         const connection = subscribeToSSE({ channel, listeners, onResync });

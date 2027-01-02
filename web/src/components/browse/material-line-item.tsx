@@ -1,8 +1,9 @@
 "use client";
 
-import { memo, useRef } from "react";
+import { memo, useCallback, useRef } from "react";
 import dynamic from "next/dynamic";
 import { childBrowsePath, useHoverPrefetch } from "@/hooks/use-hover-prefetch";
+import { prefetchMaterialView } from "@/components/browse/material-prefetch";
 import { BrowseLink } from "@/components/browse/browse-link";
 import {
     Paperclip,
@@ -143,11 +144,15 @@ function MaterialLineItemImpl({
 
     // PR preview pages are not browse routes: nothing to prefetch there.
     const isPrPreview = staged === "edited" && !!previewPrId && previewOpIndex !== undefined;
+    // Hovering warms the viewer chunk and signed file URL alongside the listing
+    // data, so the click opens the material without a skeleton cascade.
+    const prefetchView = useCallback(() => prefetchMaterialView(material), [material]);
     const { onPointerEnter: handlePointerEnter, onPointerLeave: handlePointerLeave } =
         useHoverPrefetch(
             !slug || staged === "deleted" || onNavigate || isPrPreview
                 ? null
                 : childBrowsePath(pathBase, slug),
+            prefetchView,
         );
 
     const router = useRouter();
